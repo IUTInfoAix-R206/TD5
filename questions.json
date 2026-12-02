@@ -21,7 +21,7 @@
           "type": "question",
           "id": "q1",
           "num": "1",
-          "statement": "Quel est, pour chacun des numéros et noms des professeurs, et pour chacune des années, le nombre d'étudiants auxquels il a enseigné ?",
+          "statement": "Quel est, pour chaque professeur faisant cours (numéro et nom) et pour chaque année d'étude dans laquelle il a des étudiants, le nombre d'étudiants de cette année auxquels il a enseigné ?",
           "expectedCols": 4,
           "expectedRows": 12,
           "expectedLabel": "4 attributs, 12 tuples",
@@ -43,7 +43,7 @@
           "type": "question",
           "id": "q2",
           "num": "2",
-          "statement": "Quel est, pour chacun des numéros et noms des professeurs responsable d'un module, le nombre de modules dans lesquels il fait cours ? Formulez les requêtes suivantes en utilisant, si possible, les trois formes de jointure.",
+          "statement": "Quel est, pour chaque professeur responsable d'un module et faisant cours (numéro et nom), le nombre de modules dans lesquels il fait cours ? Formulez cette requête en utilisant, si possible, les trois formes de jointure.",
           "expectedCols": 3,
           "expectedRows": 5,
           "expectedLabel": "3 attributs, 5 tuples",
@@ -164,13 +164,13 @@
           "type": "question",
           "id": "q7",
           "num": "7",
-          "statement": "Donnez les codes et libellés des modules, et lorsqu'il existe, le pourcentage de la somme d'heures de cours par rapport au total des heures de cours dans la discipline correspondante.",
+          "statement": "Donnez les codes et libellés des modules dont la discipline et les heures de CM prévues sont renseignées, ainsi que le pourcentage de leurs heures de CM prévues par rapport au total des heures de CM prévues dans leur discipline.",
           "expectedCols": 3,
           "expectedRows": 9,
           "expectedLabel": "3 attributs, 9 tuples",
           "orderSensitive": false,
           "hashesSorted": [
-            "d1a36c6e49d8522036d62834c57fb41777df801daaba5d9fd77a5a7d8b12ef84"
+            "c8dfdbbed4ce827b145e3b4e108f94bc7da30ee137e5f5a7ce45024c253cac53"
           ],
           "hashOrdered": null,
           "difficulty": 3,
@@ -183,17 +183,12 @@
             "cte"
           ],
           "sameAs": null
-        }
-      ]
-    },
-    {
-      "name": "Expression des recherches récursives",
-      "items": [
+        },
         {
           "type": "question",
           "id": "q8",
           "num": "8",
-          "statement": "Donnez, pour chaque code de module, le nombre de professeurs qui les enseignent et la moyenne de test maximale.",
+          "statement": "Donnez, pour chaque module à la fois enseigné et noté, son code, le nombre de professeurs qui l'enseignent et sa moyenne de test maximale.",
           "expectedCols": 3,
           "expectedRows": 6,
           "expectedLabel": "3 attributs, 6 tuples",
@@ -212,6 +207,15 @@
             "cte"
           ],
           "sameAs": null
+        }
+      ]
+    },
+    {
+      "name": "Expression des recherches récursives",
+      "items": [
+        {
+          "type": "instruction",
+          "text": "Présentez les hiérarchies sur une seule colonne : chaque libellé est précédé de deux tirets par niveau, `LPAD('-', 2 * LEVEL, '-') || libelle`. Le niveau 1 est celui du module de départ (même s'il n'est pas affiché) quand on descend vers les sous-modules, et celui de la racine de la hiérarchie quand on remonte vers les modules d'où un module est issu."
         },
         {
           "type": "question",
@@ -238,7 +242,7 @@
           "type": "question",
           "id": "q10",
           "num": "10",
-          "statement": "Présenter, de manière hiérarchique, les libellés de tous les sous-modules du module Informatique 2de année.",
+          "statement": "Présenter, de manière hiérarchique, les libellés de tous les sous-modules du module Informatique 2de année, sans le module Informatique 2de année lui-même.",
           "expectedCols": 1,
           "expectedRows": 16,
           "expectedLabel": "1 attribut, 16 tuples",
@@ -278,7 +282,7 @@
           "type": "question",
           "id": "q12",
           "num": "12",
-          "statement": "Présenter, de manière hiérarchique, les libellés de tous les modules d'où est issu le module Bases de données.",
+          "statement": "Présenter, de manière hiérarchique, les libellés du module Bases de données et de tous les modules d'où il est issu.",
           "expectedCols": 1,
           "expectedRows": 5,
           "expectedLabel": "1 attribut, 5 tuples",
@@ -299,7 +303,7 @@
           "type": "question",
           "id": "q13",
           "num": "13",
-          "statement": "Présenter, de manière hiérarchique, les libellés de tous les sous-modules de la discipline Informatique, subordonnés au module Informatique 2e année, à l'exception du module Bases de données.",
+          "statement": "Présenter, de manière hiérarchique, les libellés de tous les modules de la discipline Informatique subordonnés au module Informatique 2de année, sans le module Informatique 2de année lui-même, à l'exception du module Bases de données.",
           "expectedCols": 1,
           "expectedRows": 13,
           "expectedLabel": "1 attribut, 13 tuples",
@@ -323,7 +327,7 @@
       "items": [
         {
           "type": "instruction",
-          "text": "Quand cela possible, formulez les requêtes suivantes de deux manières différentes."
+          "text": "Quand cela est possible, formulez les requêtes suivantes de deux manières différentes."
         },
         {
           "type": "question",
@@ -352,7 +356,7 @@
           "type": "question",
           "id": "q15",
           "num": "15",
-          "statement": "Quels sont les noms et prénoms des étudiants dont tous les professeurs ont aussi donné cours à l'étudiant numéro 1102 ?",
+          "statement": "Quels sont les noms et prénoms des étudiants ayant eu (au moins) tous les professeurs de l'étudiant numéro 1102 (y compris l'étudiant 1102) ?",
           "expectedCols": 2,
           "expectedRows": 11,
           "expectedLabel": "2 attributs, 11 tuples",
@@ -365,7 +369,10 @@
           "tags": [
             "division",
             "not-exists",
-            "jointure"
+            "jointure",
+            "imbrication",
+            "groupement",
+            "calcul-vertical"
           ],
           "sameAs": null
         },
@@ -425,7 +432,7 @@
           "type": "question",
           "id": "q18",
           "num": "18",
-          "statement": "Présenter, de manière hiérarchique, les libellés de tous les sous-modules de la discipline Informatique subordonnés au module Informatique 2de année à l'exception du module Codage et circuits et de tous ses éventuels sous-modules.",
+          "statement": "Présenter, de manière hiérarchique, les libellés de tous les modules de la discipline Informatique subordonnés au module Informatique 2de année, y compris le module Informatique 2de année lui-même, à l'exception du module Codage et circuits et de tous ses éventuels sous-modules.",
           "expectedCols": 1,
           "expectedRows": 13,
           "expectedLabel": "1 attribut, 13 tuples",
@@ -446,13 +453,14 @@
           "type": "question",
           "id": "q19",
           "num": "19",
-          "statement": "Présenter, de manière hiérarchique, les modules suivis par l'étudiant Jérôme Atlani ?",
+          "statement": "Présenter, de manière hiérarchique, les libellés des modules suivis par l'étudiant Jérôme Atlani et, pour chacun, de tous les modules d'où il est issu.",
           "expectedCols": 1,
           "expectedRows": 24,
           "expectedLabel": "1 attribut, 24 tuples",
           "orderSensitive": false,
           "hashesSorted": [
-            "be9ea594cad3a2f92e892c2276f619098308abf0690f5a1546ef097db810b157"
+            "be9ea594cad3a2f92e892c2276f619098308abf0690f5a1546ef097db810b157",
+            "9507d8fd04a08a2c8b0739e41fe0d8d24fa03a478f8612b55dba9ea8ad251d37"
           ],
           "hashOrdered": null,
           "difficulty": 3,
@@ -491,7 +499,7 @@
           "type": "question",
           "id": "q21",
           "num": "21",
-          "statement": "Quels sont les numéros, noms et prénoms des étudiants ayant des moyennes dans un module subordonnés au module Principes des BD ?",
+          "statement": "Quels sont les numéros, noms et prénoms des étudiants ayant des moyennes dans un module subordonné au module Principes des BD ?",
           "expectedCols": 3,
           "expectedRows": 19,
           "expectedLabel": "3 attributs, 19 tuples",
@@ -515,7 +523,7 @@
           "type": "question",
           "id": "q22",
           "num": "22",
-          "statement": "Donnez les numéros des étudiants, les écarts entre leurs éventuelles moyennes de test et la moins bonne moyenne de test du module ACSI ainsi que les écarts entre leurs éventuelles moyennes de test et la meilleure moyenne de test du module ACSI.",
+          "statement": "Donnez les numéros des étudiants notés en ACSI, les écarts entre leur éventuelle moyenne de test dans ce module et la moins bonne moyenne de test du module ACSI ainsi que les écarts entre leur éventuelle moyenne de test dans ce module et la meilleure moyenne de test du module ACSI.",
           "expectedCols": 3,
           "expectedRows": 29,
           "expectedLabel": "3 attributs, 29 tuples",
