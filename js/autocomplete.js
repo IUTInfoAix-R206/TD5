@@ -43,7 +43,7 @@ const SQL_FUNCS_SET = new Set(SQL_FUNCTIONS);
 // Graphie française (accentuée), acceptée par le compilateur comme la forme sans accent.
 const ALGEBRA_OPERATORS = [
   "SÉLECTION", "PROJECTION", "RENOMMAGE", "UNION", "INTERSECTION", "DIFFÉRENCE",
-  "JOINTURE", "JOINTURE_NATURELLE", "DIVISION",
+  "PRODUIT", "JOINTURE", "JOINTURE_NATURELLE", "DIVISION",
 ];
 // Minuscules sans accent : comparaison insensible à la casse et aux accents.
 const fold = (s) => unmaskPrimes(String(s)).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -64,6 +64,18 @@ function maskPrimes(text) {
   }
   return out;
 }
+// Condition coupée après ET ou OU : la suite est ramenée sur la même ligne (des espaces, à
+// longueur égale) pour que les détecteurs, qui raisonnent par affectation, la voient entière.
+function joinContinuations(text) {
+  let pending = false;
+  return text.split("\n").map((line, i, lines) => {
+    const code = line.replace(/--.*$/, "");
+    const joined = pending ? " " : i ? "\n" : "";
+    if (code.trim()) pending = /(?:^|[^\w\u00C0-\u024F.\u2032])(?:ET|OU)\s*$/.test(code);
+    return joined + (pending && i < lines.length - 1 ? code.padEnd(line.length) : line);
+  }).join("");
+}
+function prepareAlgebra(text) { return joinContinuations(maskPrimes(text)); }
 function unmaskPrimes(text) { return text.replace(/\u2032/g, "'"); }
 const OP_WORD = "[A-Za-z_\\u00C0-\\u024F]+";
 // Ligne d'affectation dont l'expression n'est pas commencée : « R1 := » ou « R1 = ».
@@ -301,7 +313,7 @@ function enclosingOperator(before) {
 //   { zone: "connector", connectors} après une comparaison complète : ET / OU ;
 //   { zone: "none" }                 saisie libre (nouveau nom, comparateur attendu…).
 export function algebraContext(before, baseSchema) {
-  before = maskPrimes(before);
+  before = prepareAlgebra(before);
   const line = before.slice(before.lastIndexOf("\n") + 1);
   if (/^\s*$/.test(line)) return { zone: "name" };
   if (ASSIGN_START.test(line)) return { zone: "expr" };
@@ -407,7 +419,7 @@ function exprSchema(expr, rels, baseSchema) {
     return sch(operands[0]).map((c) => renames[c.toLowerCase()] || c);
   }
   if (op === "UNION" || op === "INTERSECTION" || op === "DIFFERENCE") return sch(operands[0]);
-  if (op === "JOINTURE") return [...sch(operands[0]), ...sch(operands[1])];
+  if (op === "JOINTURE" || op === "PRODUIT") return [...sch(operands[0]), ...sch(operands[1])];
   if (op === "JOINTURE_NATURELLE") {
     const a = sch(operands[0]), b = sch(operands[1]);
     const seen = new Set(a.map((c) => c.toLowerCase()));
@@ -437,20 +449,20 @@ function definedRelations(textBefore, baseSchema) {
 // Attributs disponibles à l'endroit du curseur (après « / »), = schéma du/des opérande(s)
 // de l'opérateur courant. null si indéterminé (→ repli sur toutes les colonnes).
 export function contextAttributes(textBefore, baseSchema) {
-  textBefore = maskPrimes(textBefore);
+  textBefore = prepareAlgebra(textBefore);
   const info = enclosingOperator(textBefore);
   if (!info) return null;
   return operandAttributes(textBefore, { ...info, slash: info.slash >= 0 ? info.slash : textBefore.length }, baseSchema);
 }
 
 const AL_UNARY = ["SELECTION", "PROJECTION", "RENOMMAGE"];
-const AL_BINARY = ["UNION", "INTERSECTION", "DIFFERENCE", "JOINTURE", "JOINTURE_NATURELLE", "DIVISION"];
+const AL_BINARY = ["UNION", "INTERSECTION", "DIFFERENCE", "PRODUIT", "JOINTURE", "JOINTURE_NATURELLE", "DIVISION"];
 
 // Séparateur inséré après une relation/attribut accepté en algèbre :
 //   relation d'un opérateur unaire -> « / » ; 1re relation d'un binaire -> « , » ;
 //   2e relation d'une JOINTURE -> « / » ; attribut (ancien nom) dans RENOMMAGE -> « -> ».
 export function algebraAcceptSuffix(before, kind) {
-  before = maskPrimes(before);
+  before = prepareAlgebra(before);
   const info = enclosingOperator(before);
   if (!info || !info.op) return "";
   if (kind === "table") {
@@ -468,7 +480,7 @@ export function algebraAcceptSuffix(before, kind) {
 // Sur appel explicite (Ctrl+Espace) : si le mot sous le curseur est une relation/attribut
 // DÉJÀ complet, à une position où un séparateur suit, renvoie ce séparateur (sinon "").
 export function pendingSeparator(textBefore, schema) {
-  textBefore = maskPrimes(textBefore);
+  textBefore = prepareAlgebra(textBefore);
   const wm = TRAILING_WORD.exec(textBefore);
   if (!wm) return "";
   const word = wm[0];
@@ -490,7 +502,7 @@ export function pendingSeparator(textBefore, schema) {
 //   { type:"separator", text } : insère directement le séparateur (nom déjà complet) ;
 //   { type:"list", start, word, items } : affiche la popup ; { type:"none" }.
 export function completionAction(mode, textBefore, schema, force = false, fullText = null) {
-  if (mode === "algebra") textBefore = maskPrimes(textBefore);
+  if (mode === "algebra") textBefore = prepareAlgebra(textBefore);
   if (inString(textBefore)) return { type: "none" };
   if (force && mode === "algebra") {
     const sep = pendingSeparator(textBefore, schema);
@@ -514,7 +526,7 @@ function inString(text) {
 
 // Renvoie { start, word, items:[{label, kind}] } ; items filtrés par préfixe (casse ignorée).
 export function suggest(mode, textBefore, schema, force = false, fullText = null) {
-  if (mode === "algebra") { textBefore = maskPrimes(textBefore); if (fullText) fullText = maskPrimes(fullText); }
+  if (mode === "algebra") { textBefore = prepareAlgebra(textBefore); if (fullText) fullText = prepareAlgebra(fullText); }
   if (inString(textBefore)) return { start: textBefore.length, word: "", items: [] };
   const wm = TRAILING_WORD.exec(textBefore);
   const word = wm ? wm[0] : "";

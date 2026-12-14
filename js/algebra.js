@@ -1,9 +1,10 @@
 // algebra.js - compilateur d'algèbre relationnelle (notation du cours) vers SQL SQLite.
 //
 // Notation de référence (STRICTE - voir docs/algebre-syntaxe.md) :
-//   - une affectation par ligne : `Rnom := EXPR` (ou `Rnom = EXPR`)
+//   - une affectation par ligne : `Rnom := EXPR` (ou `Rnom = EXPR`) ; une condition peut
+//     continuer à la ligne après ET ou OU
 //   - opérateurs en MAJUSCULES, avec ou sans accent : SELECTION (SÉLECTION), PROJECTION,
-//     RENOMMAGE, UNION, INTERSECTION, DIFFERENCE (DIFFÉRENCE), JOINTURE, DIVISION
+//     RENOMMAGE, UNION, INTERSECTION, DIFFERENCE (DIFFÉRENCE), PRODUIT, JOINTURE, DIVISION
 //   - renommage : RENOMMAGE (R / ancien -> nouveau, ...) (flèche -> ou →)
 //   - noms de relations : R1, R2.1, avec primes R'4.1, R''6.1 ; chacun affecté une seule fois
 //   - connecteurs booléens : ET / OU / NON (+ parenthèses)
@@ -24,7 +25,7 @@ export class AlgebraError extends Error {
 
 const OPERATORS = new Set([
   "SELECTION", "PROJECTION", "RENOMMAGE", "UNION",
-  "INTERSECTION", "DIFFERENCE", "JOINTURE", "JOINTURE_NATURELLE", "DIVISION",
+  "INTERSECTION", "DIFFERENCE", "PRODUIT", "JOINTURE", "JOINTURE_NATURELLE", "DIVISION",
 ]);
 const BOOLEANS = new Set(["ET", "OU", "NON"]);
 const KEYWORDS = new Set([...OPERATORS, ...BOOLEANS]);
@@ -184,12 +185,12 @@ function parse(toks) {
   function parseCondition() { return parseOr(); }
   function parseOr() {
     let node = parseAnd();
-    while (at("KW") && peek().value === "OU") { next(); node = { c: "or", l: node, r: parseAnd() }; }
+    while (at("KW") && peek().value === "OU") { next(); skipNewlines(); node = { c: "or", l: node, r: parseAnd() }; }
     return node;
   }
   function parseAnd() {
     let node = parseNot();
-    while (at("KW") && peek().value === "ET") { next(); node = { c: "and", l: node, r: parseNot() }; }
+    while (at("KW") && peek().value === "ET") { next(); skipNewlines(); node = { c: "and", l: node, r: parseNot() }; }
     return node;
   }
   function parseNot() {
@@ -201,7 +202,7 @@ function parse(toks) {
   // Condition de JOINTURE : conjonction de `attr CMP attr` reliés par ET
   function parseJoinCond() {
     const conds = [parseJoinCmp()];
-    while (at("KW") && peek().value === "ET") { next(); conds.push(parseJoinCmp()); }
+    while (at("KW") && peek().value === "ET") { next(); skipNewlines(); conds.push(parseJoinCmp()); }
     return conds;
   }
   function parseJoinCmp() {
@@ -251,7 +252,7 @@ function parse(toks) {
     } else if (op === "RENOMMAGE") {
       const rel = relName(); expect("SLASH", "« / » attendu avant les renommages"); const pairs = parseRenameList();
       node = { op, rel, pairs, line };
-    } else if (op === "UNION" || op === "INTERSECTION" || op === "DIFFERENCE") {
+    } else if (op === "UNION" || op === "INTERSECTION" || op === "DIFFERENCE" || op === "PRODUIT") {
       const left = relName(); expect("COMMA", "« , » attendu entre les deux relations"); const right = relName();
       node = { op, left, right, line };
     } else if (op === "JOINTURE") {
@@ -313,7 +314,7 @@ function resolve(attr, schema, line, what) {
     throw new AlgebraError(`attribut « ${attr} » introuvable${what ? " " + what : ""}. Attributs disponibles : ${avail}`, line);
   }
   if (hits.length > 1) {
-    throw new AlgebraError(`attribut « ${attr} » ambigu (présent ${hits.length} fois, typiquement après une JOINTURE). Renommez-le (RENOMMAGE) ou projetez-le avant de le réutiliser`, line);
+    throw new AlgebraError(`attribut « ${attr} » ambigu (présent ${hits.length} fois, typiquement après une JOINTURE ou un PRODUIT). Renommez-le (RENOMMAGE) ou projetez-le avant de le réutiliser`, line);
   }
   return hits[0];
 }
@@ -399,18 +400,18 @@ export function compileAlgebra(programText, catalog) {
       const kw = e.op === "UNION" ? "UNION" : e.op === "INTERSECTION" ? "INTERSECT" : "EXCEPT";
       return { body: `SELECT * FROM ${L.cte} ${kw} SELECT * FROM ${R.cte}`, schema: L.schema.slice() };
     }
-    if (e.op === "JOINTURE") {
+    if (e.op === "JOINTURE" || e.op === "PRODUIT") {
       const L = operandRef(e.left, e.line), R = operandRef(e.right, e.line);
       const a = L.schema.length, b = R.schema.length;
       const sel = [];
       for (let k = 0; k < a; k++) sel.push(`t1.c${k} AS c${k}`);
       for (let k = 0; k < b; k++) sel.push(`t2.c${k} AS c${a + k}`);
-      const on = e.conds.map((cnd) => {
+      const on = (e.conds || []).map((cnd) => {
         const lc = resolve(cnd.la, L.schema, e.line, "(côté gauche de la jointure)");
         const rc = resolve(cnd.ra, R.schema, e.line, "(côté droit de la jointure)");
         return `t1.c${lc} ${cnd.op} t2.c${rc}`;
       }).join(" AND ");
-      return { body: `SELECT ${sel.join(", ")} FROM ${L.cte} t1, ${R.cte} t2 WHERE ${on}`, schema: L.schema.concat(R.schema) };
+      return { body: `SELECT ${sel.join(", ")} FROM ${L.cte} t1, ${R.cte} t2${on ? ` WHERE ${on}` : ""}`, schema: L.schema.concat(R.schema) };
     }
     if (e.op === "JOINTURE_NATURELLE") {
       const L = operandRef(e.left, e.line), R = operandRef(e.right, e.line);

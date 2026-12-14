@@ -56,6 +56,7 @@ export const FUNCTIONS = {
   INITCAP: ["ORA_INITCAP", 1, 1, []],
   SUBSTR: ["ORA_SUBSTR", 2, 3, ["NULL"]],
   INSTR: ["ORA_INSTR", 2, 4, ["1", "1"]],
+  REGEXP_LIKE: ["ORA_REGEXP_LIKE", 2, 3, ["NULL"]],
   TO_NUMBER: ["ORA_TO_NUMBER", 1, 1, []],
   TO_CHAR: ["ORA_TO_CHAR", 1, 2, ["NULL"]],
   TO_DATE: ["ORA_TO_DATE", 1, 2, ["NULL"]],
@@ -1133,6 +1134,117 @@ export function oraSubstr(s, p, length) {
   return r || null;
 }
 
+// REGEXP_LIKE : le motif d'Oracle (POSIX étendu, plus \d \w \s) est réécrit dans le
+// sous-ensemble commun aux moteurs de Python et de JavaScript.
+const RX_LETTER = "A-Za-zÀ-ÖØ-öø-ɏ";
+const RX_CLASSES = new Map(Object.entries({
+  alpha: RX_LETTER, digit: "0-9", alnum: "0-9" + RX_LETTER,
+  upper: "A-ZÀ-ÖØ-Þ", lower: "a-zß-öø-ÿ", space: " \\t\\n\\r\\f\\v", blank: " \\t",
+  punct: "!-\\/:-@\\[-`{-~", xdigit: "0-9A-Fa-f",
+}));
+const RX_PERL = { d: "0-9", w: "0-9_" + RX_LETTER, s: " \\t\\n\\r\\f\\v" };
+const RX_CLASS = /\[:([^:\]]*):\]/y;
+const RX_QUANT = /\{([0-9]+)(,([0-9]*))?\}/y;
+const RX_SPECIAL = "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~";
+
+const rxLiteral = (ch) => (RX_SPECIAL.includes(ch) ? "\\" + ch : ch);
+function rxAt(re, p, i) { re.lastIndex = i; return re.exec(p); }
+
+// Expression entre crochets ouverte en p[i] : [texte réécrit, indice suivant].
+function rxBracket(p, i) {
+  let out = "[";
+  i++;
+  if (p[i] === "^") { out = "[^"; i++; }
+  for (let first = true; ; first = false) {
+    const ch = p[i];
+    if (ch === undefined) throw "ORA-12726: unmatched bracket in regular expression";
+    if (ch === "]" && !first) return [out + "]", i + 1];
+    const m = rxAt(RX_CLASS, p, i);
+    if (m) {
+      if (!RX_CLASSES.has(m[1])) throw "ORA-12729: invalid character class in regular expression";
+      out += RX_CLASSES.get(m[1]);
+      i += m[0].length;
+      continue;
+    }
+    const hi = p[i + 2];
+    if (p[i + 1] === "-" && hi !== undefined && hi !== "]") {
+      if (hi < ch) throw "ORA-12728: invalid range in regular expression";
+      out += rxLiteral(ch) + "-" + rxLiteral(hi);
+      i += 3;
+      continue;
+    }
+    out += rxLiteral(ch);
+    i++;
+  }
+}
+
+function rxTranslate(p, dotAll, multiline, extended) {
+  let out = "", i = 0, opened = 0, groups = 0, atom = false;
+  while (i < p.length) {
+    const ch = p[i];
+    let quant = null;
+    if ("*+?".includes(ch)) { quant = ch; i++; }
+    else if (ch === "{") {
+      const m = rxAt(RX_QUANT, p, i);
+      if (m) {
+        if (m[3] && Number(m[3]) < Number(m[1])) throw "ORA-12728: invalid range in regular expression";
+        quant = m[0];
+        i += quant.length;
+      }
+    }
+    if (quant) {
+      if (!atom) throw "REGEXP_LIKE : quantificateur sans élément à répéter (non simulé)";
+      if (p[i] === "?") { quant += "?"; i++; }
+      out += quant;
+      atom = false;
+      continue;
+    }
+    i++;
+    atom = true;
+    if (extended && " \t\n\r".includes(ch)) continue;
+    if (ch === "[") {
+      const [text, next] = rxBracket(p, i - 1);
+      out += text;
+      i = next;
+    } else if (ch === "\\") {
+      const nxt = p[i++];
+      if (nxt !== undefined && "123456789".includes(nxt)) {
+        if (Number(nxt) > groups) throw "ORA-12727: invalid back reference in regular expression";
+        out += `(?:\\${nxt})`;
+      } else if (nxt !== undefined && "dwsDWS".includes(nxt)) {
+        const low = nxt.toLowerCase();
+        out += (nxt === low ? "[" : "[^") + RX_PERL[low] + "]";
+      } else out += rxLiteral(nxt ?? ch);
+    } else if (ch === ".") out += dotAll ? "[\\s\\S]" : "[^\\n]";
+    else if (ch === "^") { out += multiline ? "(?<![^\\n])" : "(?<![\\s\\S])"; atom = false; }
+    else if (ch === "$") { out += multiline ? "(?![^\\n])" : "(?![\\s\\S])"; atom = false; }
+    else if (ch === "(") { out += "("; opened++; groups++; atom = false; }
+    else if (ch === ")") {
+      if (!opened) throw "ORA-12725: unmatched parentheses in regular expression";
+      out += ")";
+      opened--;
+    } else if (ch === "|") { out += "|"; atom = false; }
+    else out += rxLiteral(ch);
+  }
+  if (opened) throw "ORA-12725: unmatched parentheses in regular expression";
+  return out;
+}
+
+// 1 si une partie de s correspond au motif, 0 sinon (NULL si s ou le motif est NULL).
+export function oraRegexpLike(s, pattern, options) {
+  if (s === null || pattern === null) return null;
+  let ignoreCase = false, dotAll = false, multiline = false, extended = false;
+  for (const opt of options === null ? "" : text(options)) {
+    if (opt === "i" || opt === "c") ignoreCase = opt === "i";
+    else if (opt === "n") dotAll = true;
+    else if (opt === "m") multiline = true;
+    else if (opt === "x") extended = true;
+    else throw "ORA-01760: illegal argument for function";
+  }
+  const source = rxTranslate(text(pattern), dotAll, multiline, extended);
+  return new RegExp(source, ignoreCase ? "i" : "").test(text(s)) ? 1 : 0;
+}
+
 export function oraInstr(s, sub, pos, occ) {
   if (s === null || sub === null || pos === null || occ === null) return null;
   s = text(s); sub = text(sub); pos = intArg(pos); occ = intArg(occ);
@@ -1620,6 +1732,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
   ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
+  ORA_REGEXP_LIKE: oraRegexpLike,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.
