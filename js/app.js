@@ -3,7 +3,7 @@
 import { initEngine, initSession, runQuery, runSession, getSchema } from "./engine.js";
 import { gradeSession, lastResult, missingPrerequisites } from "./session-grade.js";
 import { hashResult } from "./canon.js";
-import { makeStore, buildExport, downloadText, exportFilename } from "./store.js";
+import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { highlightSQL, highlightAlgebra } from "./highlight.js";
 import { compileAlgebra, AlgebraError } from "./algebra.js";
 import { attachAutocomplete } from "./autocomplete.js";
@@ -70,9 +70,33 @@ function renderHeader(root) {
 
   // En mode algèbre, l'export est un fichier texte .algebre (pas .sql).
   const exportExt = mode === "algebra" ? "algebre" : "sql";
-  const exportBtn = el("button", { class: "btn", text: `Exporter .${exportExt}` });
+  const exportBtn = el("button", { class: "btn", text: `Enregistrer ma feuille (.${exportExt})` });
   exportBtn.addEventListener("click", () => {
     downloadText(exportFilename(questions.tdId, state.name, exportExt), buildExport(questions, state));
+  });
+
+  // Reprend une feuille enregistrée (autre poste, autre navigateur) : seules les réponses
+  // présentes dans le fichier remplacent celles de la page.
+  const fileInput = el("input", { attrs: { type: "file", accept: `.${exportExt},text/plain`, hidden: "" } });
+  const importBtn = el("button", { class: "btn", text: "Reprendre une feuille" });
+  importBtn.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files[0];
+    fileInput.value = "";
+    if (!file) return;
+    const sheet = parseExport(questions, await file.text());
+    if (sheet.error) { alert(sheet.error); return; }
+    const ids = Object.keys(sheet.answers);
+    if (!ids.length) { alert("Cette feuille ne contient aucune réponse."); return; }
+    const replaced = ids.filter((id) => {
+      const old = (state.answers[id] || "").trim();
+      return old && old.replace(/;$/, "") !== sheet.answers[id].replace(/;$/, "");
+    });
+    if (replaced.length && !confirm(`Remplacer ${replaced.length} réponse(s) de cette page par celles du fichier ?`)) return;
+    Object.assign(state.answers, sheet.answers);
+    if (sheet.name) state.name = sheet.name;
+    store.save(state);
+    location.reload();
   });
 
   const resetBtn = el("button", { class: "btn btn-danger", text: "Tout effacer" });
@@ -84,7 +108,7 @@ function renderHeader(root) {
     location.reload();
   });
 
-  const actions = el("div", { class: "header-actions" }, [nameInput, exportBtn, resetBtn]);
+  const actions = el("div", { class: "header-actions" }, [nameInput, exportBtn, importBtn, fileInput, resetBtn]);
   const titleRow = el("div", { class: "title-row" }, [
     el("h1", { text: `${questions.tdLabel} - ${questions.title}` }),
     progress,
@@ -103,7 +127,7 @@ function renderHeader(root) {
   header.appendChild(actions);
   header.appendChild(el("p", {
     class: "hint",
-    text: "Vos réponses sont enregistrées dans ce navigateur uniquement. La base est réinitialisée à chaque exécution.",
+    text: "Vos réponses sont enregistrées automatiquement, dans ce navigateur uniquement : pour changer de poste, enregistrez votre feuille puis reprenez-la. La base est réinitialisée à chaque exécution.",
   }));
   root.appendChild(header);
 }
@@ -179,13 +203,15 @@ function renderHowItWorks(root) {
     <p>Pour chaque question, écrivez ${what} puis cliquez <strong>Exécuter</strong>
        (ou <code>Ctrl</code>/<code>Cmd</code> + <code>Entrée</code>).
        ${isAlg ? "Elle est traduite en SQL et exécutée" : "Elle est exécutée"} sur la base,
-       et le résultat s'affiche dans une table.</p>
+       et le résultat s'affiche dans une table. Si une partie du texte est sélectionnée, elle
+       seule est exécutée, sans être évaluée.</p>
     <p>Un retour automatique compare votre résultat au résultat attendu (nombre de colonnes,
        de lignes et contenu) et affiche <strong>✓ Résultat exact</strong> si tout correspond -
        <em>sans jamais afficher la correction</em>.</p>
     <p>La base est <strong>réinitialisée à chaque exécution</strong> : vous pouvez tout tester
        sans risque. Vos réponses restent dans ce navigateur ; le bouton
-       <strong>Exporter .${isAlg ? "algebre" : "sql"}</strong> les télécharge pour les rendre.</p>
+       <strong>Enregistrer ma feuille</strong> les télécharge dans un fichier .${isAlg ? "algebre" : "sql"}, et
+       <strong>Reprendre une feuille</strong> les recharge, par exemple sur un autre poste.</p>
     ${isAlg ? "<p>La notation de référence est imposée (voir le rappel de syntaxe) ; toute erreur est signalée précisément avec le numéro de ligne.</p>" : ""}
     ${questions.database.oracleFile ? `<p>Les questions qui <strong>modifient le schéma ou les données</strong> (ALTER, CREATE,
        UPDATE…) acceptent plusieurs instructions, comme SQL*Plus. Elles sont notées sur
@@ -213,7 +239,7 @@ function renderHowItWorks(root) {
   const resultEl = el("div", { class: "q-result" });
 
   function runPg() {
-    const input = textarea.value.trim();
+    const input = selectedPart(textarea) || textarea.value.trim();
     if (!input) { resultEl.replaceChildren(); return; }
     let sql = input;
     if (isAlg) {
@@ -240,12 +266,32 @@ function renderHowItWorks(root) {
 
   const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   runBtn.addEventListener("click", runPg);
+  bindRunLabel(textarea, runBtn);
   body.appendChild(editor);
   body.appendChild(el("div", { class: "q-actions" }, [runBtn, el("span", { class: "run-hint", text: "Ctrl/Cmd + Entrée" })]));
   body.appendChild(resultEl);
 
   details.appendChild(body);
   root.appendChild(details);
+}
+
+// ── Exécution de la sélection ───────────────────────────────────────────────
+
+// Partie sélectionnée de la saisie, ou null si rien (ou tout) est sélectionné.
+function selectedPart(textarea) {
+  const part = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd).trim();
+  return part && part !== textarea.value.trim() ? part : null;
+}
+
+// Le bouton annonce ce qu'il va exécuter (la sélection reste active quand l'éditeur perd le focus).
+function bindRunLabel(textarea, button) {
+  const update = () => {
+    button.textContent = selectedPart(textarea) ? "Exécuter la sélection ▶" : "Exécuter ▶";
+  };
+  for (const type of ["select", "keyup", "mouseup", "input", "focus"]) textarea.addEventListener(type, update);
+  // Un clic dans l'éditeur ne vide la sélection qu'après « mouseup ».
+  textarea.addEventListener("click", () => setTimeout(update));
+  document.addEventListener("selectionchange", update);
 }
 
 // ── Rendu d'une table de résultat ───────────────────────────────────────────
@@ -602,6 +648,27 @@ function renderQuestion(container, question) {
     return { result, g: await grade(question, result, input) };
   }
 
+  // Exécute la partie sélectionnée : résultat affiché, réponse ni évaluée ni modifiée.
+  function runPart(part) {
+    let shown, error = null;
+    try {
+      if (question.session) {
+        if (missing().length) return;
+        const prefix = question.session.requires.map((id) => state.answers[id] || "");
+        const r = runSession(prefix, part, [], "result");
+        if (r.error) error = r.error;
+        else shown = renderSteps(r.steps);
+      } else {
+        shown = renderTable(runQuery(mode === "algebra" ? compileAlgebra(part, catalog).sql : part, mode));
+      }
+    } catch (e) {
+      error = String(e && e.message || e);
+    }
+    resultEl.replaceChildren(error ? el("div", { class: "sql-error", text: error }) : shown);
+    feedbackEl.replaceChildren(el("p", { class: "q-partial",
+      text: "Sélection exécutée seule, sans évaluation. Désélectionnez pour évaluer la réponse entière." }));
+  }
+
   async function run() {
     const input = textarea.value.trim();
     if (!input) {
@@ -612,6 +679,8 @@ function renderQuestion(container, question) {
     }
     state.answers[question.id] = textarea.value;
     store.save(state);
+    const part = selectedPart(textarea);
+    if (part) { runPart(part); return; }
     try {
       const { result, g, compileError, steps, locked } = await evaluate(input);
       if (locked) return;
@@ -643,6 +712,7 @@ function renderQuestion(container, question) {
   }
 
   runBtn.addEventListener("click", run);
+  bindRunLabel(textarea, runBtn);
 
   card.appendChild(editor);
   card.appendChild(el("div", { class: "q-actions" }, [runBtn, hint]));

@@ -10,7 +10,7 @@
 //
 // translateOracle(sql) : ALL/ANY/SOME ; + - / || → ORA_ADD/SUB/DIV/CONCAT ; fonctions
 // Oracle → ORA_<NOM> (arguments optionnels complétés), DECODE → CASE, GREATEST/LEAST →
-// MAX/MIN, EXTRACT ; SYSDATE ; DATE '…' ; '' → NULL ; MINUS → EXCEPT ; OFFSET/FETCH →
+// MAX/MIN, EXTRACT ; opérande comparé à une date → ORA_AS_DATE, à un nombre → ORA_AS_NUM ; SYSDATE ; DATE '…' ; '' → NULL ; MINUS → EXCEPT ; OFFSET/FETCH →
 // LIMIT ; NULL en dernier (ASC) / en premier (DESC) dans ORDER BY.
 // setupOracle(db) : fonctions, table DUAL, LIKE sensible à la casse.
 // oracleHint(sql) : explication pour les constructions Oracle non simulées.
@@ -41,6 +41,8 @@ export const KEYWORDS = new Set(`
   RETURNING ISNULL NOTNULL
 `.split(/\s+/).filter(Boolean));
 
+const HOUR_LITERAL = /^'\s*[0-9]{1,2}\s*(?:[:hH]\s*[0-9]{0,2}(?::[0-9]{0,2})?)?\s*'$/;
+const COMPARISONS = ["=", "<>", "!=", "<", "<=", ">", ">="];
 const LEVELS = [["||"], ["*", "/", "%"], ["+", "-"]];
 const WRAP = { "+": "ORA_ADD", "-": "ORA_SUB", "/": "ORA_DIV", "||": "ORA_CONCAT" };
 
@@ -377,9 +379,48 @@ export class Rewriter {
     return [p + 1, count];
   }
 
+  // Conversion qu'Oracle impose à l'autre opérande d'une comparaison avec [k, nxt) : date
+  // (TO_DATE(…), SYSDATE, DATE '…') ou nombre littéral ; null pour toute autre expression.
+  conversion(k, nxt) {
+    if (this.isWord(k, "SYSDATE")) return nxt === k + 1 ? "ORA_AS_DATE" : null;
+    if (this.isWord(k, "DATE")) return nxt === k + 2 && this.t[k + 1][0] === "str" ? "ORA_AS_DATE" : null;
+    if (this.isWord(k, "TO_DATE")) {
+      return this.isOp(k + 1, "(") && this.matchParen(k + 1, nxt) === nxt - 1 ? "ORA_AS_DATE" : null;
+    }
+    const n = this.isOp(k, "+", "-") ? k + 1 : k;
+    return nxt === n + 1 && this.t[n][0] === "num" ? "ORA_AS_NUM" : null;
+  }
+
+  // Conversion imposée à [k, nxt) par l'opérande situé à sa droite (comparaison ou BETWEEN).
+  conversionFromRight(k, nxt, j) {
+    let m = nxt;
+    if (!this.isOp(m, ...COMPARISONS)) {
+      if (this.isWord(m, "NOT")) m++;
+      if (!this.isWord(m, "BETWEEN")) return null;
+    }
+    m++;
+    if (m >= j || !(this.t[m][0] === "num" || this.isOp(m, "+", "-") ||
+        this.isWord(m, "TO_DATE", "SYSDATE", "DATE"))) return null;
+    const right = this.expression(m, j);
+    return right === null ? null : this.conversion(m, right[0]);
+  }
+
+  // Texte littéral en k qui ressemble à une heure ('18', '18:00', '18h30') et comparé à une
+  // expression : texte traduit de celle-ci, sinon null.
+  hourOperand(k, j, prevText) {
+    if (this.t[k][0] !== "str" || !HOUR_LITERAL.test(this.t[k][1])) return null;
+    if (prevText !== null && (this.isOp(k - 1, ...COMPARISONS) || this.isWord(k - 1, "BETWEEN"))) return prevText;
+    if (!this.isOp(k + 1, ...COMPARISONS) || k + 2 >= j) return null;
+    const right = this.expression(k + 2, j);
+    return right === null ? null : right[1];
+  }
+
   transform(i, j, top = false) {
     const out = [];
     let k = i;
+    let prev = null;        // début de l'expression précédente
+    let prevText = null;    // et sa traduction
+    let assigning = false;  // dans UPDATE … SET : « = » affecte, il ne compare pas
     while (k < j) {
       if (k > i) out.push(this.gap(k - 1, k));
       const statementStart = top && (k === 0 || this.isOp(k - 1, ";"));
@@ -423,10 +464,21 @@ export class Rewriter {
       }
       const res = this.expression(k, j);
       if (res === null) {
+        if (this.isWord(k, "SET")) assigning = true;
+        else if (this.isWord(k, "WHERE") || this.isOp(k, ";")) assigning = false;
         out.push(this.isWord(k, "MINUS") ? "EXCEPT" : this.t[k][1]);
         k++;
       } else {
-        out.push(res[1]);
+        let convert = null;
+        if (!assigning && this.conversion(k, res[0]) === null && !this.isWord(k, "ORA_AS_NUM", "ORA_AS_DATE")) {
+          convert = this.conversionFromRight(k, res[0], j);
+          if (convert === null && prev !== null && this.isOp(k - 1, ...COMPARISONS)) convert = this.conversion(prev, k - 1);
+        }
+        const other = !assigning && res[0] === k + 1 ? this.hourOperand(k, j, prevText) : null;
+        if (other !== null) out.push(`ORA_HOUR_TEXT(${res[1]}, ${other})`);
+        else out.push(convert ? `${convert}(${res[1]})` : res[1]);
+        prevText = res[1];
+        prev = k;
         k = res[0];
       }
     }
@@ -1464,6 +1516,54 @@ export function oraCastDate(v) {
   return oraToDate(v, null);
 }
 
+// Opérande comparé à une date : Oracle convertit un texte en date avec le format par
+// défaut, ce qui échoue pour une heure « HH:MM » (SQLite comparerait deux textes).
+export function oraAsDate(v) {
+  if (v === null || asDate(v) !== null) return v;
+  if (typeof v === "number") throw "ORA-00932: inconsistent datatypes: expected NUMBER got DATE";
+  try {
+    return oraToDate(v, null);
+  } catch (e) {
+    throw `${e} - « ${v} » est un texte, pas une date : comparez-le à un texte de même forme, ` +
+      "ou convertissez-le avec TO_DATE(colonne, format)";
+  }
+}
+
+// Opérande comparé à un nombre : Oracle convertit un texte en nombre, ce qui échoue pour
+// une heure « HH:MM » (SQLite classerait tout texte après les nombres).
+export function oraAsNum(v) {
+  if (v === null || typeof v === "number") return v;
+  if (asDate(v) !== null) {
+    throw "ORA-00932: inconsistent datatypes: expected DATE got NUMBER - une date ou une heure ne se compare " +
+      "pas à un nombre : utilisez TO_DATE('18', 'HH24') par exemple";
+  }
+  try {
+    return num(v);
+  } catch (e) {
+    throw `${e} - « ${v} » est un texte, pas un nombre : comparez-le à un texte, entre apostrophes`;
+  }
+}
+
+// Littéral texte qui ressemble à une heure, comparé à v : Oracle refuse si v est une date
+// (type DATE), car le texte ne suit pas le format de date par défaut ; si v est un nombre,
+// le texte est converti.
+export function oraHourText(literal, v) {
+  if (asDate(v) !== null) {
+    throw `ORA-01843: not a valid month - « ${literal} » est un texte, alors que la colonne est de type DATE : ` +
+      "comparez-la à TO_DATE('18', 'HH24') ou TO_DATE('18:00', 'HH24:MI') par exemple";
+  }
+  return typeof v === "number" && NUM_RE.test(literal.trim()) ? num(literal) : literal;
+}
+
+// Affichage d'une heure seule : TO_DATE sans jour donne le 1er du mois courant ; la page et
+// les empreintes n'en gardent que « HH:MM », sinon le résultat attendu changerait chaque mois.
+export function hourOnly(v) {
+  const dt = asDate(v);
+  if (dt === null || dt[1] === 0) return v;
+  const [y, m, d] = parts(dt), [nowY, nowM] = parts(now());
+  return y === nowY && m === nowM && d === 1 ? v.slice(11, v.endsWith(":00") ? 16 : 19) : v;
+}
+
 export function oraExtract(field, v) {
   if (v === null) return null;
   const dt = asDate(v);
@@ -1489,6 +1589,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_TO_DATE: oraToDate, ORA_ADD_MONTHS: oraAddMonths,
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,
   ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
+  ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.

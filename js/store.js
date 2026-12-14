@@ -1,4 +1,4 @@
-// store.js - persistance des réponses (localStorage) et export .sql.
+// store.js - persistance des réponses (localStorage), export .sql et reprise d'un export.
 //
 // Les réponses restent dans le navigateur de l'étudiant : rien n'est envoyé à un
 // serveur. La clé inclut l'identifiant du TD et une version de schéma (v1) : ne la
@@ -54,6 +54,9 @@ function keyboardSafe(text) {
     .replace(/[\u00A0\u202F\u2009]/g, " ");      // espaces insecables / fines
 }
 
+const NO_ANSWER = "-- (pas de réponse)";
+const THEORY = "-- (question de cours : réponse rédigée sur feuille)";
+
 // Construit un fichier .sql : un bloc commenté par question + la réponse (ou un
 // marqueur d'absence de réponse). L'énoncé est inséré en commentaire pour repérage.
 export function buildExport(questions, state) {
@@ -70,18 +73,50 @@ export function buildExport(questions, state) {
       lines.push(`-- Q${item.num} - ${stmt}`);
       const answer = (state.answers[item.id] || "").trim();
       if (item.expectedCols === null) {
-        lines.push("-- (question de cours : réponse rédigée sur feuille)");
+        lines.push(THEORY);
       } else if (answer) {
         // Le « ; » termine une instruction SQL ; il n'existe pas dans la notation algébrique.
         const sql = questions.mode !== "algebra";
         lines.push(sql && !answer.endsWith(";") ? answer + ";" : answer);
       } else {
-        lines.push("-- (pas de réponse)");
+        lines.push(NO_ANSWER);
       }
       lines.push("");
     }
   }
   return lines.join("\n");
+}
+
+// Relit un fichier produit par buildExport : { answers, name }, ou { error }. Une question
+// est repérée par « -- Qn - », dans l'ordre du sujet et sans comparer l'énoncé (il a pu être
+// reformulé depuis) ; seules les questions qui ont une réponse dans le fichier sont renvoyées.
+export function parseExport(questions, text) {
+  const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+  const label = `-- ${keyboardSafe(questions.tdLabel)} : `;
+  if (!lines[0].startsWith(label)) {
+    return { error: `Ce fichier n'est pas une feuille enregistrée depuis cette page (${questions.tdLabel}).` };
+  }
+  const exported = /^-- Export du \S+ - (.+)$/.exec(lines[1] || "");
+  const items = questions.sections.flatMap((s) => s.items).filter((i) => i.type === "question");
+  const answers = {};
+  let next = 0, current = null, body = [];
+  const flush = () => {
+    const answer = body.join("\n").trim();
+    if (current && answer && answer !== NO_ANSWER && answer !== THEORY) answers[current.id] = answer;
+    body = [];
+  };
+  for (const line of lines.slice(2)) {
+    const head = /^-- Q(\S+) - /.exec(line);
+    const found = head ? items.findIndex((item, i) => i >= next && String(item.num) === head[1]) : -1;
+    if (found >= 0) {
+      flush();
+      current = items[found]; next = found + 1;
+    } else {
+      body.push(line);
+    }
+  }
+  flush();
+  return { answers, name: exported ? exported[1].trim() : "" };
 }
 
 // Nom du fichier exporté : inclut le nom de l'étudiant s'il est renseigné.

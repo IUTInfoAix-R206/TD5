@@ -157,6 +157,7 @@ body {
 
 .q-actions { display: flex; align-items: center; gap: .7rem; margin: .6rem 0; }
 .run-hint { color: var(--muted); font-size: .8rem; }
+.q-partial { color: var(--muted); font-size: .85rem; margin: .4rem 0 0; }
 
 /* Table de résultat */
 .table-wrap { overflow-x: auto; margin-top: .4rem; }

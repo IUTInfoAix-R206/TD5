@@ -10,7 +10,7 @@
 // dans index.html, donc disponible en global).
 
 import {
-  translateOracle, checkOracle, registerOracleFunctions, ORACLE_SETUP_SQL, oracleHint,
+  translateOracle, checkOracle, registerOracleFunctions, ORACLE_SETUP_SQL, oracleHint, hourOnly,
 } from "./oracle-compat.js";
 import { runSessionAnswer } from "./session-grade.js";
 
@@ -92,7 +92,7 @@ export function runQuery(sql, mode = "sql") {
       cols = stmt.getColumnNames();
       rows = [];
       while (stmt.step()) {
-        rows.push(stmt.get());
+        rows.push(stmt.get().map(hourOnly));
         if (++produced > MAX_ROWS || (produced % 1000 === 0 && Date.now() - started > MAX_MS)) {
           stmt.free();
           return { error: `Requête interrompue : plus de ${MAX_ROWS} lignes ou plus de ${MAX_MS / 1000} s ` +

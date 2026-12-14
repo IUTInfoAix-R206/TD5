@@ -22,9 +22,11 @@ Ce dépôt est généré automatiquement : toute modification manuelle sera écr
 - Elles sont enregistrées **dans votre navigateur uniquement** (localStorage) :
   rien n'est envoyé à un serveur, et elles sont conservées entre les sessions sur
   le même navigateur/ordinateur.
-- Le bouton **Exporter** télécharge un fichier contenant toutes vos réponses
+- Le bouton **Enregistrer ma feuille** télécharge un fichier contenant toutes vos réponses
   (`.sql` pour un TD de SQL, `.algebre` pour un TD d'algèbre ; un bloc par
   question) : c'est ce fichier que vous pourrez rendre.
+- Le bouton **Reprendre une feuille** recharge un fichier enregistré, par exemple
+  pour continuer sur un autre ordinateur.
 - Le bouton **Tout effacer** réinitialise vos réponses.
 
 ## Notes techniques
