@@ -1,6 +1,6 @@
 // app.js - interface du TP SQL en ligne.
 
-import { initEngine, initSession, runQuery, runSession, getSchema } from "./engine.js";
+import { initEngine, runQuery, runSession, getSchema } from "./engine-client.js";
 import { gradeSession, lastResult, missingPrerequisites } from "./session-grade.js";
 import { hashResult } from "./canon.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
@@ -36,6 +36,12 @@ function statementNode(text) {
   const p = el("p", { class: "q-statement" });
   text.split(/`([^`]+)`/).forEach((part, i) => p.appendChild(i % 2 ? el("code", { text: part }) : document.createTextNode(part)));
   return p;
+}
+
+// Attend le résultat d'une exécution ; ne le signale que si l'attente se remarque.
+async function waiting(resultEl, promise) {
+  const slow = setTimeout(() => resultEl.replaceChildren(el("p", { class: "q-partial", text: "Exécution en cours…" })), 300);
+  try { return await promise; } finally { clearTimeout(slow); }
 }
 
 // ── Rendu de l'en-tête ──────────────────────────────────────────────────────
@@ -224,7 +230,9 @@ function renderHowItWorks(root) {
   const savePg = debounce(() => { try { localStorage.setItem(pgKey, textarea.value); } catch { /* ignore */ } }, 400);
   const resultEl = el("div", { class: "q-result" });
 
-  function runPg() {
+  let pgRunning = false;
+  async function runPg() {
+    if (pgRunning) return;
     const input = selectedPart(textarea) || textarea.value.trim();
     if (!input) { resultEl.replaceChildren(); return; }
     let sql = input;
@@ -232,8 +240,10 @@ function renderHowItWorks(root) {
       try { sql = compileAlgebra(input, catalog).sql; }
       catch (e) { resultEl.replaceChildren(el("div", { class: "sql-error", text: String(e && e.message || e) })); return; }
     }
-    try { resultEl.replaceChildren(renderTable(runQuery(sql, mode))); }
+    pgRunning = true;
+    try { resultEl.replaceChildren(renderTable(await waiting(resultEl, runQuery(sql, mode)))); }
     catch (e) { resultEl.replaceChildren(el("div", { class: "sql-error", text: String(e && e.message || e) })); }
+    finally { pgRunning = false; }
   }
 
   textarea.addEventListener("input", () => { sync(); savePg(); });
@@ -523,8 +533,8 @@ function renderQuestion(container, question) {
 
   async function evaluateSession(input) {
     const prefix = question.session.requires.map((id) => state.answers[id] || "");
-    const run = runSession(prefix, input, question.session.probes, question.session.mode);
-    if (run.error) return { compileError: run.error };
+    const run = await runSession(prefix, input, question.session.probes, question.session.mode);
+    if (run.error) return { compileError: run.error, interrupted: run.interrupted };
     const g = await gradeSession(question, run);
     g.state = g.exact;
     if (question.expectedCols !== null) {
@@ -553,22 +563,23 @@ function renderQuestion(container, question) {
         return { compileError: String(e && e.message || e) };
       }
     }
-    const result = runQuery(sql, mode);
-    return { result, g: await grade(question, result, input) };
+    const result = await runQuery(sql, mode);
+    return { result, g: await grade(question, result, input), interrupted: result.interrupted };
   }
 
   // Exécute la partie sélectionnée : résultat affiché, réponse ni évaluée ni modifiée.
-  function runPart(part) {
+  async function runPart(part) {
     let shown, error = null;
     try {
       if (question.session) {
         if (missing().length) return;
         const prefix = question.session.requires.map((id) => state.answers[id] || "");
-        const r = runSession(prefix, part, [], "result");
+        const r = await waiting(resultEl, runSession(prefix, part, [], "result"));
         if (r.error) error = r.error;
         else shown = renderSteps(r.steps);
       } else {
-        shown = renderTable(runQuery(mode === "algebra" ? compileAlgebra(part, catalog).sql : part, mode));
+        const sql = mode === "algebra" ? compileAlgebra(part, catalog).sql : part;
+        shown = renderTable(await waiting(resultEl, runQuery(sql, mode)));
       }
     } catch (e) {
       error = String(e && e.message || e);
@@ -578,7 +589,14 @@ function renderQuestion(container, question) {
       text: "Sélection exécutée seule, sans évaluation. Désélectionnez pour évaluer la réponse entière." }));
   }
 
+  let running = false;
   async function run() {
+    if (running) return;
+    running = true;
+    try { await runAnswer(); } finally { running = false; }
+  }
+
+  async function runAnswer() {
     const input = textarea.value.trim();
     if (!input) {
       resultEl.replaceChildren();
@@ -589,9 +607,10 @@ function renderQuestion(container, question) {
     state.answers[question.id] = textarea.value;
     store.save(state);
     const part = selectedPart(textarea);
-    if (part) { runPart(part); return; }
+    if (part) return runPart(part);
     try {
-      const { result, g, compileError, steps, locked } = await evaluate(input);
+      const { result, g, compileError, steps, locked, interrupted } = await waiting(resultEl, evaluate(input));
+      tooLong = interrupted ? input : null;
       if (locked) return;
       if (steps) {
         resultEl.replaceChildren(renderSteps(steps));
@@ -635,14 +654,17 @@ function renderQuestion(container, question) {
     status.className = "q-status " + (exact ? "ok" : "");
   }
 
-  // Réévalue la réponse enregistrée (au chargement, ou quand un prérequis change).
+  // Réévalue la réponse enregistrée (au chargement, ou quand un prérequis change). Une réponse
+  // déjà interrompue n'est pas relancée : elle ferait attendre toute la page à chaque fois.
+  let tooLong = null;
   async function restore() {
     refreshLock();
     const input = textarea.value.trim();
     setStatus(false);
-    if (!input || missing().length) return;
+    if (!input || input === tooLong || missing().length) return;
     try {
-      const { g } = await evaluate(input);
+      const { g, interrupted } = await evaluate(input);
+      if (interrupted) tooLong = input;
       if (g) setStatus(question.session ? g.exact : g.kind === "exact");
     } catch { /* ignore */ }
   }
@@ -723,8 +745,7 @@ async function main() {
   const status = el("p", { class: "engine-status", text: "Chargement de SQLite (WASM)…" });
   root.appendChild(status);
   try {
-    await initEngine(questions.database.schemaFile, questions.database.insertFile);
-    if (questions.database.oracleFile) await initSession(questions.database.oracleFile);
+    await initEngine(questions.database);
     status.remove();
     // Progression : réévalue les réponses enregistrées dans ce navigateur.
     for (const refs of cards.values()) await refs.restore();

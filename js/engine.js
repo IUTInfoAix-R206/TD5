@@ -6,8 +6,9 @@
 // jamais corrompre l'état, et il n'y a pas de « Reset » à gérer (le jeu de données
 // est minuscule, recréer la base coûte quelques millisecondes).
 //
-// `initSqlJs` est fourni par vendor/sqljs/sql-wasm.js (chargé en <script> classique
-// dans index.html, donc disponible en global).
+// Dans le navigateur, ce module tourne dans un exécutant à part (worker.js, serve-td.js) et la
+// page passe par engine-client.js ; les vérificateurs Node l'importent directement, avec
+// `initSqlJs` (vendor/sqljs/sql-wasm.js) en global.
 
 import {
   translateOracle, checkOracle, registerOracleFunctions, ORACLE_SETUP_SQL, oracleHint, hourOnly,
@@ -25,8 +26,8 @@ function registerFunctions(db) {
   registerOracleFunctions(db);
 }
 
-export async function initEngine(schemaUrl, insertUrl) {
-  SQL = await initSqlJs({ locateFile: (f) => "vendor/sqljs/" + f });
+export async function initEngine(schemaUrl, insertUrl, loaded = null) {
+  SQL = loaded ?? await initSqlJs({ locateFile: (f) => "vendor/sqljs/" + f });
   const [schema, insert] = await Promise.all([
     fetch(schemaUrl).then((r) => r.text()),
     fetch(insertUrl).then((r) => r.text()),
@@ -54,9 +55,9 @@ export function runSession(prefix, answer, probes, mode) {
   return runSessionAnswer(SQL, oracleScript, prefix, answer, probes, mode);
 }
 
-// Garde-fous : sql.js s'exécute dans le fil principal ; une requête sans fin (CTE
-// récursive infinie, produit cartésien énorme) figerait l'onglet. On l'interrompt
-// au-delà de MAX_ROWS lignes produites ou de MAX_MS millisecondes.
+// Garde-fous : une requête sans fin (CTE récursive infinie, produit cartésien énorme) est
+// interrompue au-delà de MAX_ROWS lignes produites ou de MAX_MS millisecondes. Si elle ne
+// produit aucune ligne (COUNT, ORDER BY), c'est l'exécutant qui est arrêté (interruptible.js).
 const MAX_ROWS = 100000;
 const MAX_MS = 5000;
 
