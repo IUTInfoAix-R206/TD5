@@ -415,6 +415,22 @@ export class Rewriter {
     return right === null ? null : right[1];
   }
 
+  // « x [NOT] LIKE … » et « x [NOT] IN ('18:00', …) » : x, s'il est une date, est converti en
+  // texte (LIKE) ou refusé (IN). Renvoie la traduction de x, ou null si rien n'est à changer.
+  textOperand(k, nxt, text) {
+    if (this.isWord(k, "ORA_DATE_TEXT", "ORA_NOT_DATE")) return null;
+    const m = this.isWord(nxt, "NOT") ? nxt + 1 : nxt;
+    if (this.isWord(m, "LIKE")) return `ORA_DATE_TEXT(${text})`;
+    if (!this.isWord(m, "IN") || !this.isOp(m + 1, "(")) return null;
+    const close = this.matchParen(m + 1, this.t.length);
+    if (close === null) return null;
+    // Que des heures avec séparateur : un texte numérique ('18') doit garder la conversion de SQLite.
+    const items = this.splitTop(m + 2, close);
+    const hours = items.every(([a, b]) => b === a + 1 && this.t[a][0] === "str" &&
+      HOUR_LITERAL.test(this.t[a][1]) && /[:hH]/.test(this.t[a][1]));
+    return hours ? `ORA_NOT_DATE(${text}, ${this.t[m + 2][1]})` : null;
+  }
+
   transform(i, j, top = false) {
     const out = [];
     let k = i;
@@ -476,7 +492,7 @@ export class Rewriter {
         }
         const other = !assigning && res[0] === k + 1 ? this.hourOperand(k, j, prevText) : null;
         if (other !== null) out.push(`ORA_HOUR_TEXT(${res[1]}, ${other})`);
-        else out.push(convert ? `${convert}(${res[1]})` : res[1]);
+        else out.push(convert ? `${convert}(${res[1]})` : this.textOperand(k, res[0], res[1]) ?? res[1]);
         prevText = res[1];
         prev = k;
         k = res[0];
@@ -1011,8 +1027,10 @@ function numText(x) {
   return sign + (ip === "0" ? "" : ip) + "." + fp;
 }
 
+// Conversion implicite en texte. Une date avec heure suit le format par défaut d'Oracle (sans
+// l'heure) ; une date seule reste en ISO, comme elle est affichée.
 function text(v) {
-  if (typeof v === "string") return v;
+  if (typeof v === "string") return oraDateText(v);
   if (typeof v === "number") return numText(v);
   throw "ORA-00932: inconsistent datatypes";
 }
@@ -1330,7 +1348,7 @@ export function oraToChar(v, fmt) {
 
 export function oraToDate(v, fmt) {
   if (v === null) return null;
-  const s = text(v);
+  const s = typeof v === "string" ? v : text(v);   // un texte se lit tel quel
   fmt = fmt === null ? "DD-MON-RR" : text(fmt);
   const [nowY, nowM] = parts(now());
   let y = null, mo = null, d = 1, h = 0, mi = 0, sec = 0, pm = null;
@@ -1557,6 +1575,17 @@ export function oraHourText(literal, v) {
 
 // Affichage d'une heure seule : TO_DATE sans jour donne le 1er du mois courant ; la page et
 // les empreintes n'en gardent que « HH:MM », sinon le résultat attendu changerait chaque mois.
+export function oraDateText(v) {
+  const dt = asDate(v);
+  return dt !== null && dt[1] !== 0 ? formatDate(dt, "DD-MON-RR") : v;
+}
+
+// x IN ('18:00', …) : refusé si x est une date, comme x = '18:00'.
+export function oraNotDate(v, literal) {
+  oraHourText(literal, v);
+  return v;
+}
+
 export function hourOnly(v) {
   const dt = asDate(v);
   if (dt === null || dt[1] === 0) return v;
@@ -1590,6 +1619,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,
   ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
   ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
+  ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.
