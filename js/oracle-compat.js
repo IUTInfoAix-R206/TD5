@@ -9,7 +9,7 @@
 //
 // translateOracle(sql), idempotente, laisse intacts chaînes, identifiants entre guillemets,
 // commentaires et instructions CREATE TABLE / ALTER TABLE (SQLite y interdit les fonctions
-// non déterministes, que sql.js ne sait pas déclarer) :
+// non déterministes, que sql.js ne sait pas déclarer), sauf la requête d'un CREATE TABLE … AS :
 //   - comparaisons quantifiées ALL / ANY / SOME (sql-quantifiers.js) ;
 //   - opérateurs binaires + - / || → ORA_ADD, ORA_SUB, ORA_DIV, ORA_CONCAT, en respectant
 //     les priorités (|| > * / % > + -), l'associativité à gauche et le moins unaire ;
@@ -467,13 +467,22 @@ export class Rewriter {
       if (k > i) out.push(this.gap(k - 1, k));
       const statementStart = top && (k === 0 || this.isOp(k - 1, ";"));
       if (statementStart && this.isWord(k, "CREATE", "ALTER") && this.isWord(k + 1, "TABLE")) {
-        let m = k, depth = 0;
+        let m = k, depth = 0, as = -1;
         while (m < j - 1 && !(depth === 0 && this.isOp(m, ";"))) {
+          if (depth === 0 && as < 0 && this.isWord(m, "AS")) as = m;
           depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
           m++;
         }
-        out.push(this.src.slice(this.t[k][2], this.t[m][3]));
-        k = m + 1;
+        if (as < 0 || !this.isWord(k, "CREATE")) {
+          out.push(this.src.slice(this.t[k][2], this.t[m][3]));
+          k = m + 1;
+          continue;
+        }
+        // CREATE TABLE … AS requête : la définition reste intacte, la requête est traduite.
+        const end = this.isOp(m, ";") ? m : m + 1;
+        out.push(this.src.slice(this.t[k][2], this.t[as][3]) + this.gap(as, as + 1));
+        out.push(this.transform(as + 1, end));
+        k = end;
         continue;
       }
       if (this.isWord(k, "ORDER") && this.isWord(k + 1, "BY")) {
@@ -801,14 +810,18 @@ class Checker extends Rewriter {
     const role = new Array(n).fill("col");
     // Rôle imposé par le mot qui précède : relation après INTO, UPDATE, TABLE, VIEW,
     // REFERENCES ou RENAME TO (et ON d'un CREATE INDEX) ; contrainte après CONSTRAINT ;
-    // index après INDEX.
+    // index après INDEX. Un nom qualifié par un schéma (app."Tq") se lit comme sans lui.
+    const schema = (m) => m > 1 && this.isOp(m - 1, ".") && ["id", "qid"].includes(this.t[m - 2][0]);
+    const named = (k) => this.isOp(k + 1, ".") && ["id", "qid"].includes(this.t[k + 2]?.[0]) ? k + 2 : k;
     const forced = new Array(n).fill(null);
     for (let m = 1; m < n; m++) {
       if (!quoted(m)) continue;
-      if (this.isWord(m - 1, "INTO", "UPDATE", "TABLE", "VIEW", "REFERENCES") ||
-          (this.isWord(m - 1, "TO") && this.isWord(m - 2, "RENAME"))) forced[m] = "rel";
-      else if (this.isWord(m - 1, "CONSTRAINT")) forced[m] = "con";
-      else if (this.isWord(m - 1, "INDEX")) forced[m] = "idx";
+      const p = schema(m) ? m - 2 : m;
+      if (p < 1) continue;
+      if (this.isWord(p - 1, "INTO", "UPDATE", "TABLE", "VIEW", "REFERENCES") ||
+          (this.isWord(p - 1, "TO") && this.isWord(p - 2, "RENAME"))) forced[m] = "rel";
+      else if (this.isWord(p - 1, "CONSTRAINT")) forced[m] = "con";
+      else if (this.isWord(p - 1, "INDEX")) forced[m] = "idx";
     }
     // LDD : noms créés. asQuery : instructions dont la requête nomme les colonnes créées
     // (CREATE VIEW … AS SELECT, CREATE TABLE … AS SELECT).
@@ -829,15 +842,16 @@ class Checker extends Rewriter {
       const made = created[s];
       let k = st;
       if (this.isWord(k, "CREATE") && this.isWord(k + 1, "INDEX", "UNIQUE", "BITMAP")) {
-        k += this.isWord(k + 1, "INDEX") ? 2 : 3;
+        k = named(k + (this.isWord(k + 1, "INDEX") ? 2 : 3));
         if (quoted(k)) made.idx.add(this.t[k][1]);
-        if (this.isWord(k + 1, "ON") && quoted(k + 2)) forced[k + 2] = "rel";
+        const on = named(k + 2);
+        if (this.isWord(k + 1, "ON") && quoted(on)) forced[on] = "rel";
       } else if (this.isWord(k, "CREATE")) {
         k++;
         while (this.isWord(k, "OR", "REPLACE", "FORCE", "NOFORCE", "GLOBAL", "PRIVATE", "TEMPORARY")) k++;
         if (!this.isWord(k, "TABLE", "VIEW")) return;
         const view = this.isWord(k, "VIEW");
-        k++;
+        k = named(k + 1);
         if (quoted(k)) made.rel.add(this.t[k][1]);
         k++;
         if (this.isOp(k, "(")) {
@@ -990,6 +1004,11 @@ class Checker extends Rewriter {
     const relation = unknown.find((m) => names.role[m] === "rel" && !this.isOp(m + 1, "."));
     if (relation !== undefined) {
       return `ORA-00942: table or view ${this.t[relation][1]} does not exist - entre guillemets doubles, ` +
+        "un nom respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
+    }
+    const index = unknown.find((m) => names.role[m] === "idx");
+    if (index !== undefined) {
+      return `ORA-01418: specified index does not exist - ${this.t[index][1]} : entre guillemets doubles, ` +
         "un nom respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
     if (unknown.length) {

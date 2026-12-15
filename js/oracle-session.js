@@ -800,7 +800,9 @@ export class Session {
       this.refreshDictionary();
       this.sql("COMMIT");
       // Seuls les noms créés (table, vue et leurs colonnes) : pas un alias ou un WITH du corps.
+      // Un nom supprimé (DROP TABLE, DROP VIEW, DROP COLUMN, RENAME) n'est plus connu.
       const names = new Set([...this.tables, ...this.views].flatMap((o) => [o.name, ...o.cols.map((c) => c.name)]));
+      for (const text of this.quoted) if (!names.has(text.slice(1, -1))) this.quoted.delete(text);
       for (const [kind, text] of created?.t ?? []) {
         const inner = text.slice(1, -1);
         if (kind === "qid" && text.startsWith('"') && inner !== inner.toUpperCase() && names.has(inner)) this.quoted.add(text);
