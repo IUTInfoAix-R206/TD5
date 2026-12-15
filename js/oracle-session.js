@@ -558,7 +558,7 @@ export class Session {
   // ── Interrogation et LMD ───────────────────────────────────────────────────
 
   query(statement) {
-    const error = checkOracle(statement, this.quoted);
+    const error = checkOracle(statement, this.quoted, () => schemaOf(this.db));
     if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
     const tokens = new Rewriter(statement);
     let depth = 0;
@@ -584,7 +584,7 @@ export class Session {
   }
 
   dml(statement) {
-    const error = checkOracle(statement, this.quoted);
+    const error = checkOracle(statement, this.quoted, () => schemaOf(this.db));
     if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
     const p = new Parser(statement);
     const verb = p.t[0][1].toUpperCase();
@@ -1360,7 +1360,7 @@ export class Session {
     if (option && !(check || readOnly)) fail("ORA-00933: SQL command not properly ended");
     if (start >= end) fail("ORA-00928: missing SELECT keyword");
     const body = p.text(start, end);
-    const error = checkOracle(body, this.quoted);
+    const error = checkOracle(body, this.quoted, () => schemaOf(this.db));
     if (error) fail(error);
     if (existing) {
       this.sql(`DROP VIEW ${quote(existing.name)}`);

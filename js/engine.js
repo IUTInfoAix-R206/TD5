@@ -22,6 +22,7 @@ import { executeAll } from "./execute.js";
 let SQL = null;
 let snapshot = null;
 let schemaCache = null;
+let tablesCache = null;
 let oracleScript = null;
 
 // Fonctions de compatibilité Oracle (ORA_*, LIKE sensible à la casse), réenregistrées
@@ -43,6 +44,7 @@ export async function initEngine(schemaUrl, insertUrl, loaded = null) {
   db.run(ORACLE_SETUP_SQL); // table DUAL
   snapshot = db.export();
   schemaCache = null;
+  tablesCache = null;
   db.close();
 }
 
@@ -66,13 +68,27 @@ export function runSession(prefix, answer, probes, mode) {
 //   et hors syntaxe Oracle → exécuté tel quel (identifiants entre guillemets compris).
 // Renvoie { cols, rows } (résultat de la DERNIÈRE instruction) ou { error } ; une requête
 // arrêtée par les garde-fous (execute.js) donne { error, interrupted: true }.
+// Tables et colonnes de l'instantané ({ table: [colonnes] }), lues une fois : le contrôle des
+// alias de colonne (checkOracle) distingue ainsi un alias d'une vraie colonne.
+function snapshotTables() {
+  if (!tablesCache) {
+    const db = new SQL.Database(snapshot);
+    try {
+      tablesCache = schemaOf(db);
+    } finally {
+      db.close();
+    }
+  }
+  return tablesCache;
+}
+
 export function runQuery(sql, mode = "sql") {
   if (!SQL || !snapshot) {
     return { error: "Le moteur SQL est encore en cours de chargement : réessayez dans un instant." };
   }
   const oracle = mode !== "algebra";
   // Contrôles stricts : refuse ce qu'Oracle refuserait (GROUP BY, alias AS, guillemets…).
-  const strict = oracle ? checkOracle(sql) : null;
+  const strict = oracle ? checkOracle(sql, null, snapshotTables) : null;
   if (strict) {
     const db = new SQL.Database(snapshot);
     try {

@@ -762,7 +762,9 @@ class Checker extends Rewriter {
       }
     }
     if (having) {
-      const name = this.uncovered(having[0], having[1], keys, columns);
+      // Oracle 23ai admet dans HAVING les alias de colonne du SELECT (« HAVING nb > 1 »).
+      const aliases = items.filter(([, , a]) => a).map(([, , a]) => [null, a.replace(/^"|"$/g, "")]);
+      const name = this.uncovered(having[0], having[1], keys, columns.concat(aliases));
       if (name) return ORA_00979(name, "dans HAVING, une colonne doit être groupée ou agrégée");
     }
     return null;
@@ -986,6 +988,115 @@ class Checker extends Rewriter {
     return { visible, role };
   }
 
+  // Alias de colonne employé hors des clauses qui l'admettent. Oracle 23ai lit un alias du
+  // SELECT dans GROUP BY, HAVING et ORDER BY de son bloc, mais pas dans WHERE, ON,
+  // START WITH / CONNECT BY, ni dans les sous-requêtes (ORA-00904) ; SQLite, lui, l'accepte.
+  // Un nom de vraie colonne reste la colonne : colonne d'une table du FROM du bloc ou d'un
+  // bloc englobant (schema), colonne créée par le LDD du texte, liste de colonnes d'un WITH,
+  // alias d'une table dérivée, d'un WITH ou de la requête d'un CREATE VIEW / TABLE … AS.
+  // Sans schéma, pas de contrôle.
+  aliasMisuse(schema) {
+    const n = this.t.length;
+    const op = (m, ...x) => m >= 0 && this.isOp(m, ...x);
+    const word = (m, ...x) => m >= 0 && this.isWord(m, ...x);
+    const name = (m) => (this.t[m][0] === "qid" ? this.t[m][1].slice(1, -1) : this.t[m][1].toUpperCase());
+    const isName = (m) => m >= 0 && m < n && ((this.t[m][0] === "qid" && this.t[m][1].startsWith('"')) ||
+      (this.t[m][0] === "id" && !KEYWORDS.has(this.t[m][1].toUpperCase())));
+    // Colonnes de chaque table du schéma, sous les deux casses (nom SQLite tel qu'écrit,
+    // et en majuscules comme Oracle le lit sans guillemets).
+    const tableColumns = new Map();
+    for (const [table, cols] of Object.entries(schema ?? {})) {
+      const set = new Set();
+      for (const c of cols ?? []) { set.add(String(c)); set.add(String(c).toUpperCase()); }
+      tableColumns.set(table, set);
+      tableColumns.set(table.toUpperCase(), set);
+    }
+    const real = new Set();
+    // LDD du texte et listes de colonnes : noms après « ( », « , », ADD ou TO d'un CREATE / ALTER,
+    // et colonnes d'un « nom (a, b) AS ( » (WITH).
+    for (let m = 0, ddl = false; m < n; m++) {
+      if (m === 0 || op(m - 1, ";")) ddl = word(m, "CREATE", "ALTER");
+      if (ddl && isName(m) && (op(m - 1, "(", ",") || word(m - 1, "ADD", "TO"))) real.add(name(m));
+      if (op(m, "(") && m > 0 && isName(m - 1)) {
+        const g = this.matchParen(m, n);
+        if (g !== null && word(g + 1, "AS") && op(g + 2, "(")) {
+          for (let j = m + 1; j < g; j++) if (isName(j)) real.add(name(j));
+        }
+      }
+    }
+    // Blocs SELECT : fin, clauses, alias (nom → position de sa définition).
+    const blocks = [];
+    for (let k = 0; k < n; k++) {
+      if (!word(k, "SELECT")) continue;
+      const end = this.blockEnd(k);
+      const pos = this.clauses(k, end);
+      const first = Object.keys(pos).length ? Math.min(...Object.values(pos)) : end;
+      const aliases = new Map();
+      for (const [, e, alias] of this.selectItems(k + 1, first)) {
+        if (alias) { const at = word(e, "AS") ? e + 1 : e; aliases.set(name(at), at); }
+      }
+      // Requête qui nomme des colonnes : table dérivée, WITH, CREATE VIEW / TABLE … AS.
+      const opener = op(k - 1, "(") ? k - 2 : k - 1;
+      const exported = word(k - 1, "AS") || (op(k - 1, "(") &&
+        (opener < 0 || word(opener, "FROM", "JOIN", "AS") || op(opener, ",", "(")));
+      if (exported) for (const a of aliases.keys()) real.add(a);
+      // Tables du FROM (au premier niveau du bloc) et leurs colonnes.
+      const columns = [];
+      const frm = this.region(pos, "FROM", end);
+      if (frm) {
+        for (let m = frm[0], depth = 0; m < frm[1]; m++) {
+          if (depth === 0 && isName(m) && (word(m - 1, "FROM", "JOIN") || m === frm[0] || op(m - 1, ","))) {
+            const t = op(m + 1, ".") && isName(m + 2) ? m + 2 : m;  // schéma.table
+            const cols = tableColumns.get(this.t[t][0] === "qid" ? name(t) : this.t[t][1]) ?? tableColumns.get(name(t));
+            if (cols) columns.push(cols);
+          }
+          depth += (op(m, "(") ? 1 : 0) - (op(m, ")") ? 1 : 0);
+        }
+      }
+      blocks.push({ k, end, pos, aliases, columns });
+    }
+    const own = (m) => {
+      let best = null;
+      for (const b of blocks) if (b.k < m && m < b.end && (best === null || b.k > best.k)) best = b;
+      return best;
+    };
+    const parentOf = new Map(blocks.map((b) => [b, own(b.k)]));
+    for (const b of blocks) {
+      // Conditions du bloc : WHERE, START WITH, CONNECT BY, et ON des jointures du FROM.
+      const ranges = [this.region(b.pos, "WHERE", b.end), this.region(b.pos, "START", b.end, 2),
+        this.region(b.pos, "CONNECT", b.end, 2)].filter(Boolean);
+      const frm = this.region(b.pos, "FROM", b.end);
+      if (frm) {
+        for (let m = frm[0], depth = 0, start = null; m <= frm[1]; m++) {
+          const stop = m === frm[1] || (depth === 0 && (op(m, ",") ||
+            word(m, "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "USING")));
+          if (stop && start !== null) { ranges.push([start, m]); start = null; }
+          if (m === frm[1]) break;
+          if (depth === 0 && word(m, "ON")) start = m + 1;
+          depth += (op(m, "(") ? 1 : 0) - (op(m, ")") ? 1 : 0);
+        }
+      }
+      for (const [a, z] of ranges) {
+        for (let m = a; m < z; m++) {
+          if (!isName(m) || op(m - 1, ".", ":") || op(m + 1, ".", "(") || own(m) !== b) continue;
+          const text = name(m);
+          if (real.has(text)) continue;
+          let column = false;
+          for (let c = b; c && !column; c = parentOf.get(c)) column = c.columns.some((cols) => cols.has(text));
+          if (column) continue;
+          for (let c = b; c; c = parentOf.get(c)) {
+            if (c.aliases.has(text)) {
+              return `ORA-00904: "${text}": invalid identifier - « ${text} » est un alias défini dans le SELECT` +
+                (c === b ? "" : " d'une requête englobante") + " : Oracle ne l'admet que dans GROUP BY, HAVING et " +
+                "ORDER BY de son bloc ; dans une condition, répétez l'expression ou passez par une sous-requête";
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   runChecks() {
     // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
     // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).
@@ -1015,6 +1126,10 @@ class Checker extends Rewriter {
       return `ORA-00904: ${this.t[unknown[0]][1]}: invalid identifier - entre guillemets doubles, un identifiant ` +
         "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
+    if (this.schema) {
+      const err = this.aliasMisuse(this.schema());
+      if (err) return err;
+    }
     for (let m = 0; m < this.t.length; m++) {
       if (this.isWord(m, "SELECT")) {
         const err = this.checkBlock(m);
@@ -1029,9 +1144,13 @@ class Checker extends Rewriter {
 // alors que SQLite l'accepterait ; null sinon. Appelé avant l'exécution.
 // known : noms entre guillemets (avec leurs guillemets, "Tq") créés avec cette casse par une
 // session (oracle-session.js) ; acceptés comme ceux que la requête définit elle-même.
-export function checkOracle(sql, known = null) {
+// schema : fonction qui renvoie { table: [colonnes] } (schemaOf), pour distinguer un alias de
+// colonne d'une vraie colonne ; sans elle, l'emploi des alias hors de leurs clauses n'est pas
+// contrôlé.
+export function checkOracle(sql, known = null, schema = null) {
   const checker = new Checker(sql);
   checker.known = known instanceof Set ? known : null;
+  checker.schema = typeof schema === "function" ? schema : null;
   return checker.runChecks();
 }
 
