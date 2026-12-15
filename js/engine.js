@@ -16,6 +16,7 @@ import {
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { runSessionAnswer } from "./session-grade.js";
+import { executeAll } from "./execute.js";
 
 let SQL = null;
 let snapshot = null;
@@ -57,18 +58,13 @@ export function runSession(prefix, answer, probes, mode) {
   return runSessionAnswer(SQL, oracleScript, prefix, answer, probes, mode);
 }
 
-// Garde-fous : une requête sans fin (CTE récursive infinie, produit cartésien énorme) est
-// interrompue au-delà de MAX_ROWS lignes produites ou de MAX_MS millisecondes. Si elle ne
-// produit aucune ligne (COUNT, ORDER BY), c'est l'exécutant qui est arrêté (interruptible.js).
-const MAX_ROWS = 100000;
-const MAX_MS = 5000;
-
 // Exécute une requête sur une base fraîche.
 // mode "sql" : SQL écrit par l'étudiant, en syntaxe Oracle → contrôles stricts puis
 //   traduction Oracle → SQLite (oracle-compat.js).
 // mode "algebra" : SQL généré par le compilateur d'algèbre (algebra.js), déjà en SQLite
 //   et hors syntaxe Oracle → exécuté tel quel (identifiants entre guillemets compris).
-// Renvoie { cols, rows } (résultat de la DERNIÈRE instruction) ou { error }.
+// Renvoie { cols, rows } (résultat de la DERNIÈRE instruction) ou { error } ; une requête
+// arrêtée par les garde-fous (execute.js) donne { error, interrupted: true }.
 export function runQuery(sql, mode = "sql") {
   if (!SQL || !snapshot) {
     return { error: "Le moteur SQL est encore en cours de chargement : réessayez dans un instant." };
@@ -93,27 +89,11 @@ export function runQuery(sql, mode = "sql") {
   try {
     // Traduit la syntaxe Oracle en SQL exécutable par SQLite (voir oracle-compat.js).
     if (oracle) sql = translateOracle(sql);
-    const started = Date.now();
-    let produced = 0;
-    let cols = [];
-    let rows = [];
-    let sawStatement = false;
-    for (const stmt of db.iterateStatements(sql)) {
-      cols = stmt.getColumnNames().map(scalarHeader);
-      rows = [];
-      while (stmt.step()) {
-        rows.push(stmt.get().map(hourOnly));
-        if (++produced > MAX_ROWS || (produced % 1000 === 0 && Date.now() - started > MAX_MS)) {
-          stmt.free();
-          return { error: `Requête interrompue : plus de ${MAX_ROWS} lignes ou plus de ${MAX_MS / 1000} s ` +
-            "(requête récursive sans fin ou produit cartésien trop grand ?)" };
-        }
-      }
-      sawStatement = true;
-    }
-    if (!sawStatement) return { cols: [], rows: [], empty: true };
-    return { cols, rows };
+    const last = executeAll(db, sql, hourOnly);
+    if (!last) return { cols: [], rows: [], empty: true };
+    return { cols: last.cols.map(scalarHeader), rows: last.rows };
   } catch (e) {
+    if (e.interrupted) return { error: e.message, interrupted: true };
     // Message d'Oracle et explication en français (error-explain.js).
     const message = String(e.message || e);
     return { error: oracle ? explainError(original, message, () => schemaOf(db)) : message };

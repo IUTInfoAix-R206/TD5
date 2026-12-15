@@ -2,8 +2,10 @@
 // dépasse le délai. SQLite ne rend pas la main pendant une requête : exécutée dans la page,
 // une récursion sans fin suivie d'un COUNT ou d'un ORDER BY la figerait.
 
+import { MAX_MS } from "./execute.js";
+
 const OPENING_LIMIT = 30000; // chargement de la base, réseau compris
-const LIMIT = 6000; // ms ; au-dessus des 5 s de engine.js et oracle-session.js
+const LIMIT = MAX_MS + 1000; // ms ; au-dessus des garde-fous d'execute.js
 
 // Résultat d'une demande interrompue.
 export const interruptedMessage = (limit = LIMIT) => `Requête interrompue : plus de ${limit / 1000} s ` +
