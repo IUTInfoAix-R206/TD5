@@ -1,7 +1,8 @@
 // app.js - interface du TP SQL en ligne.
 
 import { initEngine, runQuery, runSession, getSchema } from "./engine-client.js";
-import { gradeSession, lastResult, missingPrerequisites } from "./session-grade.js";
+import { gradeSession, lastResult } from "./session-grade.js";
+import { makeSheet } from "./sheet.js";
 import { hashResult } from "./canon.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { highlightSQL, highlightAlgebra } from "./highlight.js";
@@ -17,7 +18,7 @@ let catalog = null;     // schéma des tables (mode algèbre)
 // algèbre, le SQL compilé depuis la saisie de l'étudiant (jamais la correction).
 let showSql = false;
 let state = { answers: {}, name: "" };
-const cards = new Map(); // id -> { statusEl, resultEl, feedbackEl }
+let sheet = null;       // feuille de réponses (sheet.js)
 
 // ── Utilitaires DOM ─────────────────────────────────────────────────────────
 
@@ -42,15 +43,6 @@ function statementNode(text) {
 async function waiting(resultEl, promise) {
   const slow = setTimeout(() => resultEl.replaceChildren(el("p", { class: "q-partial", text: "Exécution en cours…" })), 300);
   try { return await promise; } finally { clearTimeout(slow); }
-}
-
-// Exécutions et réévaluations passent une par une sur toute la page : les questions LDD/LMD
-// lisent l'état d'autres questions, qui ne doit pas changer pendant ce temps.
-let turns = Promise.resolve();
-function takeTurn(task) {
-  const done = turns.then(task);
-  turns = done.catch(() => {});
-  return done;
 }
 
 // ── Rendu de l'en-tête ──────────────────────────────────────────────────────
@@ -83,17 +75,17 @@ function renderHeader(root) {
     const file = fileInput.files[0];
     fileInput.value = "";
     if (!file) return;
-    const sheet = parseExport(questions, await file.text());
-    if (sheet.error) { alert(sheet.error); return; }
-    const ids = Object.keys(sheet.answers);
+    const saved = parseExport(questions, await file.text());
+    if (saved.error) { alert(saved.error); return; }
+    const ids = Object.keys(saved.answers);
     if (!ids.length) { alert("Cette feuille ne contient aucune réponse."); return; }
     const replaced = ids.filter((id) => {
       const old = (state.answers[id] || "").trim();
-      return old && old.replace(/;$/, "") !== sheet.answers[id].replace(/;$/, "");
+      return old && old.replace(/;$/, "") !== saved.answers[id].replace(/;$/, "");
     });
     if (replaced.length && !confirm(`Remplacer ${replaced.length} réponse(s) de cette page par celles du fichier ?`)) return;
-    Object.assign(state.answers, sheet.answers);
-    if (sheet.name) state.name = sheet.name;
+    Object.assign(state.answers, saved.answers);
+    if (saved.name) state.name = saved.name;
     store.save(state);
     location.reload();
   });
@@ -478,11 +470,9 @@ function renderQuestion(container, question) {
     highlightPre.scrollLeft = textarea.scrollLeft;
   }
 
-  const saveDebounced = debounce(() => store.save(state), 400);
   textarea.addEventListener("input", () => {
-    state.answers[question.id] = textarea.value;
+    sheet.edit(question.id, textarea.value);
     syncHighlight();
-    saveDebounced();
   });
   textarea.addEventListener("scroll", () => {
     highlightPre.scrollTop = textarea.scrollTop;
@@ -495,9 +485,8 @@ function renderQuestion(container, question) {
     getMode: () => mode,
     getSchema,
     onInsert: () => {
-      state.answers[question.id] = textarea.value;
+      sheet.edit(question.id, textarea.value);
       syncHighlight();
-      saveDebounced();
     },
   });
 
@@ -511,9 +500,8 @@ function renderQuestion(container, question) {
       const s = textarea.selectionStart, en = textarea.selectionEnd;
       textarea.value = textarea.value.slice(0, s) + "    " + textarea.value.slice(en);
       textarea.selectionStart = textarea.selectionEnd = s + 4;
-      state.answers[question.id] = textarea.value;
+      sheet.edit(question.id, textarea.value);
       syncHighlight();
-      saveDebounced();
     }
   });
   syncHighlight();
@@ -522,6 +510,7 @@ function renderQuestion(container, question) {
   const hint = el("span", { class: "run-hint", text: "Ctrl/Cmd + Entrée" });
   const resultEl = el("div", { class: "q-result" });
   const feedbackEl = el("div", { class: "q-feedback" });
+
   // Encart enseignant « SQL généré » (uniquement si ?sql en mode algèbre).
   let sqlPre = null, sqlBox = null;
   if (showSql) {
@@ -530,137 +519,79 @@ function renderQuestion(container, question) {
   }
 
   // Question LDD/LMD : bloquée tant qu'un prérequis n'est pas exact.
-  function missing() {
-    return question.session ? missingPrerequisites(question, isExact) : [];
-  }
   function refreshLock() {
     if (!lockEl) return;
-    const left = missing();
+    const left = sheet.missing(question.id);
     runBtn.disabled = left.length > 0;
     lockEl.textContent = left.length ? `🔒 Réussissez d'abord ${questionList(left)}.` : "";
   }
 
-  async function evaluateSession(input) {
-    const prefix = question.session.requires.map((id) => state.answers[id] || "");
-    const run = await runSession(prefix, input, question.session.probes, question.session.mode);
-    if (run.error) return { compileError: run.error, interrupted: run.interrupted };
-    const g = await gradeSession(question, run);
-    g.state = g.exact;
-    if (question.expectedCols !== null) {
-      const r = lastResult(run.steps);
-      g.result = r
-        ? await grade(question, { cols: r.cols, rows: r.rows }, input)
-        : { kind: "error", message: "aucune requête d'interrogation : terminez par la requête demandée" };
-      g.exact = g.state && g.result.kind === "exact";
-    }
-    return { steps: run.steps, g };
+  function setStatus(exact) {
+    status.textContent = exact ? "✓" : "";
+    status.className = "q-status " + (exact ? "ok" : "");
   }
 
-  // Compile (algèbre), exécute et évalue une saisie : { result, g } ou { compileError }.
-  async function evaluate(input) {
-    if (question.session) {
-      if (missing().length) return { locked: true };
-      return evaluateSession(input);
+  // « Exécution en cours… » si l'attente se remarque ; retiré dès que le verdict arrive.
+  let slow = null;
+  function stopWaiting() { clearTimeout(slow); slow = null; }
+
+  // Résultat d'une exécution demandée (cause « exécution »).
+  function showRun(v) {
+    const d = v.detail;
+    if (!d || v.state === "verrouillée") {
+      resultEl.replaceChildren();
+      feedbackEl.replaceChildren();
+    } else if (d.changed) {
+      resultEl.replaceChildren();
+      feedbackEl.replaceChildren(el("p", { class: "q-partial", text: "La réponse a changé pendant l'exécution : exécutez-la de nouveau." }));
+    } else if (d.internalError || d.compileError) {
+      resultEl.replaceChildren();
+      feedbackEl.replaceChildren(errorFeedback(d.internalError ? "Erreur interne : " + d.internalError : d.compileError));
+    } else if (d.steps) {
+      resultEl.replaceChildren(renderSteps(d.steps));
+      feedbackEl.replaceChildren(renderSessionFeedback(question, d.g));
+    } else {
+      resultEl.replaceChildren(renderTable(d.result));
+      feedbackEl.replaceChildren(renderFeedback(question, d.g));
     }
-    let sql = input;
-    if (mode === "algebra") {
-      try {
-        sql = compileAlgebra(input, catalog).sql;
-        if (sqlPre) sqlPre.textContent = sql;
-      } catch (e) {
-        if (sqlPre) sqlPre.textContent = "(erreur de compilation)";
-        return { compileError: String(e && e.message || e) };
-      }
-    }
-    const result = await runQuery(sql, mode);
-    return { result, g: await grade(question, result, input), interrupted: result.interrupted };
   }
 
-  // Exécute la partie sélectionnée : résultat affiché, réponse ni évaluée ni modifiée.
-  async function runPart(part) {
-    let shown, error = null;
-    try {
-      if (question.session) {
-        if (missing().length) return;
-        const prefix = question.session.requires.map((id) => state.answers[id] || "");
-        const r = await waiting(resultEl, runSession(prefix, part, [], "result"));
-        if (r.error) error = r.error;
-        else shown = renderSteps(r.steps);
-      } else {
-        const sql = mode === "algebra" ? compileAlgebra(part, catalog).sql : part;
-        shown = renderTable(await waiting(resultEl, runQuery(sql, mode)));
-      }
-    } catch (e) {
-      error = String(e && e.message || e);
+  // Résultat d'une sélection exécutée seule : ni notée ni enregistrée comme verdict.
+  function showSelection(out) {
+    if (out.state === "verrouillée") {
+      resultEl.replaceChildren();
+      feedbackEl.replaceChildren();
+      return;
     }
-    resultEl.replaceChildren(error ? el("div", { class: "sql-error", text: error }) : shown);
+    const o = out.output;
+    resultEl.replaceChildren(out.error ? el("div", { class: "sql-error", text: out.error })
+      : o.steps ? renderSteps(o.steps) : renderTable(o.result));
     feedbackEl.replaceChildren(el("p", { class: "q-partial",
       text: "Sélection exécutée seule, sans évaluation. Désélectionnez pour évaluer la réponse entière." }));
   }
 
-  let running = false;
-  async function run() {
-    if (running) return;
-    running = true;
-    try {
-      let begin;
-      const turn = new Promise((resolve) => { begin = resolve; });
-      const done = takeTurn(() => { begin(); return runAnswer(); });
-      await waiting(resultEl, turn);
-      await done;
-    } finally { running = false; }
-  }
+  sheet.subscribe((id, v, cause) => {
+    if (id !== question.id) return;
+    setStatus(v.state === "exacte");
+    refreshLock();
+    if (sqlPre && v.detail) {
+      if (v.detail.compileError && mode === "algebra") sqlPre.textContent = "(erreur de compilation)";
+      else if (v.detail.sql) sqlPre.textContent = v.detail.sql;
+    }
+    if (cause === "exécution") { stopWaiting(); showRun(v); }
+  });
 
-  async function runAnswer() {
-    const input = textarea.value.trim();
-    if (!input) {
-      resultEl.replaceChildren();
-      feedbackEl.replaceChildren();
-      setStatus(false);
-      await afterChange(question.id);
-      return;
-    }
-    state.answers[question.id] = textarea.value;
-    store.save(state);
-    const part = selectedPart(textarea);
-    if (part) return runPart(part);
+  let busy = false;
+  async function run() {
+    if (busy) return;
+    busy = true;
     try {
-      const { result, g, compileError, steps, locked, interrupted } = await waiting(resultEl, evaluate(input));
-      tooLong = interrupted ? input : null;
-      if (textarea.value.trim() !== input) { // modifiée pendant l'exécution
-        resultEl.replaceChildren();
-        feedbackEl.replaceChildren(el("p", { class: "q-partial", text: "La réponse a changé pendant l'exécution : exécutez-la de nouveau." }));
-        setStatus(false);
-        await afterChange(question.id);
-        return;
-      }
-      if (locked) return;
-      if (steps) {
-        resultEl.replaceChildren(renderSteps(steps));
-        feedbackEl.replaceChildren(renderSessionFeedback(question, g));
-        setStatus(g.exact);
-        await afterChange(question.id);
-        return;
-      }
-      if (compileError) {
-        resultEl.replaceChildren();
-        feedbackEl.replaceChildren(el("div", { class: "feedback feedback-error" }, [
-          el("span", { class: "chip chip-ko", text: "✗ " + compileError }),
-        ]));
-        setStatus(false);
-        await afterChange(question.id);
-        return;
-      }
-      resultEl.replaceChildren(renderTable(result));
-      feedbackEl.replaceChildren(renderFeedback(question, g));
-      setStatus(g.kind === "exact");
-      await afterChange(question.id);
-    } catch (e) {
-      resultEl.replaceChildren();
-      feedbackEl.replaceChildren(el("div", { class: "feedback feedback-error" }, [
-        el("span", { class: "chip chip-ko", text: "✗ Erreur interne : " + String(e && e.message || e) }),
-      ]));
-    }
+      const part = selectedPart(textarea);
+      slow = setTimeout(() => resultEl.replaceChildren(el("p", { class: "q-partial", text: "Exécution en cours…" })), 300);
+      const out = await (part ? sheet.runSelection(question.id, part) : sheet.run(question.id));
+      stopWaiting();
+      if (part && out) showSelection(out);
+    } finally { stopWaiting(); busy = false; }
   }
 
   runBtn.addEventListener("click", run);
@@ -672,29 +603,53 @@ function renderQuestion(container, question) {
   card.appendChild(feedbackEl);
   if (sqlBox) card.appendChild(sqlBox);
   container.appendChild(card);
+}
 
-  function setStatus(exact) {
-    status.textContent = exact ? "✓" : "";
-    status.className = "q-status " + (exact ? "ok" : "");
+function errorFeedback(message) {
+  return el("div", { class: "feedback feedback-error" }, [el("span", { class: "chip chip-ko", text: "✗ " + message })]);
+}
+
+// ── Évaluateur de la page (sheet.js) : exécute dans le Worker, puis note ─────
+
+// Exécute et note une réponse : { state, detail } (voir sheet.js).
+async function evaluateAnswer(question, input, prereqs) {
+  if (question.session) {
+    const run = await runSession(prereqs, input, question.session.probes, question.session.mode);
+    if (run.error) return { state: run.interrupted ? "interrompue" : "erreur", detail: { compileError: run.error } };
+    const g = await gradeSession(question, run);
+    g.state = g.exact;
+    if (question.expectedCols !== null) {
+      const r = lastResult(run.steps);
+      g.result = r
+        ? await grade(question, { cols: r.cols, rows: r.rows }, input)
+        : { kind: "error", message: "aucune requête d'interrogation : terminez par la requête demandée" };
+      g.exact = g.state && g.result.kind === "exact";
+    }
+    return { state: g.exact ? "exacte" : "inexacte", detail: { steps: run.steps, g } };
   }
-
-  // Réévalue la réponse enregistrée (au chargement, ou quand un prérequis change). Une réponse
-  // déjà interrompue n'est pas relancée : elle ferait attendre toute la page à chaque fois.
-  let tooLong = null;
-  async function restore(changed = false) {
-    if (changed) tooLong = null; // un prérequis a changé : la réponse mérite un nouvel essai
-    refreshLock();
-    const input = textarea.value.trim();
-    setStatus(false);
-    if (!input || input === tooLong || missing().length) return;
+  let sql = input;
+  if (mode === "algebra") {
     try {
-      const { g, interrupted } = await evaluate(input);
-      if (interrupted) tooLong = input;
-      if (g) setStatus(question.session ? g.exact : g.kind === "exact");
-    } catch { /* ignore */ }
+      sql = compileAlgebra(input, catalog).sql;
+    } catch (e) {
+      return { state: "erreur", detail: { compileError: String(e && e.message || e) } };
+    }
   }
+  const result = await runQuery(sql, mode);
+  const g = await grade(question, result, input);
+  const state = result.interrupted ? "interrompue" : g.kind === "exact" ? "exacte" : g.kind === "error" ? "erreur" : "inexacte";
+  return { state, detail: { result, g, sql: mode === "algebra" ? sql : null } };
+}
 
-  cards.set(question.id, { status, restore, requires: question.session?.requires ?? [] });
+// Exécute une partie de la réponse, sans la noter.
+async function executePart(question, part, prereqs) {
+  if (question.session) {
+    const r = await runSession(prereqs, part, [], "result");
+    if (r.error) throw new Error(r.error);
+    return { steps: r.steps };
+  }
+  const sql = mode === "algebra" ? compileAlgebra(part, catalog).sql : part;
+  return { result: await runQuery(sql, mode) };
 }
 
 // Question de cours : énoncé seul, sans éditeur ni auto-évaluation.
@@ -708,32 +663,10 @@ function renderTheory(container, question) {
 
 // ── Progression ─────────────────────────────────────────────────────────────
 
-function isExact(id) {
-  const refs = cards.get(id);
-  return Boolean(refs) && refs.status.textContent === "✓";
-}
-
-// Une réponse a changé : les questions LDD/LMD qui en partent sont réévaluées, dans l'ordre.
-async function afterChange(id) {
-  const changed = new Set([id]);
-  for (const [other, refs] of cards) {
-    if (!refs.requires.some((r) => changed.has(r))) continue;
-    changed.add(other);
-    await refs.restore(true);
-  }
-  updateProgress();
-}
-
-let totalQuestions = 0;
-const exactSet = new Set();
-
 function updateProgress() {
-  exactSet.clear();
-  for (const [id, refs] of cards) {
-    if (refs.status.textContent === "✓") exactSet.add(id);
-  }
   const p = document.getElementById("progress");
-  if (p) p.textContent = `Exactes : ${exactSet.size}/${totalQuestions}`;
+  const { exact, total } = sheet.progress();
+  if (p) p.textContent = `Exactes : ${exact}/${total}`;
 }
 
 // ── Amorçage ────────────────────────────────────────────────────────────────
@@ -752,6 +685,10 @@ async function main() {
   showSql = mode === "algebra" && new URLSearchParams(location.search).has("sql");
   store = makeStore(questions.tdId);
   state = store.load();
+  const graded = questions.sections.flatMap((s) => s.items)
+    .filter((i) => i.type === "question" && !(i.expectedCols === null && !i.session));
+  sheet = makeSheet({ questions: graded, answers: state.answers, evaluate: evaluateAnswer,
+    execute: executePart, save: () => store.save(state) });
 
   renderHeader(root);
   await renderSchemaPanel(root);
@@ -766,7 +703,7 @@ async function main() {
       else if (item.type === "text") main.appendChild(el("p", { class: "free-text", text: item.text }));
       else if (item.type === "question") {
         if (item.expectedCols === null && !item.session) { renderTheory(main, item); }   // question de cours
-        else { totalQuestions++; renderQuestion(main, item); }
+        else renderQuestion(main, item);
       }
     }
   }
@@ -778,13 +715,15 @@ async function main() {
     await initEngine(questions.database);
     status.remove();
     // Progression : réévalue les réponses enregistrées dans ce navigateur.
-    await Promise.all([...cards.values()].map((refs) => takeTurn(() => refs.restore())));
+    await sheet.reevaluateAll();
   } catch (e) {
     status.className = "engine-status fatal";
     status.textContent = "Échec du chargement de SQLite : " + (e.message || e)
       + " (la page doit être servie en http(s), pas ouverte via file://).";
   }
+  // Progression affichée une fois les réponses enregistrées réévaluées, puis à chaque verdict.
   updateProgress();
+  sheet.subscribe(updateProgress);
 }
 
 main();
