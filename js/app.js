@@ -422,6 +422,14 @@ function renderQuestion(container, question) {
     }
   }
 
+  // Défaut de la page elle-même (affichage) : on le dit dans la carte, à la place du résultat
+  // et du retour précédents, plutôt que de le perdre ou de laisser un retour périmé.
+  function showInternalError(e) {
+    console.error(e);
+    resultEl.replaceChildren();
+    feedbackEl.replaceChildren(errorFeedback("Erreur interne : " + String(e && e.message || e)));
+  }
+
   // Résultat d'une sélection exécutée seule : ni notée ni enregistrée comme verdict.
   function showSelection(out) {
     if (out.state === "verrouillée") {
@@ -444,7 +452,10 @@ function renderQuestion(container, question) {
       if (v.detail.compileError && mode === "algebra") sqlPre.textContent = "(erreur de compilation)";
       else if (v.detail.sql) sqlPre.textContent = v.detail.sql;
     }
-    if (cause === "exécution") { stopWaiting(); showRun(v); }
+    if (cause === "exécution") {
+      stopWaiting();
+      try { showRun(v); } catch (e) { showInternalError(e); }
+    }
   });
 
   let busy = false;
@@ -458,10 +469,7 @@ function renderQuestion(container, question) {
       stopWaiting();
       if (part && out) showSelection(out);
     } catch (e) {
-      // Défaut de la page elle-même : on le dit dans la carte plutôt que de le perdre.
-      console.error(e);
-      resultEl.replaceChildren();
-      feedbackEl.replaceChildren(errorFeedback("Erreur interne : " + String(e && e.message || e)));
+      showInternalError(e);
     } finally { stopWaiting(); busy = false; }
   }
 
