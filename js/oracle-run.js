@@ -1,0 +1,49 @@
+// oracle-run.js - exécute une instruction comme Oracle : la seule suite d'étapes de la
+// simulation, pour la page TD (engine.js), la session (oracle-session.js) et, par la page, le
+// générateur (scripts/webtd-run.mjs).
+//
+//   1. contrôles stricts sur le texte de l'étudiant (checkOracle), refus expliqué (explainStrict) ;
+//   2. réécriture propre à l'appelant (prepare : la session complète DELETE FROM, etc.) ;
+//   3. traduction de la syntaxe Oracle (translateOracle) ;
+//   4. exécution (execute.js, avec ses garde-fous) : résultat de la dernière instruction ;
+//   5. en-têtes d'Oracle, tirés du texte de l'étudiant (oracleHeaders) ;
+//   ou, à l'échec, message d'Oracle expliqué (explainError, ou explain de l'appelant).
+//
+// La base est prête : setupOracle (fonctions ORA_*, table DUAL) déjà appelé sur elle, ou sur
+// la base dont elle est la copie (registerOracleFunctions suffit alors).
+
+import { checkOracle, translateOracle, oracleHeaders, sqliteColumns } from "./oracle-compat.js";
+import { explainError, explainStrict, schemaOf } from "./error-explain.js";
+import { executeAll } from "./execute.js";
+
+// db : base sql.js ; statement : texte en syntaxe Oracle. Options :
+//   known    noms créés entre guillemets avec des minuscules, connus avec cette casse (session) ;
+//   prepare  (statement) → SQL à traduire ; ce qu'il lève n'est pas rattrapé (refus propre à
+//            l'appelant, déjà rédigé) ;
+//   columns  colonnes d'une table ou d'une vue pour développer les * (sqliteColumns) ;
+//   explain  (message SQLite) → message d'Oracle expliqué ; défaut : explainError ;
+//   map      transformation de chaque cellule (heures seules de la page : hourOnly).
+// Rend { cols, rows, translated } (empty: true si le texte n'a aucune instruction), ou
+// { error } ; une interruption par les garde-fous rend { error, interrupted: true }, son
+// message tel quel.
+export function runOracle(db, statement, {
+  known = null, prepare = null, columns = null, explain = null, map = null,
+} = {}) {
+  let tables = null;
+  const schema = () => (tables ??= schemaOf(db));
+  const strict = checkOracle(statement, known, schema);
+  if (strict) return { error: explainStrict(statement, strict, schema) };
+  const prepared = prepare ? prepare(statement) : statement;
+  let translated = null;
+  try {
+    translated = translateOracle(prepared);
+    const last = executeAll(db, translated, map);
+    if (!last) return { cols: [], rows: [], empty: true, translated };
+    return { cols: oracleHeaders(statement, last.cols, columns ?? sqliteColumns(db)), rows: last.rows, translated };
+  } catch (e) {
+    if (e.interrupted) return { error: e.message, interrupted: true };
+    const message = String(e.message ?? e);
+    // Schéma relu : les instructions exécutées avant l'erreur ont pu le changer.
+    return { error: explain ? explain(message) : explainError(statement, message, () => schemaOf(db)) };
+  }
+}

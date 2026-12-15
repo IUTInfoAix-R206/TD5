@@ -10,26 +10,15 @@
 // page passe par engine-client.js ; les vérificateurs Node l'importent directement, avec
 // `initSqlJs` (vendor/sqljs/sql-wasm.js) en global.
 
-import {
-  translateOracle, checkOracle, registerOracleFunctions, ORACLE_SETUP_SQL, hourOnly,
-  oracleHeaders, sqliteColumns,
-  scalarHeader,
-} from "./oracle-compat.js";
-import { explainError, explainStrict, schemaOf } from "./error-explain.js";
+import { registerOracleFunctions, setupOracle, hourOnly, scalarHeader } from "./oracle-compat.js";
+import { runOracle } from "./oracle-run.js";
 import { runSessionAnswer } from "./session-grade.js";
 import { executeAll } from "./execute.js";
 
 let SQL = null;
 let snapshot = null;
 let schemaCache = null;
-let tablesCache = null;
 let oracleScript = null;
-
-// Fonctions de compatibilité Oracle (ORA_*, LIKE sensible à la casse), réenregistrées
-// sur chaque base fraîche. Voir oracle-compat.js.
-function registerFunctions(db) {
-  registerOracleFunctions(db);
-}
 
 export async function initEngine(schemaUrl, insertUrl, loaded = null) {
   SQL = loaded ?? await initSqlJs({ locateFile: (f) => "vendor/sqljs/" + f });
@@ -38,13 +27,11 @@ export async function initEngine(schemaUrl, insertUrl, loaded = null) {
     fetch(insertUrl).then((r) => r.text()),
   ]);
   const db = new SQL.Database();
-  registerFunctions(db);
+  setupOracle(db); // fonctions ORA_* (les données en appellent) et table DUAL
   db.run(schema);
   if (insert.trim()) db.run(insert);
-  db.run(ORACLE_SETUP_SQL); // table DUAL
   snapshot = db.export();
   schemaCache = null;
-  tablesCache = null;
   db.close();
 }
 
@@ -62,61 +49,40 @@ export function runSession(prefix, answer, probes, mode) {
 }
 
 // Exécute une requête sur une base fraîche.
-// mode "sql" : SQL écrit par l'étudiant, en syntaxe Oracle → contrôles stricts puis
-//   traduction Oracle → SQLite (oracle-compat.js).
+// mode "sql" : SQL écrit par l'étudiant, en syntaxe Oracle → exécuté comme Oracle
+//   (oracle-run.js : contrôles stricts, traduction, en-têtes, erreurs expliquées).
 // mode "algebra" : SQL généré par le compilateur d'algèbre (algebra.js), déjà en SQLite
 //   et hors syntaxe Oracle → exécuté tel quel (identifiants entre guillemets compris).
 // Renvoie { cols, rows } (résultat de la DERNIÈRE instruction) ou { error } ; une requête
 // arrêtée par les garde-fous (execute.js) donne { error, interrupted: true }.
-// Tables et colonnes de l'instantané ({ table: [colonnes] }), lues une fois : le contrôle des
-// alias de colonne (checkOracle) distingue ainsi un alias d'une vraie colonne.
-function snapshotTables() {
-  if (!tablesCache) {
-    const db = new SQL.Database(snapshot);
-    try {
-      tablesCache = schemaOf(db);
-    } finally {
-      db.close();
-    }
-  }
-  return tablesCache;
+export function runQuery(sql, mode = "sql") {
+  const { translated, ...result } = runQueryTranslated(sql, mode);
+  return result;
 }
 
-export function runQuery(sql, mode = "sql") {
+// Même exécution, plus le SQL exécuté (translated : traduit d'Oracle, ou compilé de l'algèbre),
+// pour le générateur (scripts/webtd-run.mjs) ; la page n'en a pas besoin.
+export function runQueryTranslated(sql, mode = "sql") {
   if (!SQL || !snapshot) {
     return { error: "Le moteur SQL est encore en cours de chargement : réessayez dans un instant." };
   }
-  const oracle = mode !== "algebra";
-  // Contrôles stricts : refuse ce qu'Oracle refuserait (GROUP BY, alias AS, guillemets…).
-  const strict = oracle ? checkOracle(sql, null, snapshotTables) : null;
-  if (strict) {
-    const db = new SQL.Database(snapshot);
-    try {
-      return { error: explainStrict(sql, strict, () => schemaOf(db)) };
-    } finally {
-      db.close();
-    }
-  }
-  const original = sql;
   const db = new SQL.Database(snapshot);
-  registerFunctions(db);
+  // Fonctions ORA_* : elles ne sont pas dans l'instantané, seulement la table DUAL.
+  registerOracleFunctions(db);
   // Contraintes de clé étrangère appliquées, comme sous Oracle (désactivées par défaut
   // sous SQLite). Activées après le chargement des données, sur la copie de travail.
   db.run("PRAGMA foreign_keys = ON");
   try {
-    // Traduit la syntaxe Oracle en SQL exécutable par SQLite (voir oracle-compat.js).
-    if (oracle) sql = translateOracle(sql);
-    const last = executeAll(db, sql, hourOnly);
-    if (!last) return { cols: [], rows: [], empty: true };
-    // En-têtes d'Oracle, tirés du texte de l'étudiant (pas du SQL traduit) ; voir
-    // oracleHeaders. Le mode algèbre garde les noms du SQL compilé.
-    const cols = oracle ? oracleHeaders(original, last.cols, sqliteColumns(db)) : last.cols.map(scalarHeader);
-    return { cols, rows: last.rows };
-  } catch (e) {
-    if (e.interrupted) return { error: e.message, interrupted: true };
-    // Message d'Oracle et explication en français (error-explain.js).
-    const message = String(e.message || e);
-    return { error: oracle ? explainError(original, message, () => schemaOf(db)) : message };
+    if (mode !== "algebra") return runOracle(db, sql, { map: hourOnly });
+    try {
+      const last = executeAll(db, sql, hourOnly);
+      if (!last) return { cols: [], rows: [], empty: true, translated: sql };
+      // Le mode algèbre garde les noms du SQL compilé.
+      return { cols: last.cols.map(scalarHeader), rows: last.rows, translated: sql };
+    } catch (e) {
+      if (e.interrupted) return { error: e.message, interrupted: true };
+      return { error: String(e.message || e) };
+    }
   } finally {
     db.close();
   }

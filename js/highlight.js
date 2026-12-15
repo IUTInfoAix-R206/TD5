@@ -5,6 +5,8 @@
 // le textarea garde tout le comportement (saisie, sélection, raccourcis), le <pre>
 // ne sert qu'à l'affichage coloré.
 
+import { FUNCTIONS as CATALOG } from "./oracle-functions.js";
+
 const KEYWORDS = new Set([
   "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC",
   "AND", "OR", "NOT", "IN", "EXISTS", "IS", "NULL", "LIKE", "BETWEEN", "AS", "ON", "USING",
@@ -18,11 +20,8 @@ const KEYWORDS = new Set([
   "TRUE", "FALSE",
 ]);
 
-const FUNCTIONS = new Set([
-  "COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "ABS", "COALESCE", "NULLIF",
-  "UPPER", "LOWER", "LENGTH", "SUBSTR", "SUBSTRING", "TRIM", "CONCAT",
-  "TO_DATE", "TO_CHAR", "EXTRACT", "CAST", "DATE",
-]);
+// Fonctions colorées : celles du catalogue (oracle-functions.js), plus DATE '…' et CAST.
+const FUNCTIONS = new Set([...Object.keys(CATALOG), "DATE"]);
 
 const TOKEN_RE = new RegExp(
   "(--[^\\n]*|/\\*[\\s\\S]*?\\*/)" +     // 1 commentaire

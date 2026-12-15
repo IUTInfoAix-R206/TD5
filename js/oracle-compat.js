@@ -26,11 +26,16 @@
 //   - MINUS → EXCEPT ; OFFSET n ROWS / FETCH FIRST n ROWS ONLY → LIMIT / OFFSET ;
 //   - ORDER BY : NULL en dernier en ordre croissant, en premier en décroissant (Oracle) ;
 //   - START WITH / CONNECT BY → WITH RECURSIVE (classe Hierarchy).
-// setupOracle(db) : fonctions, table DUAL, LIKE sensible à la casse. Les dates sont
+// setupOracle(db), sur une base vide avant les données : fonctions, table DUAL, LIKE sensible
+// à la casse. Les dates sont
 // stockées en texte ISO 'YYYY-MM-DD' (ou 'YYYY-MM-DD HH:MM:SS') ; le calendrier est
 // calculé en arithmétique entière.
 
 import { rewriteQuantifiers } from "./sql-quantifiers.js";
+import { FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
+
+// Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
+export { FUNCTIONS, AGGREGATES };
 
 // ── Tokenisation ─────────────────────────────────────────────────────────────
 
@@ -62,27 +67,16 @@ const LEVELS = [["||"], ["*", "/", "%"], ["+", "-"]];
 const SET_OPS = ["UNION", "INTERSECT", "EXCEPT", "MINUS"];
 const WRAP = { "+": "ORA_ADD", "-": "ORA_SUB", "/": "ORA_DIV", "||": "ORA_CONCAT" };
 
-// Fonctions Oracle : nom → [cible, nb min d'arguments, nb max, valeurs des arguments omis].
-export const FUNCTIONS = {
-  NVL: ["ORA_NVL", 2, 2, []],
-  NVL2: ["ORA_NVL2", 3, 3, []],
-  MOD: ["ORA_MOD", 2, 2, []],
-  LPAD: ["ORA_LPAD", 2, 3, ["' '"]],
-  RPAD: ["ORA_RPAD", 2, 3, ["' '"]],
-  INITCAP: ["ORA_INITCAP", 1, 1, []],
-  SUBSTR: ["ORA_SUBSTR", 2, 3, ["NULL"]],
-  INSTR: ["ORA_INSTR", 2, 4, ["1", "1"]],
-  REGEXP_LIKE: ["ORA_REGEXP_LIKE", 2, 3, ["NULL"]],
-  TO_NUMBER: ["ORA_TO_NUMBER", 1, 1, []],
-  TO_CHAR: ["ORA_TO_CHAR", 1, 2, ["NULL"]],
-  TO_DATE: ["ORA_TO_DATE", 1, 2, ["NULL"]],
-  ADD_MONTHS: ["ORA_ADD_MONTHS", 2, 2, []],
-  MONTHS_BETWEEN: ["ORA_MONTHS_BETWEEN", 2, 2, []],
-  LAST_DAY: ["ORA_LAST_DAY", 1, 1, []],
-  TRUNC: ["ORA_TRUNC", 1, 2, ["NULL"]],
-  ROUND: ["ORA_ROUND", 1, 2, ["NULL"]],
-};
 const NUMBER_TYPES = ["NUMBER", "NUMERIC", "DECIMAL", "DEC"];
+// Types et mots suivis d'une parenthèse sans être des appels de fonction (functionCalls).
+const TYPE_NAMES = new Set(`NUMBER NUMERIC DECIMAL DEC INTEGER INT SMALLINT FLOAT REAL DOUBLE
+  BINARY_DOUBLE BINARY_FLOAT VARCHAR2 VARCHAR NVARCHAR2 CHAR NCHAR RAW TIMESTAMP INTERVAL UROWID ROWID`.split(/\s+/));
+const NOT_CALLS = new Set(["MODIFY", "KEEP", "PIVOT", "UNPIVOT", "LATERAL", "RENAME", "CYCLE", "SEARCH",
+  "CASE", "ROLLUP", "CUBE", "SETS", "IDENTITY", "STORAGE", "NOCYCLE", "APPLY", "SAMPLE", "MEASURES",
+  "DIMENSION", "RULES", "MATCH_RECOGNIZE", "VARYING", "LEADING", "TRAILING", "BOTH",
+  // Requêtes hiérarchiques : leur contrôle propre donne un message plus précis.
+  "SYS_CONNECT_BY_PATH", "CONNECT_BY_ROOT"]);
+const TIME_UNITS = new Set(["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"]);
 const FLOAT_TYPES = ["FLOAT", "REAL", "DOUBLE", "BINARY_DOUBLE", "BINARY_FLOAT"];
 const EXTRACT_FIELDS = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
 
@@ -235,9 +229,9 @@ export class Rewriter {
       if (n === 1) return `(${texts[0]})`;
       return `${name === "GREATEST" ? "MAX" : "MIN"}(${texts.join(", ")})`;
     }
-    const [target, lo, hi, defaults] = FUNCTIONS[name];
-    if (n < lo || n > hi) return null;
-    return `${target}(${texts.concat(defaults.slice(n - lo)).join(", ")})`;
+    const { target, min, max, defaults = [] } = FUNCTIONS[name];
+    if (n < min || n > max) return null;
+    return `${target}(${texts.concat(defaults.slice(n - min)).join(", ")})`;
   }
 
   // TRIM([LEADING|TRAILING|BOTH] [c] FROM s) et TRIM(s) → ORA_TRIM(mode, c, s) : SQLite ne
@@ -319,7 +313,7 @@ export class Rewriter {
         nxt = k + 1; out = "ORA_SYSDATE()";
       } else {
         nxt = k + 1; out = text; callable = true;
-        const special = up in FUNCTIONS || ["DECODE", "GREATEST", "LEAST", "EXTRACT", "CAST", "TRIM"].includes(up);
+        const special = FUNCTIONS[up]?.target || ["DECODE", "GREATEST", "LEAST", "EXTRACT", "CAST", "TRIM"].includes(up);
         if (special && this.isOp(k + 1, "(") && !(k > 0 && this.isOp(k - 1, ".")) &&
             (up !== "TRIM" || (this.trimCall(k) && !this.inCreateIndex(k)))) {
           const m = this.matchParen(k + 1, j);
@@ -589,10 +583,6 @@ export class Rewriter {
 
 // ── Contrôles stricts : ce qu'Oracle refuse et que SQLite accepterait ─────────
 
-export const AGGREGATES = new Set(`
-  COUNT SUM AVG MIN MAX STDDEV VARIANCE MEDIAN LISTAGG COLLECT GROUPING GROUPING_ID
-  STDDEV_POP STDDEV_SAMP VAR_POP VAR_SAMP CORR COVAR_POP COVAR_SAMP
-`.split(/\s+/).filter(Boolean));
 const CONSTANTS = new Set(`
   NULL TRUE FALSE SYSDATE SYSTIMESTAMP CURRENT_DATE CURRENT_TIMESTAMP USER LEVEL ROWNUM
   LEADING TRAILING BOTH INTERVAL
@@ -1222,6 +1212,37 @@ class Checker extends Rewriter {
     return null;
   }
 
+  // Appels de fonction (nom suivi de « ( ») : refusés comme par Oracle si la fonction lui est
+  // inconnue, n'est pas simulée ou reçoit un mauvais nombre d'arguments (oracle-functions.js).
+  // Ne sont pas des appels : un type (NUMBER(5)), une liste de colonnes après INTO, TABLE,
+  // VIEW, REFERENCES ou ON (CREATE INDEX), un nom qualifié (s.f(…)), une requête nommée
+  // (WITH w (x) AS (…)) et les mots-clés suivis d'une parenthèse (IN, OVER, MODIFY…).
+  functionCalls() {
+    const t = this.t;
+    let start = 0;
+    for (let k = 0; k + 1 < t.length; k++) {
+      if (this.isOp(k, ";")) { start = k + 1; continue; }
+      if (t[k][0] !== "id" || !this.isOp(k + 1, "(")) continue;
+      const up = t[k][1].toUpperCase();
+      if (KEYWORDS.has(up) || NOT_CALLS.has(up) || TYPE_NAMES.has(up)) continue;
+      const prev = k > start ? (t[k - 1][0] === "id" ? t[k - 1][1].toUpperCase() : t[k - 1][1]) : null;
+      if (prev === "." || ["INTO", "TABLE", "VIEW", "REFERENCES"].includes(prev)) continue;
+      // CREATE TABLE IF NOT EXISTS t (…) : un nom de table.
+      if (prev === "EXISTS" && this.isWord(k - 2, "NOT") && this.isWord(k - 3, "IF")) continue;
+      // Précision d'un intervalle : INTERVAL '1' DAY(2), INTERVAL DAY(2) TO SECOND(6).
+      if (TIME_UNITS.has(up) && (["INTERVAL", "TO"].includes(prev) || this.isWord(k - 2, "INTERVAL"))) continue;
+      if (prev === "ON" && this.isWord(start, "CREATE") &&
+          [start + 1, start + 2].some((x) => this.isWord(x, "INDEX"))) continue;
+      const m = this.matchParen(k + 1, t.length);
+      if (m === null) continue;
+      if (["WITH", "RECURSIVE", ","].includes(prev) && this.isWord(m + 1, "AS") && this.isOp(m + 2, "(")) continue;
+      const n = m === k + 2 ? 0 : this.splitTop(k + 2, m).length;
+      const error = functionError(up, n, up, this.isWord(k + 2, "DISTINCT"));
+      if (error) return error;
+    }
+    return null;
+  }
+
   runChecks() {
     const prefixed = this.schemaPrefix() ?? this.trimForms();
     if (prefixed) return prefixed;
@@ -1253,6 +1274,8 @@ class Checker extends Rewriter {
       return `ORA-00904: ${this.t[unknown[0]][1]}: invalid identifier - entre guillemets doubles, un identifiant ` +
         "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
+    const call = this.functionCalls();
+    if (call) return call;
     if (this.schema) {
       const err = this.aliasMisuse(this.schema());
       if (err) return err;
@@ -2849,7 +2872,8 @@ export function registerOracleFunctions(db) {
   db.run("PRAGMA case_sensitive_like = ON");
 }
 
-// Fonctions + table DUAL : à appeler après le chargement des données.
+// Fonctions + table DUAL : à appeler sur une base vide, avant d'y charger les données (elles
+// peuvent appeler ORA_TO_DATE). Page (engine.js), session et générateur (webtd-run.mjs).
 export function setupOracle(db) {
   registerOracleFunctions(db);
   db.run(ORACLE_SETUP_SQL);

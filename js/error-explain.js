@@ -12,7 +12,8 @@
 // le message commence par « Erreur de syntaxe » sans code. La session (oracle-session.js) et
 // les pages SQL (engine.js) passent toutes deux par ce module.
 
-import { Rewriter, KEYWORDS, AGGREGATES, FUNCTIONS } from "./oracle-compat.js";
+import { Rewriter, KEYWORDS } from "./oracle-compat.js";
+import { FUNCTIONS, AGGREGATES, distance, closest, argumentsError, functionError } from "./oracle-functions.js";
 
 // ── Schéma ───────────────────────────────────────────────────────────────────
 
@@ -37,37 +38,7 @@ export function schemaOf(db) {
 const up = (s) => String(s).toUpperCase();
 const same = (a, b) => up(a) === up(b);
 
-// Distance d'édition avec transposition (FORM → FROM : 1).
-function distance(a, b) {
-  a = up(a); b = up(b);
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
-      }
-    }
-  }
-  return d[a.length][b.length];
-}
-
-// Nom le plus proche de word parmi names (faute de frappe, nom tronqué), ou null.
-function closest(word, names) {
-  let best = null, bestScore = Infinity;
-  for (const name of names) {
-    if (same(name, word)) continue;
-    const d = distance(word, name);
-    const limit = Math.max(1, Math.min(2, Math.floor(Math.min(word.length, name.length) / 3)));
-    const prefix = Math.min(word.length, name.length) >= 4 &&
-      (up(name).startsWith(up(word)) || up(word).startsWith(up(name)));
-    const score = d <= limit ? d : prefix ? limit + 0.5 : Infinity;
-    if (score < bestScore) { best = name; bestScore = score; }
-  }
-  return best;
-}
+// distance, closest : rapprochement de noms, dans oracle-functions.js.
 
 // « A », « A et B », « A, B et C ».
 function list(items, and = "et") {
@@ -391,74 +362,20 @@ function misusedAggregate(q, fn) {
 // ── Fonctions ────────────────────────────────────────────────────────────────
 
 // nom → [min, max (Infinity : sans limite), forme].
-const SIGNATURES = {
-  COUNT: [1, 1, "COUNT(*), COUNT(colonne) ou COUNT(DISTINCT colonne)"],
-  SUM: [1, 1, "SUM(expression)"], AVG: [1, 1, "AVG(expression)"],
-  MIN: [1, 1, "MIN(expression)"], MAX: [1, 1, "MAX(expression)"],
-  LENGTH: [1, 1, "LENGTH(texte)"], UPPER: [1, 1, "UPPER(texte)"], LOWER: [1, 1, "LOWER(texte)"],
-  INITCAP: [1, 1, "INITCAP(texte)"], ABS: [1, 1, "ABS(nombre)"], CEIL: [1, 1, "CEIL(nombre)"],
-  FLOOR: [1, 1, "FLOOR(nombre)"], SQRT: [1, 1, "SQRT(nombre)"], POWER: [2, 2, "POWER(nombre, exposant)"],
-  SUBSTR: [2, 3, "SUBSTR(texte, début [, longueur])"],
-  INSTR: [2, 4, "INSTR(texte, motif [, début [, occurrence]])"],
-  REPLACE: [2, 3, "REPLACE(texte, motif [, remplacement])"],
-  LPAD: [2, 3, "LPAD(texte, longueur [, remplissage])"], RPAD: [2, 3, "RPAD(texte, longueur [, remplissage])"],
-  TRIM: [1, 1, "TRIM(texte)"], LTRIM: [1, 2, "LTRIM(texte [, caractères])"],
-  RTRIM: [1, 2, "RTRIM(texte [, caractères])"], CONCAT: [2, 2, "CONCAT(texte1, texte2) ou texte1 || texte2"],
-  NVL: [2, 2, "NVL(valeur, valeur si NULL)"], NVL2: [3, 3, "NVL2(valeur, si non NULL, si NULL)"],
-  COALESCE: [2, Infinity, "COALESCE(valeur1, valeur2, …)"], MOD: [2, 2, "MOD(dividende, diviseur)"],
-  ROUND: [1, 2, "ROUND(valeur [, décimales])"], TRUNC: [1, 2, "TRUNC(valeur [, décimales ou format])"],
-  TO_CHAR: [1, 2, "TO_CHAR(valeur [, format])"], TO_DATE: [1, 2, "TO_DATE(texte [, format])"],
-  TO_NUMBER: [1, 1, "TO_NUMBER(texte)"], ADD_MONTHS: [2, 2, "ADD_MONTHS(date, nombre de mois)"],
-  MONTHS_BETWEEN: [2, 2, "MONTHS_BETWEEN(date1, date2)"], LAST_DAY: [1, 1, "LAST_DAY(date)"],
-  DECODE: [3, Infinity, "DECODE(expression, valeur1, résultat1, …, [défaut])"],
-  GREATEST: [1, Infinity, "GREATEST(valeur1, valeur2, …)"], LEAST: [1, Infinity, "LEAST(valeur1, valeur2, …)"],
-  REGEXP_LIKE: [2, 3, "REGEXP_LIKE(texte, motif [, options])"],
-};
-
-// Fonctions d'autres SGBD → équivalent Oracle.
-const EQUIVALENTS = {
-  LEN: "LENGTH(texte)", CHAR_LENGTH: "LENGTH(texte)", CHARACTER_LENGTH: "LENGTH(texte)",
-  IFNULL: "NVL(valeur, valeur si NULL)", ISNULL: "NVL(valeur, valeur si NULL)",
-  NOW: "SYSDATE", GETDATE: "SYSDATE", CURDATE: "SYSDATE", CURRENT_TIMESTAMP: "SYSDATE",
-  SUBSTRING: "SUBSTR(texte, début [, longueur])", MID: "SUBSTR(texte, début [, longueur])",
-  CHARINDEX: "INSTR(texte, motif)", LOCATE: "INSTR(texte, motif)", POSITION: "INSTR(texte, motif)",
-  UCASE: "UPPER(texte)", LCASE: "LOWER(texte)", CEILING: "CEIL(nombre)", POW: "POWER(nombre, exposant)",
-  TRUNCATE: "TRUNC(nombre [, décimales])", DATE_FORMAT: "TO_CHAR(date, format)",
-  STRFTIME: "TO_CHAR(date, format)", STR_TO_DATE: "TO_DATE(texte, format)",
-  YEAR: "EXTRACT(YEAR FROM date)", MONTH: "EXTRACT(MONTH FROM date)", DAY: "EXTRACT(DAY FROM date)",
-  DATEDIFF: "la différence de deux dates (date2 - date1, en jours)",
-  DATE_ADD: "date + nombre de jours, ou ADD_MONTHS(date, n)", GROUP_CONCAT: "LISTAGG(colonne, ', ')",
-  IIF: "CASE WHEN condition THEN valeur1 ELSE valeur2 END",
-  IF: "CASE WHEN condition THEN valeur1 ELSE valeur2 END",
-};
-
 function wrongArguments(q, fn) {
   const name = up(fn);
-  const sig = SIGNATURES[name] ?? (FUNCTIONS[name] ? [FUNCTIONS[name][1], FUNCTIONS[name][2], null] : null);
   const calls = q.calls(name);
-  if (!sig) return "ORA-00909: invalid number of arguments" + (calls.length ? ` - vérifiez les arguments de ${name}.` : "");
-  const [min, max, form] = sig;
+  if (!FUNCTIONS[name]) return "ORA-00909: invalid number of arguments" + (calls.length ? ` - vérifiez les arguments de ${name}.` : "");
+  const { min, max, usage } = FUNCTIONS[name];
   const bad = calls.find(({ args }) => args.length < min || args.length > max) ?? calls[0];
-  const n = bad ? bad.args.length : null;
-  const code = min === max || n === null ? "ORA-00909: invalid number of arguments"
-    : n < min ? "ORA-00938: not enough arguments for function" : "ORA-00939: too many arguments for function";
-  if (name === "COUNT" && bad && q.word(bad.k + 2) === "DISTINCT" && n > 1) {
-    return `${code} - COUNT(DISTINCT …) ne prend qu'une colonne : pour compter les combinaisons ` +
-      "distinctes de plusieurs colonnes, SELECT COUNT(*) FROM (SELECT DISTINCT a, b FROM …) T.";
-  }
-  const usage = form ? `s'écrit ${form}` : `prend ${min === max ? min : `de ${min} à ${max}`} argument(s)`;
-  return `${code} - ${name} ${usage}` + (n !== null ? ` ; ici ${n} argument${n > 1 ? "s" : ""}.` : ".");
+  if (!bad) return `ORA-00909: invalid number of arguments - ${name} s'écrit ${usage}.`;
+  return argumentsError(name, bad.args.length, q.word(bad.k + 2) === "DISTINCT");
 }
 
 function noFunction(q, fn, sql) {
   const name = up(fn);
-  if (SIGNATURES[name] || FUNCTIONS[name] || ["EXTRACT"].includes(name)) return wrongArguments(q, name);
-  const head = `ORA-00904: "${oraName(fn, sql)}": invalid identifier`;
-  if (EQUIVALENTS[name]) return `${head} - ${name} n'existe pas en Oracle : utilisez ${EQUIVALENTS[name]}.`;
-  const near = closest(name, Object.keys(SIGNATURES));
-  return near
-    ? `${head} - ${name} n'est pas une fonction Oracle : vouliez-vous dire ${near} ?`
-    : `${head} - ${name} n'est pas une fonction Oracle.`;
+  if (FUNCTIONS[name]?.simulated) return wrongArguments(q, name);
+  return functionError(name, null, oraName(fn, sql));
 }
 
 // ── Syntaxe ──────────────────────────────────────────────────────────────────

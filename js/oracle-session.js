@@ -32,11 +32,12 @@
 //   session.close();
 
 import {
-  KEYWORDS, ORACLE_SETUP_SQL, Rewriter, oracleHeaders, sqliteColumns, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
+  KEYWORDS, Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
   scalarHeader, schemaPrefixError,
 } from "./oracle-compat.js";
+import { runOracle } from "./oracle-run.js";
 import { canonCell } from "./canon.js";
-import { explainError, explainStrict, schemaOf } from "./error-explain.js";
+import { explainError, schemaOf } from "./error-explain.js";
 import { collect } from "./execute.js";
 
 const NOT_SIMULATED = "non simulé : ";
@@ -349,8 +350,7 @@ export function conditionColumns(table, cond) {
 export class Session {
   constructor(SQL) {
     this.db = new SQL.Database();
-    registerOracleFunctions(this.db);
-    this.db.run(ORACLE_SETUP_SQL);
+    setupOracle(this.db);
     this.sql("PRAGMA legacy_alter_table = ON");
     this.tables = [];
     this.views = [];
@@ -572,64 +572,73 @@ export class Session {
 
   // ── Interrogation et LMD ───────────────────────────────────────────────────
 
+  // Instruction exécutée comme Oracle (oracle-run.js), avec les noms connus de la session et
+  // ses explications ; prepare : réécriture propre à la session, après les contrôles stricts.
+  asOracle(statement, prepare, explain) {
+    const r = runOracle(this.db, statement, {
+      known: this.quoted,
+      prepare,
+      // La session écrit tout nom entre crochets : en-têtes toujours en majuscules.
+      columns: sqliteColumns(this.db, { quoted: false }),
+      explain,
+    });
+    if (r.error) fail(r.error, r.interrupted);
+    return r;
+  }
+
   query(statement) {
-    const error = checkOracle(statement, this.quoted, () => schemaOf(this.db));
-    if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
-    const tokens = new Rewriter(statement);
-    let depth = 0;
-    for (let m = 0; m < tokens.t.length; m++) {
-      if (tokens.isOp(m, "(")) depth++;
-      else if (tokens.isOp(m, ")")) depth--;
-      // SQLite accepte « WITH … DELETE » : Oracle non, et le LMD échapperait à la transaction.
-      if (depth === 0 && tokens.isWord(m, "INSERT", "UPDATE", "DELETE")) {
-        fail("ORA-00928: SELECT keyword missing");
+    const prepare = () => {
+      const tokens = new Rewriter(statement);
+      let depth = 0;
+      for (let m = 0; m < tokens.t.length; m++) {
+        if (tokens.isOp(m, "(")) depth++;
+        else if (tokens.isOp(m, ")")) depth--;
+        // SQLite accepte « WITH … DELETE » : Oracle non, et le LMD échapperait à la transaction.
+        if (depth === 0 && tokens.isWord(m, "INSERT", "UPDATE", "DELETE")) {
+          fail("ORA-00928: SELECT keyword missing");
+        }
       }
-    }
-    // DEFERRABLE : colonne de User_Constraints, mais mot réservé de SQLite.
-    let sql = statement;
-    for (const [kind, text, a, b] of [...tokens.t].reverse()) {
-      if (kind === "id" && text.toUpperCase() === "DEFERRABLE") sql = `${sql.slice(0, a)}[${text}]${sql.slice(b)}`;
-    }
-    try {
-      const [names, rows] = this.sql(translateOracle(sql));
-      return [oracleHeaders(statement, names, sqliteColumns(this.db, { quoted: false })), rows];
-    } catch (e) {
-      return fail(this.explain(e.message, statement), e.interrupted);
-    }
+      // DEFERRABLE : colonne de User_Constraints, mais mot réservé de SQLite.
+      let sql = statement;
+      for (const [kind, text, a, b] of [...tokens.t].reverse()) {
+        if (kind === "id" && text.toUpperCase() === "DEFERRABLE") sql = `${sql.slice(0, a)}[${text}]${sql.slice(b)}`;
+      }
+      return sql;
+    };
+    const { cols, rows } = this.asOracle(statement, prepare, (message) => this.explain(message, statement));
+    return [cols, rows];
   }
 
   dml(statement) {
-    const error = checkOracle(statement, this.quoted, () => schemaOf(this.db));
-    if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
-    const p = new Parser(statement);
-    const verb = p.t[0][1].toUpperCase();
-    let sql = statement;
-    p.k = 1;
-    if (verb === "INSERT") {
-      if (!p.accept("INTO")) fail("ORA-00925: missing INTO keyword");
-    } else if (verb === "DELETE") {
-      if (!p.accept("FROM")) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;   // FROM est facultatif sous Oracle
-    }
-    const named = p.k;
-    const target = p.objectName();
-    if ((verb === "UPDATE" || verb === "DELETE") && !p.done() && p.t[p.k][0] === "id" &&
-        !["SET", "WHERE", "AS", "RETURNING"].includes(p.t[p.k][1].toUpperCase())) {
-      // « UPDATE table alias » : SQLite exige AS.
-      sql = `${p.src.slice(0, p.t[named][3])} AS ${p.src.slice(p.t[p.k][2])}`;
-      if (verb === "DELETE" && named === 1) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;
-    }
-    if (DICTIONARY_KEYS.includes(target.toUpperCase())) {
-      fail("ORA-01031: insufficient privileges - le dictionnaire ne se modifie pas");
-    }
-    if (!find(this.tables, target) && !find(this.views, target)) {
-      fail(this.noTable(target));
-    }
-    this.begin();
-    try {
-      this.sql(translateOracle(sql));
-    } catch (e) {
-      fail(this.explain(e.message, statement, verb, target, p), e.interrupted);
-    }
+    let verb = null, target = null, p = null;
+    const prepare = () => {
+      p = new Parser(statement);
+      verb = p.t[0][1].toUpperCase();
+      let sql = statement;
+      p.k = 1;
+      if (verb === "INSERT") {
+        if (!p.accept("INTO")) fail("ORA-00925: missing INTO keyword");
+      } else if (verb === "DELETE") {
+        if (!p.accept("FROM")) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;   // FROM est facultatif sous Oracle
+      }
+      const named = p.k;
+      target = p.objectName();
+      if ((verb === "UPDATE" || verb === "DELETE") && !p.done() && p.t[p.k][0] === "id" &&
+          !["SET", "WHERE", "AS", "RETURNING"].includes(p.t[p.k][1].toUpperCase())) {
+        // « UPDATE table alias » : SQLite exige AS.
+        sql = `${p.src.slice(0, p.t[named][3])} AS ${p.src.slice(p.t[p.k][2])}`;
+        if (verb === "DELETE" && named === 1) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;
+      }
+      if (DICTIONARY_KEYS.includes(target.toUpperCase())) {
+        fail("ORA-01031: insufficient privileges - le dictionnaire ne se modifie pas");
+      }
+      if (!find(this.tables, target) && !find(this.views, target)) {
+        fail(this.noTable(target));
+      }
+      this.begin();
+      return sql;
+    };
+    this.asOracle(statement, prepare, (message) => this.explain(message, statement, verb, target, p));
     return null;
   }
 

@@ -5,7 +5,8 @@
 // ORDER BY), SQLite ne rend pas la main : c'est l'exécutant qui est arrêté (interruptible.js,
 // un peu au-delà de MAX_MS).
 //
-// Utilisé par engine.js (questions SQL), oracle-session.js (session LDD/LMD, bacs à sable) et
+// Utilisé par oracle-run.js (requêtes et LMD de la page et de la session), engine.js (algèbre),
+// oracle-session.js (LDD, dictionnaire, bacs à sable) et
 // scripts/webtd-run.mjs (garde de déterminisme du générateur).
 
 export const MAX_ROWS = 100000;

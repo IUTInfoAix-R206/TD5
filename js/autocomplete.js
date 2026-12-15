@@ -16,6 +16,8 @@
 // La logique de suggestion (suggest, buildAliasMap) est PURE (pas de DOM) et testée par
 // scripts/test-autocomplete.mjs. Le reste (popup, position du curseur) est du DOM.
 
+import { FUNCTIONS, SIMULATED, AGGREGATES } from "./oracle-functions.js";
+
 const SQL_KEYWORDS = [
   "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC",
   "AND", "OR", "NOT", "IN", "EXISTS", "IS", "NULL", "LIKE", "BETWEEN", "AS", "ON", "USING",
@@ -23,8 +25,12 @@ const SQL_KEYWORDS = [
   "UNION", "INTERSECT", "EXCEPT", "ALL", "ANY", "CASE", "WHEN", "THEN", "ELSE", "END",
   "WITH", "RECURSIVE", "LIMIT", "OFFSET",
 ];
-const SQL_FUNCTIONS = ["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESCE",
-  "UPPER", "LOWER", "LENGTH", "SUBSTR"];
+// Fonctions proposées : celles que la page simule (catalogue oracle-functions.js).
+const SQL_FUNCTIONS = SIMULATED;
+// Sans lettre tapée, seules les fonctions courantes : le catalogue complet noierait les
+// colonnes et les mots-clés (liste limitée à 40) ; une lettre suffit à tout retrouver.
+const SQL_COMMON_FUNCTIONS = ["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESCE",
+  "UPPER", "LOWER", "LENGTH", "SUBSTR", "NVL", "TO_CHAR", "TO_DATE"];
 // Dans la clause FROM : après FROM/JOIN/virgule on attend une TABLE ; après un nom de
 // table on propose les mots-clés de jointure / la clause suivante (pas SELECT, WHERE placé
 // ici pour enchaîner). Évite de noyer la liste des tables sous tous les mots-clés.
@@ -42,8 +48,9 @@ const SQL_PREDICATE_KW = ["IN", "LIKE", "BETWEEN", "IS", "NOT"];
 const SQL_CONNECTORS = ["AND", "OR"];
 const SQL_FUNCS_SET = new Set(SQL_FUNCTIONS);
 // Agrégats interdits dans WHERE et ON (ORA-00934) : seules les fonctions de ligne y sont proposées.
-const SQL_AGGREGATES = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
-const SQL_ROW_FUNCTIONS = SQL_FUNCTIONS.filter((f) => !SQL_AGGREGATES.has(f));
+const SQL_AGGREGATES = AGGREGATES;
+// Ni agrégat ni fonction de fenêtrage (interdits dans WHERE et ON).
+const SQL_ROW_FUNCTIONS = SQL_FUNCTIONS.filter((f) => !FUNCTIONS[f].kind);
 // Début d'instruction (texte vide ou après « ; ») : SELECT d'abord, puis le LDD/LMD d'Oracle.
 const SQL_STATEMENT_START = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP",
   "ALTER", "COMMIT", "ROLLBACK"];
@@ -247,6 +254,8 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
   const ctx = lastClauseKeyword(scopeText(beforeCur, beforeCur.length));
   const pt = prevToken(beforeCur); // brut : voit le ')' d'une sous-requête / d'une fonction
   const kws = (list) => list.map((x) => ({ label: x, kind: "kw" }));
+  const typed = textBefore.length > start;
+  const shown = (fns) => typed ? fns : SQL_COMMON_FUNCTIONS.filter((f) => fns.includes(f));
   // Début d'instruction (le texte reçu commence après le dernier « ; ») : démarreurs seuls.
   if (!beforeCur.trim()) return kws(SQL_STATEMENT_START);
   // UNION / MINUS [ALL] … : une autre requête suit.
@@ -269,6 +278,8 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
     return SQL_AFTER_TABLE.map((x) => ({ label: x, kind: "kw" }));
   }
   const scopedCols = () => upCols(inScopeColumns(scope, schema) || schema.allColumns);
+  // UPDATE … SET col = …, col = … : à gauche du « = », une colonne seulement.
+  if (ctx === "SET" && (pt === "SET" || pt === ",")) return scopedCols();
 
   // Conditions (WHERE / ON / HAVING).
   if (ctx === "WHERE" || ctx === "ON" || ctx === "HAVING") {
@@ -283,7 +294,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
       return kws([...SQL_CONNECTORS, ...SQL_NEXT_CLAUSE[ctx]]); // AND/OR ou clause suivante
     }
     // Sinon (début, après opérateur/AND/OR...) -> opérande : colonnes + fonctions.
-    const funcs = ctx === "HAVING" ? SQL_FUNCTIONS : SQL_ROW_FUNCTIONS;
+    const funcs = shown(ctx === "HAVING" ? SQL_FUNCTIONS : SQL_ROW_FUNCTIONS);
     return [...scopedCols(), ...funcs.map((x) => ({ label: x, kind: "kw" })), ...subquery];
   }
 
@@ -291,7 +302,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
   if (ctx === "BY") {
     const by = /\b(GROUP|ORDER)\s+BY\b(?![\s\S]*\b(?:GROUP|ORDER)\s+BY\b)/i.exec(scopeText(beforeCur, beforeCur.length));
     const next = by ? SQL_NEXT_CLAUSE[by[1].toUpperCase() + " BY"] : [];
-    const kw = [...SQL_FUNCTIONS, "ASC", "DESC", ...next].map((x) => ({ label: x, kind: "kw" }));
+    const kw = [...shown(SQL_FUNCTIONS), "ASC", "DESC", ...next].map((x) => ({ label: x, kind: "kw" }));
     return [...scopedCols(), ...kw];
   }
 
@@ -300,7 +311,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
   // FROM seulement une fois la liste commencée (pas juste après SELECT, DISTINCT, AS ou « , »).
   const listStarted = pt === "*" || pt === ")" || pt === "'"
     || (/^[A-Z0-9_]/.test(pt) && !["SELECT", "DISTINCT", "ALL", "AS"].includes(pt));
-  const kw = [...SQL_FUNCTIONS, ...SQL_EXPR_KW, ...(ctx === "SELECT" && listStarted ? SQL_NEXT_CLAUSE.SELECT : [])]
+  const kw = [...shown(SQL_FUNCTIONS), ...SQL_EXPR_KW, ...(ctx === "SELECT" && listStarted ? SQL_NEXT_CLAUSE.SELECT : [])]
     .map((x) => ({ label: x, kind: "kw" }));
   return [...scopedCols(), ...kw, ...subquery];
 }
