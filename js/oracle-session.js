@@ -39,17 +39,12 @@ import { runOracle } from "./oracle-run.js";
 import { canonCell } from "./canon.js";
 import { explainError, schemaOf } from "./error-explain.js";
 import { collect } from "./execute.js";
+import { RESERVED } from "./oracle-functions.js";
 
 const NOT_SIMULATED = "non simulé : ";
 
 const words = (text) => new Set(text.trim().split(/\s+/));
 
-const RESERVED = words(`
-  ACCESS ADD ALL ALTER AND ANY AS ASC BETWEEN BY CHECK COLUMN CONNECT CREATE CURRENT DATE
-  DEFAULT DELETE DESC DISTINCT DROP ELSE EXISTS FOR FROM GRANT GROUP HAVING IN INDEX INSERT
-  INTERSECT INTO IS LEVEL LIKE MINUS MODE NOT NULL NUMBER OF ON OPTION OR ORDER PRIOR RAW
-  ROW ROWID ROWNUM ROWS SELECT SET SIZE START TABLE THEN TO TRIGGER UNION UNIQUE UPDATE
-  USER VALUES VARCHAR VARCHAR2 VIEW WHERE WITH`);
 
 const INTEGER_TYPES = ["INTEGER", "INT", "SMALLINT"];
 const DECIMAL_TYPES = ["NUMBER", "NUMERIC", "DECIMAL", "DEC"];

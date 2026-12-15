@@ -32,7 +32,7 @@
 // calculé en arithmétique entière.
 
 import { rewriteQuantifiers } from "./sql-quantifiers.js";
-import { FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
+import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -76,6 +76,9 @@ const NOT_CALLS = new Set(["MODIFY", "KEEP", "PIVOT", "UNPIVOT", "LATERAL", "REN
   "DIMENSION", "RULES", "MATCH_RECOGNIZE", "VARYING", "LEADING", "TRAILING", "BOTH",
   // Requêtes hiérarchiques : leur contrôle propre donne un message plus précis.
   "SYS_CONNECT_BY_PATH", "CONNECT_BY_ROOT"]);
+// Mots réservés qui ouvrent ou relient des clauses : jamais pris pour un nom mal choisi.
+const STRUCTURE_WORDS = new Set(["FROM", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT",
+  "MINUS", "EXCEPT", "CONNECT", "START", "FOR", "INTO"]);
 const TIME_UNITS = new Set(["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"]);
 const FLOAT_TYPES = ["FLOAT", "REAL", "DOUBLE", "BINARY_DOUBLE", "BINARY_FLOAT"];
 const EXTRACT_FIELDS = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
@@ -1243,8 +1246,72 @@ class Checker extends Rewriter {
     return null;
   }
 
+  // Mot réservé d'Oracle (catalogue RESERVED) employé comme alias de colonne (avec ou sans
+  // AS), alias de table ou nom de CTE : refusé avec le code d'Oracle 23ai pour chaque place.
+  // Les mots qui ouvrent une clause (FROM, WHERE, UNION…) changent la structure de la requête
+  // et relèvent des autres contrôles ; ON suit une table dans une jointure.
+  // Nombre de parenthèses ouvertes avant le jeton k.
+  depthAt(k) {
+    let depth = 0;
+    for (let m = 0; m < k; m++) depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
+    return depth;
+  }
+
+  reservedNames() {
+    const t = this.t;
+    const word = (m) => m >= 0 && m < t.length && t[m][0] === "id" ? t[m][1].toUpperCase() : null;
+    const reserved = (m) => RESERVED.has(word(m)) && !STRUCTURE_WORDS.has(word(m));
+    const hint = (m) => ` - ${word(m)} est un mot réservé d'Oracle : choisissez un autre nom, ` +
+      `ou écrivez-le entre guillemets doubles ("${word(m)}")`;
+    for (let k = 0; k < t.length; k++) {
+      // Nom de CTE : WITH nom [(colonnes)] AS (…), puis , nom [(colonnes)] AS (…).
+      if (k > 0 && reserved(k) && (this.isWord(k - 1, "WITH", "RECURSIVE") || this.isOp(k - 1, ","))) {
+        const after = this.isOp(k + 1, "(") ? this.matchParen(k + 1, t.length) : k;
+        if (after !== null && this.isWord(after + 1, "AS") && this.isOp(after + 2, "(")) {
+          return `ORA-00903: invalid table name${hint(k)}`;
+        }
+      }
+      if (!this.isWord(k, "SELECT")) continue;
+      const end = this.blockEnd(k);
+      const pos = this.clauses(k, end);
+      const first = Object.keys(pos).length ? Math.min(...Object.values(pos)) : end;
+      // Alias de colonne : « expr AS mot » ou « expr mot », mot en dernier dans l'élément.
+      let a = k + 1;
+      if (this.isWord(a, "DISTINCT", "UNIQUE", "ALL")) a++;
+      for (const [s, e] of this.splitTop(a, first)) {
+        const m = e - 1;
+        if (e - s < 2 || !reserved(m)) continue;
+        if (this.isWord(m - 1, "AS") ||
+            (!this.isWord(m - 1, "IS", "NOT") && (t[m - 1][0] !== "op" || this.isOp(m - 1, ")")))) {
+          return `ORA-00923: FROM keyword not found where expected${hint(m)}`;
+        }
+      }
+      // Alias de table : un mot réservé juste après une table ou une table dérivée du FROM.
+      const frm = this.region(pos, "FROM", end);
+      if (!frm) continue;
+      let depth = 0;
+      for (let m = frm[0]; m < frm[1]; m++) {
+        depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
+        if (depth !== 0 || !reserved(m) || this.isWord(m, "ON", "AS") ||
+            (this.isWord(m, "WITH") && this.isWord(m + 1, "READ", "CHECK"))) continue;
+        let r = m - 1;                                   // début de la table qui précède
+        if (this.isOp(r, ")")) r = this.openOf(r);
+        else if (["id", "qid"].includes(t[r]?.[0])) { while (this.isOp(r - 1, ".")) r -= 2; }
+        else continue;
+        if (r !== null && (r === frm[0] || this.isOp(r - 1, ",") || this.isWord(r - 1, "JOIN"))) {
+          // Codes d'Oracle 23ai : après JOIN, le mot est lu comme une clause (ON ou USING
+          // attendu) ; dans une sous-requête entre parenthèses, comme la fin de celle-ci.
+          if (this.isWord(r - 1, "JOIN")) return `ORA-02000: missing ON or USING keyword${hint(m)}`;
+          if (this.depthAt(k) > 0) return `ORA-00907: missing right parenthesis${hint(m)}`;
+          return `ORA-03048: SQL reserved word '${word(m)}' is not syntactically valid following '${t[m - 1][1]}'${hint(m)}`;
+        }
+      }
+    }
+    return null;
+  }
+
   runChecks() {
-    const prefixed = this.schemaPrefix() ?? this.trimForms();
+    const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames();
     if (prefixed) return prefixed;
     // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
     // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).
