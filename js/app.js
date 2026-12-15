@@ -6,7 +6,7 @@ import { makeStore, buildExport, parseExport, downloadText, exportFilename } fro
 import { highlightSQL, highlightAlgebra } from "./highlight.js";
 import { compileAlgebra, AlgebraError } from "./algebra.js";
 import { attachAutocomplete } from "./autocomplete.js";
-import { el, debounce, selectedPart, bindRunLabel, renderTable, renderSteps, zoomButtons, barTitle, lineNumbers } from "./ui.js";
+import { el, debounce, selectedPart, bindRunLabel, renderTable, renderSteps, zoomButtons, barTitle, lineNumbers, statementNode } from "./ui.js";
 
 let questions = null;
 let store = null;
@@ -28,13 +28,6 @@ function upcaseHtml(html) {
 // upcaseSql : met le DDL en capitales en laissant les lignes de commentaire (--) intactes.
 function upcaseSql(text) {
   return text.split("\n").map((l) => (l.trimStart().startsWith("--") ? l : l.toUpperCase())).join("\n");
-}
-
-// Énoncé : les `noms` imposés (notation Markdown des sujets) en police de code.
-function statementNode(text) {
-  const p = el("p", { class: "q-statement" });
-  text.split(/`([^`]+)`/).forEach((part, i) => p.appendChild(i % 2 ? el("code", { text: part }) : document.createTextNode(part)));
-  return p;
 }
 
 // Attend le résultat d'une exécution ; ne le signale que si l'attente se remarque.

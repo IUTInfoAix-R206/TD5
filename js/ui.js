@@ -98,6 +98,76 @@ export function bindRunLabel(textarea, button) {
 
 // ── Résultats ───────────────────────────────────────────────────────────────
 
+// ── Énoncés ─────────────────────────────────────────────────────────────────
+// Un énoncé vient des commentaires d'un corrigé, en Markdown (Pandoc) : texte avec `code`, et
+// tableaux « | a | b | » dont la 2e ligne est « |---|---| », éventuellement légendés par un
+// paragraphe « : légende » (ou « Table: légende ») juste avant ou juste après.
+// statementBlocks est PUR (testé par scripts/test-statement.mjs) :
+//   [{ type: "text", text }, { type: "table", caption, header: [...], rows: [[...]] }, …]
+const TABLE_SEP = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
+const CAPTION = /^(?::|Table:)\s+(.+)$/;
+const cells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+
+export function statementBlocks(text) {
+  const lines = String(text ?? "").split("\n");
+  const blocks = [];
+  let buf = [];
+  const flush = () => { if (buf.length) blocks.push({ type: "text", lines: buf }); buf = []; };
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t.startsWith("|") && TABLE_SEP.test((lines[i + 1] || "").trim())) {
+      flush();
+      const table = { type: "table", caption: "", header: cells(t), rows: [] };
+      for (i += 2; i < lines.length && lines[i].trim().startsWith("|"); i++) table.rows.push(cells(lines[i]));
+      i--;
+      blocks.push(table);
+    } else buf.push(lines[i]);
+  }
+  flush();
+  // Légende : dernière ligne non vide du texte qui précède, sinon première de celui qui suit.
+  blocks.forEach((b, k) => {
+    if (b.type !== "table") return;
+    for (const [nb, pick] of [[blocks[k - 1], "last"], [blocks[k + 1], "first"]]) {
+      if (b.caption || !nb || nb.type !== "text") continue;
+      const idx = nb.lines.map((l, j) => j).filter((j) => nb.lines[j].trim());
+      const j = pick === "last" ? idx[idx.length - 1] : idx[0];
+      const m = j === undefined ? null : CAPTION.exec(nb.lines[j].trim());
+      if (m) { b.caption = m[1]; nb.lines.splice(j, 1); }
+    }
+  });
+  // Texte sans lignes vides en bord (l'espacement autour d'un tableau vient du CSS).
+  return blocks.map((b) => {
+    if (b.type !== "text") return b;
+    const ls = [...b.lines];
+    while (ls.length && !ls[0].trim()) ls.shift();
+    while (ls.length && !ls[ls.length - 1].trim()) ls.pop();
+    return { type: "text", text: ls.join("\n") };
+  }).filter((b) => b.type !== "text" || b.text);
+}
+
+// Texte d'énoncé : les `noms` imposés (notation Markdown des sujets) en police de code.
+function inlineCode(parent, text) {
+  text.split(/`([^`]+)`/).forEach((part, i) => parent.appendChild(i % 2 ? el("code", { text: part }) : document.createTextNode(part)));
+  return parent;
+}
+
+export function statementNode(text) {
+  const root = el("div", { class: "q-statement" });
+  for (const b of statementBlocks(text)) {
+    if (b.type === "text") { root.appendChild(inlineCode(el("p"), b.text)); continue; }
+    // <figure> + <figcaption> plutôt que <caption> : la légende n'est pas bornée à la largeur
+    // (souvent étroite) du tableau.
+    const table = el("table", { class: "result-table statement-table" });
+    table.appendChild(el("thead", {}, [el("tr", {}, b.header.map((c) => inlineCode(el("th"), c)))]));
+    table.appendChild(el("tbody", {}, b.rows.map((r) => el("tr", {}, r.map((c) => inlineCode(el("td"), c))))));
+    const figure = el("figure", { class: "statement-figure" });
+    if (b.caption) figure.appendChild(inlineCode(el("figcaption"), b.caption));
+    figure.appendChild(table);
+    root.appendChild(figure);
+  }
+  return root;
+}
+
 export function renderTable(result) {
   if (result.error) {
     return el("div", { class: "sql-error", text: "Erreur SQL : " + result.error });

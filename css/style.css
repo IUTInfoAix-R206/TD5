@@ -127,6 +127,10 @@ a:hover { color: var(--accent-dark); }
 .q-status { margin-left: auto; font-weight: 700; font-size: .85rem; color: transparent; }
 .q-status.ok { color: var(--ok-ink); background: var(--ok-bg); border-radius: 999px; padding: .1rem .55rem; }
 .q-statement { margin: .5rem 0; white-space: pre-line; color: var(--ink); }
+.q-statement p { margin: 0 0 .5rem; }
+.q-statement p:last-child { margin-bottom: 0; }
+.statement-figure { margin: .3rem 0 .8rem; white-space: normal; }
+.statement-figure figcaption { margin: 0 0 .35rem; color: var(--muted); font-size: .92rem; }
 .q-statement code { font-family: var(--mono); font-size: .86em; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: .05em .35em; }
 .q-expected { color: var(--accent); font-size: .9rem; font-weight: 600; margin: .2rem 0; }
 .q-sameas { color: var(--muted); font-size: .85rem; margin: .2rem 0; }
