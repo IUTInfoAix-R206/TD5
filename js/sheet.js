@@ -13,7 +13,8 @@
 //
 // Verdict : { state, detail }, state parmi "vide" (sans verdict), "exacte", "inexacte",
 // "erreur", "interrompue", "verrouillée". Abonnement : (id, verdict, cause), cause parmi
-// "exécution" (demandée), "réévaluation" (chargement, prérequis modifié), "verrou".
+// "exécution" (demandée), "réévaluation" (chargement, prérequis modifié), "verrou". Un abonné
+// qui lève une erreur est signalé dans la console, sans interrompre la feuille.
 
 import { natureOf } from "./nature.js";
 
@@ -47,9 +48,18 @@ export function makeSheet({ questions, answers = {}, evaluate, execute, save = (
     return verdicts.get(id) ?? { state: "vide", detail: null };
   }
 
+  // Le verdict est enregistré, puis chaque abonné est prévenu isolément : une erreur
+  // d'affichage ne doit empêcher ni les autres abonnés (progression) ni la réévaluation des
+  // questions qui en dépendent, sinon leur ancien ✓ resterait affiché.
   function set(id, v, cause) {
     if (v.state === "vide" || v.state === "verrouillée") verdicts.delete(id); else verdicts.set(id, v);
-    for (const fn of listeners) fn(id, v, cause);
+    for (const fn of listeners) {
+      try {
+        fn(id, v, cause);
+      } catch (e) {
+        console.error(`Feuille de réponses : un abonné a échoué pour ${id} :`, e);
+      }
+    }
     return v;
   }
 

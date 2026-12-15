@@ -457,6 +457,11 @@ function renderQuestion(container, question) {
       const out = await (part ? sheet.runSelection(question.id, part) : sheet.run(question.id));
       stopWaiting();
       if (part && out) showSelection(out);
+    } catch (e) {
+      // Défaut de la page elle-même : on le dit dans la carte plutôt que de le perdre.
+      console.error(e);
+      resultEl.replaceChildren();
+      feedbackEl.replaceChildren(errorFeedback("Erreur interne : " + String(e && e.message || e)));
     } finally { stopWaiting(); busy = false; }
   }
 
