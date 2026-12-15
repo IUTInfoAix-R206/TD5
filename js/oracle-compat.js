@@ -752,7 +752,13 @@ class Checker extends Rewriter {
   // Rôle de chaque nom entre guillemets : « rel » (relation : sous-requête du WITH, table ou
   // alias de table) ou « col » (colonne ou alias de colonne). Un nom suivi d'un point qualifie
   // une colonne ; dans une clause FROM, il nomme une relation ; ailleurs, une colonne.
-  // defs : noms que la requête définit elle-même, valides avec leur casse exacte dans ce rôle.
+  // Les noms que la requête définit elle-même sont valides avec leur casse exacte, dans leur
+  // rôle et leur portée, bloc SELECT par bloc :
+  // - un alias de colonne ne vaut que dans son bloc (ni au-dessus, ni dans ses sous-requêtes) ;
+  // - une table dérivée (sous-requête du FROM) expose ses colonnes à son bloc parent, et une
+  //   sous-requête du WITH à toute la requête, comme les noms et listes de colonnes du WITH ;
+  // - un alias de table vaut dans son bloc et dans ses sous-requêtes (corrélation).
+  // visible(m) : le nom entre guillemets en position m est défini là où il est employé.
   quotedNames() {
     const n = this.t.length;
     const quoted = (m) => m < n && this.t[m][0] === "qid" && this.t[m][1].startsWith('"');
@@ -762,37 +768,18 @@ class Checker extends Rewriter {
     // Ce qui peut suivre un alias : séparateur, fin de bloc ou mot-clé (FROM, WHERE, JOIN, ORDER…).
     const afterAlias = (m) => m >= n || this.isOp(m, ",") || this.isOp(m, ")") ||
       this.isOp(m, ";") || (this.t[m][0] === "id" && KEYWORDS.has(this.t[m][1].toUpperCase()));
-    const role = new Array(n).fill("col");
-    const defs = { rel: new Set(), col: new Set() };
-    // Clause courante à chaque niveau de parenthèses : FROM/JOIN ouvrent une liste de relations,
-    // que reprend une virgule après la condition d'une jointure (ON, USING). Les arguments
-    // d'une fonction (FROM de EXTRACT, TRIM) n'ouvrent jamais de clause.
-    const clause = ["other"];
-    const top = () => clause[clause.length - 1];
-    const set = (c) => { if (top() !== "call") clause[clause.length - 1] = c; };
-    for (let m = 0; m < n; m++) {
-      if (this.isOp(m, "(")) {
-        const call = m > 0 && this.t[m - 1][0] === "id" && !KEYWORDS.has(this.t[m - 1][1].toUpperCase());
-        clause.push(call ? "call" : "other");
-        continue;
-      }
-      if (this.isOp(m, ")")) { if (clause.length > 1) clause.pop(); continue; }
-      if (this.isWord(m, "FROM", "JOIN")) { set("from"); continue; }
-      if (this.isWord(m, "ON", "USING")) { set("join"); continue; }
-      if (this.isOp(m, ",") && top() === "join") { set("from"); continue; }
-      if (this.isWord(m, "SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT",
-        "START", "UNION", "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES")) {
-        set("other");
-        continue;
-      }
-      if (!quoted(m)) continue;
-      const inFrom = top() === "from";
-      if (this.isOp(m + 1, ".") || inFrom) role[m] = "rel";
-      if (m > 0 && (this.isWord(m - 1, "AS") || (operandEnd(m - 1) && afterAlias(m + 1)))) {
-        defs[inFrom ? "rel" : "col"].add(this.t[m][1]);
-      }
+    const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
+    const setOpBefore = (m) => m > 0 && (this.isWord(m - 1, ...SET_OPS) ||
+      (m > 1 && this.isWord(m - 1, "ALL") && this.isWord(m - 2, "UNION")));
+    const match = new Array(n).fill(-1);
+    for (let m = 0, open = []; m < n; m++) {
+      if (this.isOp(m, "(")) open.push(m);
+      else if (this.isOp(m, ")") && open.length) match[open.pop()] = m;
     }
+    const role = new Array(n).fill("col");
+    const global = { rel: new Set(), col: new Set() };
     // WITH nom [("col", …)] AS ( … ) ; les sous-requêtes suivantes après une virgule.
+    const cteBody = new Set();
     for (let m = 1; m < n; m++) {
       if (!(this.isWord(m - 1, "WITH") || this.isOp(m - 1, ",")) ||
           !["id", "qid"].includes(this.t[m][0])) continue;
@@ -803,10 +790,77 @@ class Checker extends Rewriter {
         k++;
       }
       if (!(this.isWord(k, "AS") && this.isOp(k + 1, "("))) continue;
-      if (quoted(m)) { role[m] = "rel"; defs.rel.add(this.t[m][1]); }
-      cols.forEach((c) => { role[c] = "col"; defs.col.add(this.t[c][1]); });
+      cteBody.add(k + 1);
+      if (quoted(m)) { role[m] = "rel"; global.rel.add(this.t[m][1]); }
+      cols.forEach((c) => { role[c] = "col"; global.col.add(this.t[c][1]); });
     }
-    return { role, defs };
+    // Blocs : 0 = la requête entière ; une parenthèse suivie de SELECT ou WITH en ouvre un, de
+    // même qu'une parenthèse autour d'une opération ensembliste dont la 1re branche est
+    // entre parenthèses (« IN ((SELECT …) UNION (SELECT …)) »). Seule la 1re branche d'une
+    // opération ensembliste nomme les colonnes (afterSet : une branche suivante a commencé).
+    const newBlock = (parent, kind) =>
+      ({ parent, kind, col: new Set(), rel: new Set(), exported: new Set(), afterSet: false });
+    const blocks = [newBlock(-1, "top")];
+    const blockOf = new Array(n).fill(0);
+    // Clause courante à chaque niveau de parenthèses : FROM/JOIN ouvrent une liste de relations,
+    // que reprend une virgule après la condition d'une jointure (ON, USING). Les arguments
+    // d'une fonction (FROM de EXTRACT, TRIM) n'ouvrent jamais de clause.
+    const frames = [{ clause: "other", block: 0 }];
+    const top = () => frames[frames.length - 1];
+    const set = (c) => { if (top().clause !== "call") top().clause = c; };
+    for (let m = 0; m < n; m++) {
+      blockOf[m] = top().block;
+      if (this.isOp(m, "(")) {
+        if (this.isWord(m + 1, "SELECT", "WITH") || (this.isOp(m + 1, "(") && this.isWord(m + 2, "SELECT"))) {
+          const close = match[m];
+          const kind = cteBody.has(m) ? "cte" : top().clause === "from" ? "derived"
+            : (!setOpBefore(m) && close >= 0 && this.isWord(close + 1, ...SET_OPS)) ? "branch" : "sub";
+          blocks.push(newBlock(top().block, kind));
+          frames.push({ clause: "other", block: blocks.length - 1 });
+        } else {
+          const call = m > 0 && this.t[m - 1][0] === "id" && !KEYWORDS.has(this.t[m - 1][1].toUpperCase());
+          frames.push({ clause: call ? "call" : "other", block: top().block });
+        }
+        continue;
+      }
+      if (this.isOp(m, ")")) { if (frames.length > 1) frames.pop(); continue; }
+      if (this.isWord(m, "FROM", "JOIN")) { set("from"); continue; }
+      if (this.isWord(m, "ON", "USING")) { set("join"); continue; }
+      if (this.isOp(m, ",") && top().clause === "join") { set("from"); continue; }
+      if (this.isWord(m, ...SET_OPS)) blocks[top().block].afterSet = true;
+      if (this.isWord(m, "SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT",
+        "START", "UNION", "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES")) {
+        set("other");
+        continue;
+      }
+      if (!quoted(m) || cteBody.has(m + 2) || role[m] === "rel") continue;
+      const inFrom = top().clause === "from";
+      if (this.isOp(m + 1, ".") || inFrom) role[m] = "rel";
+      if (m > 0 && (this.isWord(m - 1, "AS") || (operandEnd(m - 1) && afterAlias(m + 1)))) {
+        const block = blocks[top().block];
+        if (inFrom) block.rel.add(this.t[m][1]);
+        else if (!block.afterSet) block.col.add(this.t[m][1]);
+      }
+    }
+    // Colonnes exposées : une table dérivée ou une branche entre parenthèses d'une opération
+    // ensembliste au bloc parent, une sous-requête du WITH à toute la requête. Un bloc enfant
+    // a un numéro plus grand que son parent : le parcours à rebours propage de proche en proche.
+    for (let b = blocks.length - 1; b > 0; b--) {
+      const { parent, kind, col, exported } = blocks[b];
+      const target = kind === "cte" ? global.col
+        : ["derived", "branch"].includes(kind) ? blocks[parent].exported : null;
+      if (target) for (const name of [...col, ...exported]) target.add(name);
+    }
+    const visible = (m) => {
+      const text = this.t[m][1], r = role[m];
+      if (global[r].has(text)) return true;
+      if (r === "col" && blocks[blockOf[m]].col.has(text)) return true;
+      for (let b = blockOf[m]; b >= 0; b = blocks[b].parent) {
+        if ((r === "rel" ? blocks[b].rel : blocks[b].exported).has(text)) return true;
+      }
+      return false;
+    };
+    return { visible };
   }
 
   runChecks() {
@@ -817,7 +871,7 @@ class Checker extends Rewriter {
         const inner = text.slice(1, -1);
         if (inner !== inner.toUpperCase()) {
           if (names === null) names = this.quotedNames();
-          if (!names.defs[names.role[m]].has(text) && !this.known?.has(text)) {
+          if (!names.visible(m) && !this.known?.has(text)) {
             return `ORA-00904: ${text}: invalid identifier - entre guillemets doubles, un identifiant ` +
               "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
           }
