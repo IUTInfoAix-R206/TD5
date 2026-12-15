@@ -2,7 +2,9 @@
 //
 // Candidats tirés du schéma réel de la base (tables + colonnes, via engine.getSchema())
 // et des mots-clés SQL / opérateurs d'algèbre. Contextuelle :
-//   - SQL : après FROM/JOIN -> tables ; « alias. » ou « table. » -> colonnes de cette table ;
+//   - SQL : seule compte l'instruction du curseur (entre deux « ; ») ; à son début ->
+//           SELECT puis les démarreurs du LDD/LMD (INSERT, UPDATE, CREATE…) ; après FROM/JOIN
+//           -> tables ; « alias. » ou « table. » -> colonnes de cette table ;
 //           ailleurs -> colonnes puis tables puis mots-clés.
 //   - Algèbre : après « := » ou « = » d'affectation -> opérateurs ; opérandes (avant « / »)
 //               -> relations ; après « / » -> attributs de l'opérande, à chaque élément d'une
@@ -38,6 +40,14 @@ const SQL_COMPARATORS = ["=", "<>", "<", ">", "<=", ">="];
 const SQL_PREDICATE_KW = ["IN", "LIKE", "BETWEEN", "IS", "NOT"];
 const SQL_CONNECTORS = ["AND", "OR"];
 const SQL_FUNCS_SET = new Set(SQL_FUNCTIONS);
+// Début d'instruction (texte vide ou après « ; ») : SELECT d'abord, puis le LDD/LMD d'Oracle.
+const SQL_STATEMENT_START = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP",
+  "ALTER", "COMMIT", "ROLLBACK"];
+const SQL_SET_OPS = ["UNION", "INTERSECT", "EXCEPT", "MINUS", "ALL"]; // ALL : UNION ALL
+// Mot suivant imposé par la TÊTE de l'instruction (LDD/LMD), espaces normalisés. Seulement en
+// tête : « ON DELETE » d'une contrainte ou « ALTER TABLE T DROP » n'attendent pas FROM / TABLE.
+const SQL_NEXT_KW = { INSERT: ["INTO"], DELETE: ["FROM"], CREATE: ["TABLE", "VIEW", "OR"],
+  "CREATE OR": ["REPLACE"], "CREATE OR REPLACE": ["VIEW"], DROP: ["TABLE", "VIEW"], ALTER: ["TABLE"] };
 // Opérateurs relationnels (proposés en début d'expression). Les connecteurs ET/OU ne
 // sont proposés qu'après une comparaison complète (jamais pour ouvrir une condition).
 // Graphie française (accentuée), acceptée par le compilateur comme la forme sans accent.
@@ -86,7 +96,7 @@ const TRAILING_WORD = new RegExp(IDENT + "$");
 // Démarreurs de CLAUSE uniquement (pas les opérateurs AND/OR/IN/LIKE...) : lastClauseKeyword
 // doit donner la clause qui gouverne le curseur (WHERE...), pas le dernier opérateur tapé.
 const CLAUSE_KW = new RegExp(
-  "\\b(SELECT|FROM|WHERE|JOIN|ON|GROUP|ORDER|HAVING|BY|SET|VALUES|UNION|EXCEPT|INTERSECT|WITH)\\b",
+  "\\b(SELECT|FROM|WHERE|JOIN|ON|GROUP|ORDER|HAVING|BY|SET|VALUES|UNION|EXCEPT|INTERSECT|MINUS|WITH)\\b",
   "gi");
 
 // ── Logique de suggestion (pure) ─────────────────────────────────────────────
@@ -96,9 +106,12 @@ export function buildAliasMap(sql) {
   let m;
   const joinRe = new RegExp("\\bJOIN\\s+(" + IDENT + ")(?:\\s+(?:AS\\s+)?(" + IDENT + "))?", "gi");
   while ((m = joinRe.exec(sql)) !== null) map[(m[2] || m[1]).toLowerCase()] = m[1];
+  // UPDATE T [alias] SET … et INSERT INTO T : T est la table de l'instruction.
+  const dmlRe = new RegExp("\\b(?:UPDATE|INSERT\\s+INTO)\\s+(" + IDENT + ")(?:\\s+(?!SET\\b|VALUES\\b|SELECT\\b)(" + IDENT + "))?", "gi");
+  while ((m = dmlRe.exec(sql)) !== null) map[(m[2] || m[1]).toLowerCase()] = m[1];
   const fromRe = new RegExp(
     "\\bFROM\\s+([\\s\\S]+?)(?=\\bWHERE\\b|\\bGROUP\\b|\\bORDER\\b|\\bHAVING\\b|\\bLIMIT\\b|" +
-    "\\bUNION\\b|\\bEXCEPT\\b|\\bINTERSECT\\b|\\bJOIN\\b|\\bON\\b|$)", "gi");
+    "\\bUNION\\b|\\bEXCEPT\\b|\\bINTERSECT\\b|\\bMINUS\\b|\\bJOIN\\b|\\bON\\b|;|$)", "gi");
   const itemRe = new RegExp("^\\s*(" + IDENT + ")(?:\\s+(?:AS\\s+)?(" + IDENT + "))?");
   while ((m = fromRe.exec(sql)) !== null) {
     for (const item of m[1].split(",")) {
@@ -217,9 +230,24 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
   // un FROM de sous-requête fausserait le contexte de la requête courante.
   const ctx = lastClauseKeyword(scopeText(beforeCur, beforeCur.length));
   const pt = prevToken(beforeCur); // brut : voit le ')' d'une sous-requête / d'une fonction
+  const kws = (list) => list.map((x) => ({ label: x, kind: "kw" }));
+  // Début d'instruction (le texte reçu commence après le dernier « ; ») : démarreurs seuls.
+  if (!beforeCur.trim()) return kws(SQL_STATEMENT_START);
+  // UNION / MINUS [ALL] … : une autre requête suit.
+  if (["UNION", "INTERSECT", "EXCEPT", "MINUS"].includes(ctx) && SQL_SET_OPS.includes(pt)) return kws(["SELECT"]);
+  const headWords = beforeCur.trim().toUpperCase().split(/\s+/).join(" ");
+  if (SQL_NEXT_KW[headWords]) return kws(SQL_NEXT_KW[headWords]);
+  // Après « ( » : une sous-requête peut commencer (IN (SELECT…), FROM (SELECT…)).
+  const subquery = pt === "(" ? kws(["SELECT"]) : [];
+  const head = new RegExp("^\\s*(?:INSERT\\s+INTO|UPDATE|(?:DROP|ALTER)\\s+(?:TABLE|VIEW))\\s+$", "i");
+  if (head.test(beforeCur)) return upTables(schema);
+  if (new RegExp("^\\s*UPDATE\\s+" + IDENT + "(?:\\s+(?!SET\\b)" + IDENT + ")?\\s+$", "i").test(beforeCur)) return kws(["SET"]);
+  if (new RegExp("^\\s*CREATE\\s+(?:OR\\s+REPLACE\\s+)?VIEW\\s+" + IDENT + "\\s+AS\\s+$", "i").test(beforeCur)) {
+    return kws(["SELECT"]);
+  }
   if (ctx === "FROM" || ctx === "JOIN") {
     // Après FROM/JOIN/virgule -> une table ; après un nom de table -> mots-clés de jointure.
-    if (SQL_TABLE_EXPECTING.includes(pt)) return upTables(schema);
+    if (SQL_TABLE_EXPECTING.includes(pt) || pt === "(") return [...upTables(schema), ...subquery];
     return SQL_AFTER_TABLE.map((x) => ({ label: x, kind: "kw" }));
   }
   const scopedCols = () => upCols(inScopeColumns(scope, schema) || schema.allColumns);
@@ -237,7 +265,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
       return SQL_CONNECTORS.map((x) => ({ label: x, kind: "kw" }));
     }
     // Sinon (début, après opérateur/AND/OR...) -> opérande : colonnes + fonctions.
-    return [...scopedCols(), ...SQL_FUNCTIONS.map((x) => ({ label: x, kind: "kw" }))];
+    return [...scopedCols(), ...SQL_FUNCTIONS.map((x) => ({ label: x, kind: "kw" })), ...subquery];
   }
 
   // GROUP BY / ORDER BY : colonnes + fonctions + ASC/DESC (pas DISTINCT/AS/connecteurs).
@@ -248,7 +276,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
 
   // SELECT et autres positions d'expression : colonnes + fonctions + mots-clés d'expression.
   const kw = [...SQL_FUNCTIONS, ...SQL_EXPR_KW].map((x) => ({ label: x, kind: "kw" }));
-  return [...scopedCols(), ...kw];
+  return [...scopedCols(), ...kw, ...subquery];
 }
 
 function algebraCandidates(textBefore, start, schema) {
@@ -503,7 +531,7 @@ export function pendingSeparator(textBefore, schema) {
 //   { type:"list", start, word, items } : affiche la popup ; { type:"none" }.
 export function completionAction(mode, textBefore, schema, force = false, fullText = null) {
   if (mode === "algebra") textBefore = prepareAlgebra(textBefore);
-  if (inString(textBefore)) return { type: "none" };
+  if (inString(mode === "algebra" ? textBefore : blankComments(textBefore))) return { type: "none" };
   if (force && mode === "algebra") {
     const sep = pendingSeparator(textBefore, schema);
     if (sep) return { type: "separator", text: sep };
@@ -524,10 +552,65 @@ function inString(text) {
   return inStr;
 }
 
+// Commentaires SQL (« -- » jusqu'à la fin de ligne, « /* … */ ») remplacés par des espaces,
+// à longueur égale (les positions ne bougent pas) ; un commentaire non fermé va jusqu'au bout.
+function blankComments(text) {
+  let out = "", inStr = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) { out += c; if (c === "'") { if (text[i + 1] === "'") { out += "'"; i++; } else inStr = false; } continue; }
+    if (c === "'") { inStr = true; out += c; continue; }
+    let end = -1;
+    if (c === "-" && text[i + 1] === "-") { end = text.indexOf("\n", i); if (end < 0) end = text.length; }
+    else if (c === "/" && text[i + 1] === "*") { end = text.indexOf("*/", i + 2); end = end < 0 ? text.length : end + 2; }
+    if (end < 0) { out += c; continue; }
+    out += text.slice(i, end).replace(/[^\n]/g, " ");
+    i = end - 1;
+  }
+  return out;
+}
+
+// Positions des « ; » qui séparent les instructions SQL (texte sans commentaires ; hors chaînes).
+function statementSeparators(text) {
+  const out = [];
+  let inStr = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) { if (c === "'") { if (text[i + 1] === "'") i++; else inStr = false; } continue; }
+    if (c === "'") inStr = true;
+    else if (c === ";") out.push(i);
+  }
+  return out;
+}
+
 // Renvoie { start, word, items:[{label, kind}] } ; items filtrés par préfixe (casse ignorée).
 export function suggest(mode, textBefore, schema, force = false, fullText = null) {
   if (mode === "algebra") { textBefore = prepareAlgebra(textBefore); if (fullText) fullText = prepareAlgebra(fullText); }
+  if (mode !== "algebra") {
+    // Commentaires ignorés (à longueur égale) : ni contexte, ni « ; », ni complétion dedans.
+    if (blankComments(textBefore + "x").endsWith(" ")) return { start: textBefore.length, word: "", items: [] };
+    textBefore = blankComments(textBefore);
+    if (fullText) fullText = blankComments(fullText);
+  }
   if (inString(textBefore)) return { start: textBefore.length, word: "", items: [] };
+  if (mode !== "algebra") {
+    // Seule l'instruction qui contient le curseur compte : texte entre le « ; » précédent et le suivant.
+    const before = statementSeparators(textBefore);
+    const from = before.length ? before[before.length - 1] + 1 : 0;
+    if (from > 0) {
+      let stmtFull = null;
+      if (fullText) {
+        const next = statementSeparators(fullText).find((i) => i >= textBefore.length);
+        stmtFull = fullText.slice(from, next === undefined ? fullText.length : next);
+      }
+      const res = suggest(mode, textBefore.slice(from), schema, force, stmtFull);
+      return { ...res, start: res.start + from };
+    }
+    if (fullText) {
+      const next = statementSeparators(fullText).find((i) => i >= textBefore.length);
+      if (next !== undefined) fullText = fullText.slice(0, next);
+    }
+  }
   const wm = TRAILING_WORD.exec(textBefore);
   const word = wm ? wm[0] : "";
   const start = textBefore.length - word.length;
