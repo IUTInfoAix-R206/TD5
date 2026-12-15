@@ -4,10 +4,9 @@ import { initEngine, runQuery, getSchema, evaluate, execute } from "./engine-cli
 import { makeSheet } from "./sheet.js";
 import { natureOf } from "./nature.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
-import { highlightSQL, highlightAlgebra } from "./highlight.js";
 import { compileAlgebra, AlgebraError } from "./algebra.js";
-import { attachAutocomplete } from "./autocomplete.js";
-import { el, debounce, selectedPart, bindRunLabel, renderTable, renderSteps, zoomButtons, barTitle, lineNumbers, statementNode } from "./ui.js";
+import { createEditor } from "./editor.js";
+import { el, debounce, selectedPart, bindRunLabel, renderTable, renderSteps, zoomButtons, barTitle, statementNode } from "./ui.js";
 
 let questions = null;
 let store = null;
@@ -213,16 +212,14 @@ function renderHowItWorks(root) {
     : "Testez n'importe quelle requête : le résultat s'affiche, sans jugement de correction." }));
 
   const pgKey = `webtd:${questions.tdId}:playground`;
-  const textarea = el("textarea", { class: "q-input", attrs: { spellcheck: "false", rows: "5",
-    placeholder: isAlg ? "Écrivez une expression algébrique à tester…" : "Écrivez une requête SQL à tester…" } });
-  try { textarea.value = localStorage.getItem(pgKey) || ""; } catch { /* ignore */ }
-  const code = el("code");
-  const pre = el("pre", { class: "q-highlight", attrs: { "aria-hidden": "true" } }, [code]);
-  const gutter = lineNumbers(textarea);
-  const editor = el("div", { class: "q-editor" }, [pre, gutter.node, textarea]);
-  const highlight = isAlg ? highlightAlgebra : highlightSQL;
-  const sync = () => { code.innerHTML = highlight(textarea.value + "\n"); gutter.update(); pre.scrollTop = textarea.scrollTop; pre.scrollLeft = textarea.scrollLeft; };
-  const savePg = debounce(() => { try { localStorage.setItem(pgKey, textarea.value); } catch { /* ignore */ } }, 400);
+  const savePg = debounce((text) => { try { localStorage.setItem(pgKey, text); } catch { /* ignore */ } }, 400);
+  let saved = "";
+  try { saved = localStorage.getItem(pgKey) || ""; } catch { /* ignore */ }
+  const pg = createEditor({
+    mode, text: saved, rows: 5, getSchema, onChange: savePg, onRun: () => runPg(),
+    placeholder: isAlg ? "Écrivez une expression algébrique à tester…" : "Écrivez une requête SQL à tester…",
+  });
+  const textarea = pg.textarea;
   const resultEl = el("div", { class: "q-result" });
 
   let pgRunning = false;
@@ -241,24 +238,10 @@ function renderHowItWorks(root) {
     finally { pgRunning = false; }
   }
 
-  textarea.addEventListener("input", () => { sync(); savePg(); });
-  textarea.addEventListener("scroll", () => { pre.scrollTop = textarea.scrollTop; pre.scrollLeft = textarea.scrollLeft; });
-  textarea.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runPg(); }
-    else if (e.key === "Tab") {
-      e.preventDefault();
-      const s = textarea.selectionStart, en = textarea.selectionEnd;
-      textarea.value = textarea.value.slice(0, s) + "    " + textarea.value.slice(en);
-      textarea.selectionStart = textarea.selectionEnd = s + 4;
-      sync(); savePg();
-    }
-  });
-  sync();
-
   const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   runBtn.addEventListener("click", runPg);
   bindRunLabel(textarea, runBtn);
-  body.appendChild(editor);
+  body.appendChild(pg.node);
   body.appendChild(el("div", { class: "q-actions" }, [runBtn, el("span", { class: "run-hint", text: "Ctrl/Cmd + Entrée" })]));
   body.appendChild(resultEl);
 
@@ -380,64 +363,14 @@ function renderQuestion(container, question) {
     card.appendChild(el("p", { class: "q-sameas", text: "Même résultat que " + question.sameAs.toUpperCase() }));
   }
 
-  // Éditeur : textarea transparent au-dessus d'un calque <pre> colorié.
-  const placeholder = mode === "algebra"
-    ? "Écrivez votre expression algébrique ici…"
-    : "Écrivez votre requête SQL ici…";
-  const textarea = el("textarea", {
-    class: "q-input",
-    attrs: { spellcheck: "false", rows: "4", placeholder },
+  // Éditeur commun (editor.js) : la réponse va dans la feuille à chaque changement.
+  const editor = createEditor({
+    mode, text: state.answers[question.id] || "", rows: 4, getSchema,
+    placeholder: mode === "algebra" ? "Écrivez votre expression algébrique ici…" : "Écrivez votre requête SQL ici…",
+    onChange: (text) => sheet.edit(question.id, text),
+    onRun: () => run(),
   });
-  textarea.value = state.answers[question.id] || "";
-  const highlightCode = el("code");
-  const highlightPre = el("pre", { class: "q-highlight", attrs: { "aria-hidden": "true" } }, [highlightCode]);
-  const gutter = lineNumbers(textarea);
-  const editor = el("div", { class: "q-editor" }, [highlightPre, gutter.node, textarea]);
-  const highlight = mode === "algebra" ? highlightAlgebra : highlightSQL;
-
-  function syncHighlight() {
-    // Ajoute un espace final pour qu'une ligne vide terminale s'affiche comme dans le textarea.
-    highlightCode.innerHTML = highlight(textarea.value + "\n");
-    gutter.update();
-    highlightPre.scrollTop = textarea.scrollTop;
-    highlightPre.scrollLeft = textarea.scrollLeft;
-  }
-
-  textarea.addEventListener("input", () => {
-    sheet.edit(question.id, textarea.value);
-    syncHighlight();
-  });
-  textarea.addEventListener("scroll", () => {
-    highlightPre.scrollTop = textarea.scrollTop;
-    highlightPre.scrollLeft = textarea.scrollLeft;
-  });
-
-  // Autocomplétion contextuelle : tables/colonnes du schéma + mots-clés (SQL) ou
-  // opérateurs/relations/attributs (algèbre). Déclenchée à la frappe et par Ctrl/Cmd+Espace.
-  const ac = attachAutocomplete(textarea, {
-    getMode: () => mode,
-    getSchema,
-    onInsert: () => {
-      sheet.edit(question.id, textarea.value);
-      syncHighlight();
-    },
-  });
-
-  textarea.addEventListener("keydown", (e) => {
-    if (ac.handleKeydown(e)) return; // la popup d'autocomplétion a consommé la touche
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-      e.preventDefault();
-      run();
-    } else if (e.key === "Tab") {
-      e.preventDefault();
-      const s = textarea.selectionStart, en = textarea.selectionEnd;
-      textarea.value = textarea.value.slice(0, s) + "    " + textarea.value.slice(en);
-      textarea.selectionStart = textarea.selectionEnd = s + 4;
-      sheet.edit(question.id, textarea.value);
-      syncHighlight();
-    }
-  });
-  syncHighlight();
+  const textarea = editor.textarea;
 
   const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   const hint = el("span", { class: "run-hint", text: "Ctrl/Cmd + Entrée" });
@@ -530,7 +463,7 @@ function renderQuestion(container, question) {
   runBtn.addEventListener("click", run);
   bindRunLabel(textarea, runBtn);
 
-  card.appendChild(editor);
+  card.appendChild(editor.node);
   card.appendChild(el("div", { class: "q-actions" }, [runBtn, hint]));
   card.appendChild(resultEl);
   card.appendChild(feedbackEl);
