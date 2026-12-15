@@ -776,8 +776,86 @@ class Checker extends Rewriter {
       if (this.isOp(m, "(")) open.push(m);
       else if (this.isOp(m, ")") && open.length) match[open.pop()] = m;
     }
+    // Instructions séparées par « ; » au premier niveau. Un alias ou un WITH ne vaut que dans
+    // son instruction ; un nom créé par le LDD (table, vue, colonne, contrainte) vaut dans son
+    // instruction et dans les suivantes (created).
+    const stmtOf = new Array(n).fill(0), starts = [0];
+    for (let m = 0, depth = 0; m < n; m++) {
+      stmtOf[m] = starts.length - 1;
+      if (this.isOp(m, "(")) depth++;
+      else if (this.isOp(m, ")")) depth = Math.max(0, depth - 1);
+      else if (this.isOp(m, ";") && depth === 0) starts.push(m + 1);
+    }
+    const sets = () => ({ rel: new Set(), col: new Set(), con: new Set(), idx: new Set() });
+    const global = starts.map(sets), created = starts.map(sets);
     const role = new Array(n).fill("col");
-    const global = { rel: new Set(), col: new Set() };
+    // Rôle imposé par le mot qui précède : relation après INTO, UPDATE, TABLE, VIEW,
+    // REFERENCES ou RENAME TO (et ON d'un CREATE INDEX) ; contrainte après CONSTRAINT ;
+    // index après INDEX.
+    const forced = new Array(n).fill(null);
+    for (let m = 1; m < n; m++) {
+      if (!quoted(m)) continue;
+      if (this.isWord(m - 1, "INTO", "UPDATE", "TABLE", "VIEW", "REFERENCES") ||
+          (this.isWord(m - 1, "TO") && this.isWord(m - 2, "RENAME"))) forced[m] = "rel";
+      else if (this.isWord(m - 1, "CONSTRAINT")) forced[m] = "con";
+      else if (this.isWord(m - 1, "INDEX")) forced[m] = "idx";
+    }
+    // LDD : noms créés. asQuery : instructions dont la requête nomme les colonnes créées
+    // (CREATE VIEW … AS SELECT, CREATE TABLE … AS SELECT).
+    const asQuery = new Set();
+    // « ( » de « CREATE … AS (SELECT …) » : la requête entre parenthèses nomme les colonnes.
+    const asParen = new Set();
+    // Noms entre guillemets juste après « ( » ou « , » au niveau de la parenthèse ouverte en k.
+    const listed = (k) => {
+      const out = [];
+      for (let j = k + 1, depth = 0; j < n && depth >= 0; j++) {
+        if (this.isOp(j, "(")) depth++;
+        else if (this.isOp(j, ")")) depth--;
+        else if (depth === 0 && quoted(j) && (this.isOp(j - 1, "(") || this.isOp(j - 1, ","))) out.push(j);
+      }
+      return out;
+    };
+    starts.forEach((st, s) => {
+      const made = created[s];
+      let k = st;
+      if (this.isWord(k, "CREATE") && this.isWord(k + 1, "INDEX", "UNIQUE", "BITMAP")) {
+        k += this.isWord(k + 1, "INDEX") ? 2 : 3;
+        if (quoted(k)) made.idx.add(this.t[k][1]);
+        if (this.isWord(k + 1, "ON") && quoted(k + 2)) forced[k + 2] = "rel";
+      } else if (this.isWord(k, "CREATE")) {
+        k++;
+        while (this.isWord(k, "OR", "REPLACE", "FORCE", "NOFORCE", "GLOBAL", "PRIVATE", "TEMPORARY")) k++;
+        if (!this.isWord(k, "TABLE", "VIEW")) return;
+        const view = this.isWord(k, "VIEW");
+        k++;
+        if (quoted(k)) made.rel.add(this.t[k][1]);
+        k++;
+        if (this.isOp(k, "(")) {
+          if (match[k] < 0) return;
+          listed(k).forEach((j) => made.col.add(this.t[j][1]));
+          k = match[k] + 1;
+        }
+        if (this.isWord(k, "AS") || view) asQuery.add(s);
+        if (this.isWord(k, "AS") && this.isOp(k + 1, "(")) asParen.add(k + 1);
+        for (let j = st; j < n && stmtOf[j] === s; j++) if (forced[j] === "con") made.con.add(this.t[j][1]);
+      } else if (this.isWord(k, "ALTER") && this.isWord(k + 1, "TABLE")) {
+        for (let j = k + 2; j < n && stmtOf[j] === s; j++) {
+          if (this.isWord(j, "ADD", "MODIFY") && this.isOp(j + 1, "(")) {
+            listed(j + 1).forEach((c) => made.col.add(this.t[c][1]));
+          } else if (quoted(j) && (this.isWord(j - 1, "ADD") ||
+              (this.isWord(j - 1, "TO") && this.isWord(j - 3, "COLUMN")))) {
+            made.col.add(this.t[j][1]);
+          } else if (quoted(j) && this.isWord(j - 1, "TO") && this.isWord(j - 3, "CONSTRAINT")) {
+            forced[j] = "con";
+            made.con.add(this.t[j][1]);
+          } else if (quoted(j) && forced[j] === "rel" && this.isWord(j - 1, "TO")) {
+            made.rel.add(this.t[j][1]);
+          } else if (forced[j] === "con" && !this.isWord(j - 2, "DROP", "ENABLE", "DISABLE", "RENAME", "MODIFY")) {
+            made.con.add(this.t[j][1]);
+          }
+        }
+      }
+    });
     // WITH nom [("col", …)] AS ( … ) ; les sous-requêtes suivantes après une virgule.
     const cteBody = new Set();
     for (let m = 1; m < n; m++) {
@@ -791,8 +869,8 @@ class Checker extends Rewriter {
       }
       if (!(this.isWord(k, "AS") && this.isOp(k + 1, "("))) continue;
       cteBody.add(k + 1);
-      if (quoted(m)) { role[m] = "rel"; global.rel.add(this.t[m][1]); }
-      cols.forEach((c) => { role[c] = "col"; global.col.add(this.t[c][1]); });
+      if (quoted(m)) { role[m] = "rel"; global[stmtOf[m]].rel.add(this.t[m][1]); }
+      cols.forEach((c) => { role[c] = "col"; global[stmtOf[m]].col.add(this.t[c][1]); });
     }
     // Blocs : 0 = la requête entière ; une parenthèse suivie de SELECT ou WITH en ouvre un, de
     // même qu'une parenthèse autour d'une opération ensembliste dont la 1re branche est
@@ -802,9 +880,10 @@ class Checker extends Rewriter {
     // Une « branche » expose ses colonnes au bloc parent : 1re branche entre parenthèses d'une
     // opération ensembliste, instruction entière entre parenthèses (« (SELECT …) ORDER BY … »),
     // ou seul contenu d'une autre parenthèse (« ((SELECT …)) »).
-    const newBlock = (parent, kind) =>
-      ({ parent, kind, col: new Set(), rel: new Set(), exported: new Set(), afterSet: false });
-    const blocks = [newBlock(-1, "top")];
+    const newBlock = (parent, kind, stmt) =>
+      ({ parent, kind, stmt, col: new Set(), rel: new Set(), exported: new Set(), afterSet: false });
+    const blocks = [newBlock(-1, "top", 0)];
+    const tops = [0];
     const blockOf = new Array(n).fill(0);
     // Clause courante à chaque niveau de parenthèses : FROM/JOIN ouvrent une liste de relations,
     // que reprend une virgule après la condition d'une jointure (ON, USING). Les arguments
@@ -817,10 +896,10 @@ class Checker extends Rewriter {
       if (this.isOp(m, "(")) {
         if (this.isWord(m + 1, "SELECT", "WITH") || (this.isOp(m + 1, "(") && this.isWord(m + 2, "SELECT"))) {
           const close = match[m];
-          const branch = !setOpBefore(m) && (m === 0 || this.isOp(m - 1, ";") ||
+          const branch = !setOpBefore(m) && (m === 0 || this.isOp(m - 1, ";") || asParen.has(m) ||
             (close >= 0 && (this.isWord(close + 1, ...SET_OPS) || (this.isOp(m - 1, "(") && this.isOp(close + 1, ")")))));
           const kind = cteBody.has(m) ? "cte" : top().clause === "from" ? "derived" : branch ? "branch" : "sub";
-          blocks.push(newBlock(top().block, kind));
+          blocks.push(newBlock(top().block, kind, stmtOf[m]));
           frames.push({ clause: "other", block: blocks.length - 1 });
         } else {
           const call = m > 0 && this.t[m - 1][0] === "id" && !KEYWORDS.has(this.t[m - 1][1].toUpperCase());
@@ -829,7 +908,12 @@ class Checker extends Rewriter {
         continue;
       }
       if (this.isOp(m, ")")) { if (frames.length > 1) frames.pop(); continue; }
-      if (this.isOp(m, ";") && frames.length === 1) { blocks[0].afterSet = false; continue; }
+      if (this.isOp(m, ";") && frames.length === 1) {
+        blocks.push(newBlock(-1, "top", stmtOf[m] + 1));
+        tops.push(blocks.length - 1);
+        frames[0] = { clause: "other", block: blocks.length - 1 };
+        continue;
+      }
       if (this.isWord(m, "FROM", "JOIN")) { set("from"); continue; }
       if (this.isWord(m, "ON", "USING")) { set("join"); continue; }
       if (this.isOp(m, ",") && top().clause === "join") { set("from"); continue; }
@@ -841,7 +925,8 @@ class Checker extends Rewriter {
       }
       if (!quoted(m) || cteBody.has(m + 2) || role[m] === "rel") continue;
       const inFrom = top().clause === "from";
-      if (this.isOp(m + 1, ".") || inFrom) role[m] = "rel";
+      if (forced[m]) role[m] = forced[m];
+      else if (this.isOp(m + 1, ".") || inFrom) role[m] = "rel";
       if (m > 0 && (this.isWord(m - 1, "AS") || (operandEnd(m - 1) && afterAlias(m + 1)))) {
         const block = blocks[top().block];
         if (inFrom) block.rel.add(this.t[m][1]);
@@ -852,37 +937,54 @@ class Checker extends Rewriter {
     // ensembliste au bloc parent, une sous-requête du WITH à toute la requête. Un bloc enfant
     // a un numéro plus grand que son parent : le parcours à rebours propage de proche en proche.
     for (let b = blocks.length - 1; b > 0; b--) {
-      const { parent, kind, col, exported } = blocks[b];
-      const target = kind === "cte" ? global.col
+      const { parent, kind, stmt, col, exported } = blocks[b];
+      const target = kind === "cte" ? global[stmt].col
         : ["derived", "branch"].includes(kind) ? blocks[parent].exported : null;
       if (target) for (const name of [...col, ...exported]) target.add(name);
     }
+    // Colonnes nommées par la requête d'un CREATE VIEW / CREATE TABLE … AS SELECT.
+    for (const s of asQuery) {
+      if (tops[s] === undefined) continue;
+      const { col, exported } = blocks[tops[s]];
+      for (const name of [...col, ...exported, ...global[s].col]) created[s].col.add(name);
+    }
     const visible = (m) => {
       const text = this.t[m][1], r = role[m];
-      if (global[r].has(text)) return true;
+      for (let s = 0; s <= stmtOf[m]; s++) if (created[s][r].has(text)) return true;
+      if (r === "con" || r === "idx") return false;
+      if (global[stmtOf[m]][r].has(text)) return true;
       if (r === "col" && blocks[blockOf[m]].col.has(text)) return true;
       for (let b = blockOf[m]; b >= 0; b = blocks[b].parent) {
         if ((r === "rel" ? blocks[b].rel : blocks[b].exported).has(text)) return true;
       }
       return false;
     };
-    return { visible };
+    return { visible, role };
   }
 
   runChecks() {
+    // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
+    // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).
     let names = null;
+    const unknown = [];
     for (let m = 0; m < this.t.length; m++) {
       const [kind, text] = this.t[m];
       if (kind === "qid" && text.startsWith('"') && text.length >= 2) {
         const inner = text.slice(1, -1);
         if (inner !== inner.toUpperCase()) {
           if (names === null) names = this.quotedNames();
-          if (!names.visible(m) && !this.known?.has(text)) {
-            return `ORA-00904: ${text}: invalid identifier - entre guillemets doubles, un identifiant ` +
-              "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
-          }
+          if (!names.visible(m) && !this.known?.has(text)) unknown.push(m);
         }
       }
+    }
+    const relation = unknown.find((m) => names.role[m] === "rel" && !this.isOp(m + 1, "."));
+    if (relation !== undefined) {
+      return `ORA-00942: table or view ${this.t[relation][1]} does not exist - entre guillemets doubles, ` +
+        "un nom respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
+    }
+    if (unknown.length) {
+      return `ORA-00904: ${this.t[unknown[0]][1]}: invalid identifier - entre guillemets doubles, un identifiant ` +
+        "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
     for (let m = 0; m < this.t.length; m++) {
       if (this.isWord(m, "SELECT")) {
