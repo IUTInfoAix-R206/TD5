@@ -5,6 +5,7 @@ import { makeSheet } from "./sheet.js";
 import { natureOf } from "./nature.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { createEditor } from "./editor.js";
+import { queryFeedback, sessionFeedback, errorFeedback, renderFeedback } from "./feedback.js";
 import { el, debounce, renderTable, renderSteps, zoomButtons, barTitle, statementNode } from "./ui.js";
 
 let questions = null;
@@ -249,51 +250,6 @@ function renderHowItWorks(root) {
   root.appendChild(details);
 }
 
-// ── Rendu de la notation (la notation elle-même : evaluator.js) ─────────────
-
-function chip(label, ok) {
-  return el("span", { class: "chip " + (ok ? "chip-ok" : "chip-ko"), text: `${ok ? "✓" : "✗"} ${label}` });
-}
-
-function renderFeedback(question, g) {
-  const box = el("div", { class: "feedback" });
-  if (g.kind === "error") {
-    box.classList.add("feedback-error");
-    const msg = g.message ? "✗ Erreur SQL : " + g.message : "✗ Erreur SQL";
-    box.appendChild(el("span", { class: "chip chip-ko", text: msg }));
-    return box;
-  }
-  if (g.kind === "hashfail") {
-    box.classList.add("feedback-error");
-    box.appendChild(el("span", {
-      class: "chip chip-ko",
-      text: "✗ Vérification impossible (calcul du hash) : " + g.message,
-    }));
-    return box;
-  }
-  box.appendChild(chip(`Colonnes (attendu ${question.expectedCols}, obtenu ${g.ncols})`, g.colsOk));
-  box.appendChild(chip(`Lignes (attendu ${question.expectedRows}, obtenu ${g.nrows})`, g.rowsOk));
-
-  if (g.kind === "exact") {
-    box.appendChild(el("span", { class: "chip chip-ok chip-strong", text: "✓ Résultat exact" }));
-    if (g.permuted) {
-      box.appendChild(el("span", { class: "chip chip-warn", text: "attributs dans un autre ordre (équivalent en algèbre)" }));
-    }
-  } else if (g.kind === "columns") {
-    box.appendChild(el("span", { class: "chip chip-warn", text: "≈ Contenu correct, mais les colonnes ne sont pas dans l'ordre demandé" }));
-  } else if (g.kind === "order") {
-    box.appendChild(el("span", { class: "chip chip-warn", text: "≈ Contenu correct, mais l'ordre demandé n'est pas respecté" }));
-  } else if (g.colsOk && g.rowsOk) {
-    box.appendChild(el("span", { class: "chip chip-ko", text: "✗ Bons nombres de colonnes/lignes, mais le contenu diffère" }));
-    if (g.roundHint) {
-      box.appendChild(el("span", { class: "chip chip-warn", text: "Le résultat attendu n'est pas arrondi : retirez ROUND / TRUNC si l'énoncé ne le demande pas" }));
-    }
-  } else {
-    box.appendChild(el("span", { class: "chip chip-ko", text: "✗ Résultat incorrect" }));
-  }
-  return box;
-}
-
 // ── Carte de question ───────────────────────────────────────────────────────
 
 function difficultyStars(n) {
@@ -305,33 +261,6 @@ function difficultyStars(n) {
 function questionList(ids) {
   const names = ids.map((id) => id.toUpperCase());
   return names.length > 1 ? `${names.slice(0, -1).join(", ")} et ${names[names.length - 1]}` : names[0];
-}
-
-function renderSessionFeedback(question, g) {
-  const box = el("div", { class: "feedback" });
-  const views = question.session.mode === "views";
-  // Résultat de la dernière interrogation, noté comme une question ordinaire.
-  if (g.result) box.append(...renderFeedback(question, g.result).childNodes);
-  if (!question.session.states.length) return box;
-  if (g.state) {
-    box.appendChild(el("span", { class: "chip chip-ok" + (g.result ? "" : " chip-strong"),
-      text: views ? "✓ Vue(s) conforme(s)" : "✓ État de la base exact" }));
-    return box;
-  }
-  box.appendChild(el("span", { class: "chip chip-ko",
-    text: views ? "✗ Les vues ne sont pas celles attendues" : "✗ La base n'est pas dans l'état attendu" }));
-  for (const k of g.missing) box.appendChild(el("span", { class: "chip chip-ko", text: `${k} : absente` }));
-  for (const k of g.extra) box.appendChild(el("span", { class: "chip chip-ko", text: `${k} : en trop` }));
-  for (const k of g.different) {
-    box.appendChild(el("span", { class: "chip chip-ko", text: views
-      ? `${k} : colonnes ou lignes différentes` : `${k} : colonnes, clés ou lignes différentes` }));
-  }
-  if (!g.probes) {
-    box.appendChild(el("span", { class: "chip chip-warn", text: views
-      ? "WITH CHECK OPTION : la vue n'accepte pas exactement les modifications attendues"
-      : "Contraintes : elles n'acceptent pas exactement les valeurs attendues" }));
-  }
-  return box;
 }
 
 function renderQuestion(container, question) {
@@ -411,13 +340,13 @@ function renderQuestion(container, question) {
       feedbackEl.replaceChildren(el("p", { class: "q-partial", text: "La réponse a changé pendant l'exécution : exécutez-la de nouveau." }));
     } else if (d.internalError || d.compileError) {
       resultEl.replaceChildren();
-      feedbackEl.replaceChildren(errorFeedback(d.internalError ? "Erreur interne : " + d.internalError : d.compileError));
+      feedbackEl.replaceChildren(renderFeedback(errorFeedback(d.internalError ? "Erreur interne : " + d.internalError : d.compileError)));
     } else if (d.steps) {
       resultEl.replaceChildren(renderSteps(d.steps));
-      feedbackEl.replaceChildren(renderSessionFeedback(question, d.g));
+      feedbackEl.replaceChildren(renderFeedback(sessionFeedback(question, d.g)));
     } else {
       resultEl.replaceChildren(renderTable(d.result));
-      feedbackEl.replaceChildren(renderFeedback(question, d.g));
+      feedbackEl.replaceChildren(renderFeedback(queryFeedback(question, d.g)));
     }
   }
 
@@ -426,7 +355,7 @@ function renderQuestion(container, question) {
   function showInternalError(e) {
     console.error(e);
     resultEl.replaceChildren();
-    feedbackEl.replaceChildren(errorFeedback("Erreur interne : " + String(e && e.message || e)));
+    feedbackEl.replaceChildren(renderFeedback(errorFeedback("Erreur interne : " + String(e && e.message || e))));
   }
 
   // Résultat d'une sélection exécutée seule : ni notée ni enregistrée comme verdict.
@@ -480,10 +409,6 @@ function renderQuestion(container, question) {
   card.appendChild(feedbackEl);
   if (sqlBox) card.appendChild(sqlBox);
   container.appendChild(card);
-}
-
-function errorFeedback(message) {
-  return el("div", { class: "feedback feedback-error" }, [el("span", { class: "chip chip-ko", text: "✗ " + message })]);
 }
 
 // Question de cours : énoncé seul, sans éditeur ni auto-évaluation.
