@@ -817,7 +817,7 @@ class Checker extends Rewriter {
         const inner = text.slice(1, -1);
         if (inner !== inner.toUpperCase()) {
           if (names === null) names = this.quotedNames();
-          if (!names.defs[names.role[m]].has(text)) {
+          if (!names.defs[names.role[m]].has(text) && !this.known?.has(text)) {
             return `ORA-00904: ${text}: invalid identifier - entre guillemets doubles, un identifiant ` +
               "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
           }
@@ -836,8 +836,12 @@ class Checker extends Rewriter {
 
 // Message d'erreur Oracle (ORA-… + explication) si la requête serait refusée par Oracle
 // alors que SQLite l'accepterait ; null sinon. Appelé avant l'exécution.
-export function checkOracle(sql) {
-  return new Checker(sql).runChecks();
+// known : noms entre guillemets (avec leurs guillemets, "Tq") créés avec cette casse par une
+// session (oracle-session.js) ; acceptés comme ceux que la requête définit elle-même.
+export function checkOracle(sql, known = null) {
+  const checker = new Checker(sql);
+  checker.known = known instanceof Set ? known : null;
+  return checker.runChecks();
 }
 
 // ── Requêtes hiérarchiques : START WITH / CONNECT BY → WITH RECURSIVE ────────

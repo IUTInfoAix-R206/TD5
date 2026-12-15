@@ -32,7 +32,7 @@
 //   session.close();
 
 import {
-  ORACLE_SETUP_SQL, Rewriter, oracleHeaders, sqliteColumns, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
+  KEYWORDS, ORACLE_SETUP_SQL, Rewriter, oracleHeaders, sqliteColumns, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
   scalarHeader,
 } from "./oracle-compat.js";
 import { canonCell } from "./canon.js";
@@ -340,6 +340,9 @@ export class Session {
     this.tables = [];
     this.views = [];
     this.serial = 8000;
+    // Noms écrits entre guillemets avec des minuscules ("Tq", "Col") dans un CREATE ou un ALTER
+    // réussi : la session les connaît ensuite avec cette casse (checkOracle, known).
+    this.quoted = new Set();
     this.inTransaction = false;
     for (const [name, cols] of DICTIONARY) {
       this.sql(`CREATE TEMP TABLE ${name} (${cols.map(quote).join(", ")})`);
@@ -437,10 +440,10 @@ export class Session {
     if (p.peek("BEGIN")) return this.block(p);
     if (p.accept("CREATE")) {
       const replace = p.accept("OR", "REPLACE");
-      if (p.accept("VIEW")) return this.ddl(() => this.createView(p, replace));
-      if (p.accept("TABLE") && !replace) return this.ddl(() => this.createTable(p));
+      if (p.accept("VIEW")) return this.ddl(() => this.createView(p, replace), p);
+      if (p.accept("TABLE") && !replace) return this.ddl(() => this.createTable(p), p);
     } else if (p.accept("ALTER")) {
-      if (p.accept("TABLE")) return this.ddl(() => this.alterTable(p));
+      if (p.accept("TABLE")) return this.ddl(() => this.alterTable(p), p);
       if (p.accept("SESSION")) return null;
     } else if (p.accept("DROP")) {
       if (p.accept("TABLE")) return this.ddl(() => this.dropTable(p));
@@ -555,7 +558,7 @@ export class Session {
   // ── Interrogation et LMD ───────────────────────────────────────────────────
 
   query(statement) {
-    const error = checkOracle(statement);
+    const error = checkOracle(statement, this.quoted);
     if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
     const tokens = new Rewriter(statement);
     let depth = 0;
@@ -581,7 +584,7 @@ export class Session {
   }
 
   dml(statement) {
-    const error = checkOracle(statement);
+    const error = checkOracle(statement, this.quoted);
     if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
     const p = new Parser(statement);
     const verb = p.t[0][1].toUpperCase();
@@ -690,13 +693,41 @@ export class Session {
   invalidView(message, text) {
     const m = /no such table: (?:main\.|temp\.)?(\S+)/.exec(message);
     if (!m) return null;
-    // Noms lus parmi les identifiants (jetons id, qid) : jamais dans une chaîne ou un commentaire.
+    // Relations lues : identifiants (jetons id, qid) en place de table, après FROM, JOIN, une
+    // virgule d'une liste FROM, INTO ou UPDATE ; jamais une chaîne, un commentaire, un alias ou
+    // le FROM d'une fonction (EXTRACT(YEAR FROM d)).
     const ids = new Map();
     const idsOf = (where) => {
       if (!ids.has(where)) {
-        ids.set(where, new Set(new Rewriter(where).t
-          .filter(([kind]) => kind === "id" || kind === "qid")
-          .map(([kind, tok]) => (kind === "qid" ? tok.slice(1, -1).replace(/""/g, '"') : tok).toUpperCase())));
+        const r = new Rewriter(where);
+        const found = new Set();
+        const clause = ["other"];
+        const set = (c) => { if (clause[clause.length - 1] !== "call") clause[clause.length - 1] = c; };
+        for (let k = 0; k < r.t.length; k++) {
+          const [kind, tok] = r.t[k];
+          if (r.isOp(k, "(")) {
+            // Appel de fonction : « ( » après un nom qui n'est pas un mot-clé, sauf une sous-requête.
+            const call = k > 0 && r.t[k - 1][0] === "id" && !KEYWORDS.has(r.t[k - 1][1].toUpperCase()) &&
+              !r.isWord(k + 1, "SELECT", "WITH");
+            clause.push(call ? "call" : "other");
+          } else if (r.isOp(k, ")")) {
+            if (clause.length > 1) clause.pop();
+          } else if (r.isWord(k, "FROM", "JOIN")) {
+            set("from");
+          } else if (r.isWord(k, "ON", "USING")) {
+            set("join");
+          } else if (r.isOp(k, ",") && clause[clause.length - 1] === "join") {
+            set("from");
+          } else if (r.isWord(k, "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "SELECT",
+            "UNION", "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES")) {
+            set("other");
+          } else if ((kind === "id" || kind === "qid") && k > 0 && !r.isOp(k + 1, ".") &&
+            ((clause[clause.length - 1] === "from" && (r.isWord(k - 1, "FROM", "JOIN") || r.isOp(k - 1, ","))) ||
+             r.isWord(k - 1, "INTO", "UPDATE"))) {
+            found.add((kind === "qid" ? tok.slice(1, -1).replace(/""/g, '"') : tok).toUpperCase());
+          }
+        }
+        ids.set(where, found);
       }
       return ids.get(where);
     };
@@ -757,7 +788,9 @@ export class Session {
 
   // ── LDD : validation implicite, atomicité ──────────────────────────────────
 
-  ddl(action) {
+  // created : jetons de l'instruction (CREATE, ALTER), dont les noms entre guillemets sont
+  // retenus si elle réussit.
+  ddl(action, created = null) {
     this.commit();
     const saved = clone([this.tables, this.views, this.serial]);
     this.sql("PRAGMA foreign_keys = OFF");
@@ -766,6 +799,12 @@ export class Session {
       action();
       this.refreshDictionary();
       this.sql("COMMIT");
+      // Seuls les noms créés (table, vue et leurs colonnes) : pas un alias ou un WITH du corps.
+      const names = new Set([...this.tables, ...this.views].flatMap((o) => [o.name, ...o.cols.map((c) => c.name)]));
+      for (const [kind, text] of created?.t ?? []) {
+        const inner = text.slice(1, -1);
+        if (kind === "qid" && text.startsWith('"') && inner !== inner.toUpperCase() && names.has(inner)) this.quoted.add(text);
+      }
     } catch (e) {
       this.sql("ROLLBACK");
       [this.tables, this.views, this.serial] = saved;
@@ -1319,7 +1358,7 @@ export class Session {
     if (option && !(check || readOnly)) fail("ORA-00933: SQL command not properly ended");
     if (start >= end) fail("ORA-00928: missing SELECT keyword");
     const body = p.text(start, end);
-    const error = checkOracle(body);
+    const error = checkOracle(body, this.quoted);
     if (error) fail(error);
     if (existing) {
       this.sql(`DROP VIEW ${quote(existing.name)}`);
