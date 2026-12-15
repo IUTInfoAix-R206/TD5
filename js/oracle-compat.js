@@ -17,6 +17,7 @@
 //     LPAD, RPAD, INITCAP, SUBSTR, INSTR, REGEXP_LIKE, TO_NUMBER, TO_CHAR, TO_DATE,
 //     ADD_MONTHS, MONTHS_BETWEEN, LAST_DAY, TRUNC) ; DECODE → CASE ; GREATEST / LEAST →
 //     MAX / MIN scalaires ; EXTRACT(YEAR FROM d) → ORA_EXTRACT('YEAR', d) ;
+//     TRIM([LEADING|TRAILING|BOTH] [c] FROM s), TRIM(s) → ORA_TRIM(mode, c, s) ;
 //   - opérande comparé à une date → ORA_AS_DATE, à un nombre → ORA_AS_NUM ;
 //   - SYSDATE → ORA_SYSDATE() ; littéral DATE '…' → '…' ; '' → NULL (Oracle) ;
 //   - requête entre parenthèses en tête d'instruction ou autour d'une opération ensembliste
@@ -119,6 +120,27 @@ export class Rewriter {
     return k < this.t.length && this.t[k][0] === "op" && texts.includes(this.t[k][1]);
   }
 
+  // TRIM( … ) est un appel de fonction, pas une table ou un CTE nommés trim (INSERT INTO trim(a),
+  // WITH trim(a) AS (…), CREATE TABLE IF NOT EXISTS trim(…), CREATE INDEX ix ON trim(a)).
+  trimCall(k) {
+    if (!this.isWord(k, "TRIM") || !this.isOp(k + 1, "(")) return false;
+    if (k > 0 && (this.isOp(k - 1, ".") ||
+        this.isWord(k - 1, "INTO", "TABLE", "VIEW", "UPDATE", "WITH", "REFERENCES", "EXISTS"))) return false;
+    // ON d'un CREATE INDEX (l'expression d'un index n'a pas de ON), pas celui d'une jointure.
+    if (this.isWord(k - 1, "ON") && this.inCreateIndex(k)) return false;
+    const m = this.matchParen(k + 1, this.t.length);
+    return !(m !== null && this.isWord(m + 1, "AS") && this.isOp(m + 2, "("));
+  }
+
+  // Le jeton k appartient-il à une instruction CREATE [UNIQUE|BITMAP] INDEX ? SQLite n'admet
+  // pas les fonctions ORA_* (non déterministes) dans l'expression d'un index.
+  inCreateIndex(k) {
+    let s = k;
+    while (s > 0 && !this.isOp(s - 1, ";")) s--;
+    const i = s + (this.isWord(s + 1, "UNIQUE", "BITMAP") ? 2 : 1);
+    return this.isWord(s, "CREATE") && this.isWord(i, "INDEX");
+  }
+
   isWord(k, ...words) {
     return k < this.t.length && this.t[k][0] === "id" && words.includes(this.t[k][1].toUpperCase());
   }
@@ -195,6 +217,7 @@ export class Rewriter {
       return null;
     }
     if (name === "CAST") return this.cast(k, m);
+    if (name === "TRIM") return this.trim(k, m);
     if (m === k + 1) return null;
     const args = this.splitTop(k + 1, m);
     if (args.some(([a, b]) => a === b)) return null;
@@ -215,6 +238,26 @@ export class Rewriter {
     const [target, lo, hi, defaults] = FUNCTIONS[name];
     if (n < lo || n > hi) return null;
     return `${target}(${texts.concat(defaults.slice(n - lo)).join(", ")})`;
+  }
+
+  // TRIM([LEADING|TRAILING|BOTH] [c] FROM s) et TRIM(s) → ORA_TRIM(mode, c, s) : SQLite ne
+  // connaît pas la première forme ; Oracle rend NULL une chaîne vidée et n'admet qu'un
+  // caractère (ORA-30001). Une forme invalide (TRIM(FROM s), TRIM(s, c)…) reste à SQLite.
+  trim(k, m) {
+    let i = k + 1;
+    const mode = this.isWord(i, "LEADING", "TRAILING", "BOTH") ? this.t[i++][1].toUpperCase() : null;
+    let from = null, depth = 0;
+    for (let x = i; x < m && from === null; x++) {
+      depth += (this.isOp(x, "(") ? 1 : 0) - (this.isOp(x, ")") ? 1 : 0);
+      if (depth === 0 && this.isWord(x, "FROM")) from = x;
+    }
+    if (from === null) {
+      if (mode || i === m || this.splitTop(i, m).length !== 1) return null;
+      return `ORA_TRIM('BOTH', ' ', ${this.transform(i, m)})`;
+    }
+    if (from + 1 >= m || (!mode && from === i) || this.splitTop(from + 1, m).length !== 1) return null;
+    const set = from === i ? "' '" : this.transform(i, from);
+    return `ORA_TRIM('${mode ?? "BOTH"}', ${set}, ${this.transform(from + 1, m)})`;
   }
 
   // CAST(expr AS type) avec sémantique Oracle (NUMBER(p,s) arrondit, etc.).
@@ -276,8 +319,9 @@ export class Rewriter {
         nxt = k + 1; out = "ORA_SYSDATE()";
       } else {
         nxt = k + 1; out = text; callable = true;
-        const special = up in FUNCTIONS || ["DECODE", "GREATEST", "LEAST", "EXTRACT", "CAST"].includes(up);
-        if (special && this.isOp(k + 1, "(") && !(k > 0 && this.isOp(k - 1, "."))) {
+        const special = up in FUNCTIONS || ["DECODE", "GREATEST", "LEAST", "EXTRACT", "CAST", "TRIM"].includes(up);
+        if (special && this.isOp(k + 1, "(") && !(k > 0 && this.isOp(k - 1, ".")) &&
+            (up !== "TRIM" || (this.trimCall(k) && !this.inCreateIndex(k)))) {
           const m = this.matchParen(k + 1, j);
           const translated = m !== null ? this.call(up, k + 1, m) : null;
           if (translated !== null) {
@@ -1152,8 +1196,34 @@ class Checker extends Rewriter {
     return null;
   }
 
+  // TRIM : formes que SQLite accepterait (TRIM(s, c)) ou comprendrait mal, refusées par Oracle.
+  trimForms() {
+    const hint = " - sous Oracle : TRIM([LEADING | TRAILING | BOTH] 'c' FROM chaîne), un seul caractère " +
+      "à retirer (plusieurs : LTRIM, RTRIM)";
+    for (let k = 0; k + 1 < this.t.length; k++) {
+      if (!this.trimCall(k)) continue;
+      const m = this.matchParen(k + 1, this.t.length);
+      if (m === null) continue;
+      let i = k + 2;
+      const mode = this.isWord(i, "LEADING", "TRAILING", "BOTH");
+      if (mode) i++;
+      let from = null, depth = 0;
+      for (let x = i; x < m && from === null; x++) {
+        depth += (this.isOp(x, "(") ? 1 : 0) - (this.isOp(x, ")") ? 1 : 0);
+        if (depth === 0 && this.isWord(x, "FROM")) from = x;
+      }
+      if (from === null && mode) return `ORA-00923: FROM keyword not found where expected${hint}`;
+      if (from === i && !mode) return `ORA-30000: missing either trim specification or char expression in TRIM${hint}`;
+      if ((from === null && i < m && this.splitTop(i, m).length > 1) ||
+          (from !== null && from + 1 < m && this.splitTop(from + 1, m).length > 1)) {
+        return `ORA-00907: missing right parenthesis${hint}`;
+      }
+    }
+    return null;
+  }
+
   runChecks() {
-    const prefixed = this.schemaPrefix();
+    const prefixed = this.schemaPrefix() ?? this.trimForms();
     if (prefixed) return prefixed;
     // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
     // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).
@@ -1632,14 +1702,18 @@ class Scalar extends Rewriter {
       const prev = k > 0 ? t[k - 1] : null;
       const prevWord = this.word(k - 1);
       const call = prev !== null && prev[0] === "id" && !KEYWORDS.has(prevWord) && !NOT_SCALAR.includes(prevWord);
-      stack.push({ clause: top.clause, call });
+      // Position d'argument de TRIM : après son FROM ou son mode, ou dans une parenthèse de
+      // groupement qui y figure (FROM ((SELECT …))) ; la sous-requête y est une valeur.
+      const trimArg = (top.trim && ["FROM", "LEADING", "TRAILING", "BOTH"].includes(prevWord)) ||
+        (top.trimArg && this.isOp(k - 1, "("));
+      stack.push({ clause: top.clause, call, trim: prevWord === "TRIM" && this.trimCall(k - 1), trimArg });
       if (!["SELECT", "WITH"].includes(this.word(k + 1))) continue;
       if (this.word(k + 1) === "WITH" && (t[k + 2]?.[1] ?? "").startsWith(CTE)) continue;   // déjà enveloppée
       const close = this.matchParen(k, t.length);
       if (close === null || prev === null) continue;
       // SELECT ALL (…) est un élément du SELECT ; UNION ALL (…), > ALL (…) ne le sont pas.
       const selectAll = prevWord === "ALL" && this.word(k - 2) === "SELECT";
-      if (NOT_SCALAR.includes(prevWord) && !selectAll) continue;
+      if (NOT_SCALAR.includes(prevWord) && !selectAll && !trimArg) continue;
       // (a, b) = (SELECT a, b …) : plusieurs colonnes, laissé tel quel.
       if (this.columns(k + 1, close) > 1) continue;
       if (this.isOp(k - 1, "=", "<>", "!=") && this.isOp(k - 2, ")") && this.tuple(this.openOf(k - 2), k - 2)) continue;
@@ -1649,7 +1723,7 @@ class Scalar extends Rewriter {
       const opBefore = prev[0] === "op" && SCALAR_OPS.includes(prev[1]);
       const opAfter = next !== null && ((next[0] === "op" && SCALAR_OPS.includes(next[1])) ||
         SCALAR_AFTER.includes(this.word(close + 1)));
-      const inList = SCALAR_BEFORE.includes(prevWord) || selectAll ||
+      const inList = SCALAR_BEFORE.includes(prevWord) || selectAll || trimArg ||
         (this.isOp(k - 1, ",", "(") && (top.call || ["SELECT", "SET", "VALUES", "ORDER"].includes(top.clause)));
       if (!(opBefore || opAfter || inList)) continue;
       if (this.singleRow(k + 1, close)) continue;
@@ -2099,6 +2173,19 @@ const nonEmpty = (s) => (s === "" ? null : s);
 export function oraConcat(a, b) {
   if (a === null && b === null) return null;
   return nonEmpty((a === null ? "" : text(a)) + (b === null ? "" : text(b)));
+}
+
+// TRIM d'Oracle : un seul caractère retiré en tête, en queue ou des deux côtés ; NULL si un
+// argument l'est ou si rien ne reste.
+export function oraTrim(mode, set, s) {
+  if (set === null || s === null) return null;
+  const c = [...text(set)];   // caractères (points de code), pas unités UTF-16
+  if (c.length !== 1) throw "ORA-30001: trim set should have only one character";
+  const v = [...text(s)];
+  let a = 0, b = v.length;
+  if (mode !== "TRAILING") while (a < b && v[a] === c[0]) a++;
+  if (mode !== "LEADING") while (b > a && v[b - 1] === c[0]) b--;
+  return nonEmpty(v.slice(a, b).join(""));
 }
 
 export const oraNvl = (a, b) => (a === null ? b : a);
@@ -2749,7 +2836,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_INSTR: oraInstr, ORA_TO_NUMBER: oraToNumber, ORA_TO_CHAR: oraToChar,
   ORA_TO_DATE: oraToDate, ORA_ADD_MONTHS: oraAddMonths,
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,
-  ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
+  ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_TRIM: oraTrim, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
   ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
   ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle,
