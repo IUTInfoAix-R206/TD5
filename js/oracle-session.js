@@ -1540,15 +1540,11 @@ export class Session {
   // Oracle en reporte le type dans User_Tab_Columns.
   selectOrigins(p, count) {
     const none = new Array(count).fill(null);
+    const select = p.k;
     if (!p.accept("SELECT")) return none;
     if (!p.accept("DISTINCT")) p.accept("ALL");
     const first = p.k;
-    let depth = 0;
-    while (!p.done() && !(depth === 0 && p.peek("FROM"))) {
-      if (p.isOp(p.k, "(")) depth++;
-      else if (p.isOp(p.k, ")")) depth--;
-      p.k++;
-    }
+    p.k = Math.min(p.selectAt(select).clauses.FROM ?? p.end, p.end);   // FROM du SELECT, dans la sous-plage
     const items = p.splitTop(first, p.k);
     if (p.done() || items.length !== count) return none;
     const sources = [];                         // [nom dans la requête, table]
@@ -1582,14 +1578,10 @@ export class Session {
 
   // SELECT colonnes FROM table [alias] [WHERE …] : base d'une vue modifiable.
   simpleSelect(p) {
+    const select = p.k;
     if (!p.accept("SELECT")) return null;
     const first = p.k;
-    let depth = 0;
-    while (!p.done() && !(depth === 0 && p.peek("FROM"))) {
-      if (p.isOp(p.k, "(")) depth++;
-      else if (p.isOp(p.k, ")")) depth--;
-      p.k++;
-    }
+    p.k = Math.min(p.selectAt(select).clauses.FROM ?? p.end, p.end);   // FROM du SELECT, dans la sous-plage
     if (p.done()) return null;
     const last = p.k;
     const from = p.k;
@@ -1610,7 +1602,7 @@ export class Session {
     let cond = null;
     if (p.accept("WHERE")) {
       const a = p.k;
-      depth = 0;
+      let depth = 0;
       while (!p.done()) {
         if (p.isOp(p.k, "(")) depth++;
         else if (p.isOp(p.k, ")")) depth--;

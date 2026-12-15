@@ -25,16 +25,11 @@ const NAME = ["id", "qid"];
 // Projection d'une sous-requête `SELECT [DISTINCT] … FROM …` : { r, from, a, b } (jetons de
 // la projection : a ≤ … < b ; from : jeton FROM du premier niveau) ou null.
 function projection(subq) {
-  const r = new Rewriter(subq), t = r.t;
+  const r = new Rewriter(subq);
   if (!r.isWord(0, "SELECT")) return null;
   const a = r.isWord(1, "DISTINCT") ? 2 : 1;
-  let depth = 0;
-  for (let k = a; k < t.length; k++) {
-    if (r.isOp(k, "(")) depth++;
-    else if (r.isOp(k, ")")) depth--;
-    else if (depth === 0 && r.isWord(k, "FROM")) return k > a ? { r, a, b: k } : null;
-  }
-  return null;
+  const from = r.selectAt(0).clauses.FROM;
+  return from > a ? { r, a, b: from } : null;
 }
 
 // Jeton qui peut terminer une expression, donc précéder un alias écrit sans AS.
