@@ -1,8 +1,8 @@
 // sql-quantifiers.js - réécrit les comparaisons quantifiées (ALL / ANY / SOME) en
 // équivalents que SQLite comprend (tests : scripts/test-sql-quantifiers.mjs ; conformité à
-// Oracle : sondes de scripts/oracle-compat-probes.json). Portée : sous-requête mono-colonne
-// (colonne simple nommée) ; `= ALL`, `<> ANY` (rares) et les sous-requêtes à projection
-// complexe sont laissés tels quels.
+// Oracle : sondes de scripts/oracle-compat-probes.json). Portée : sous-requête d'une seule
+// expression (colonne, alias avec ou sans AS, sinon nommée q_) ; `= ALL`, `<> ANY` (rares) et
+// les sous-requêtes de plusieurs colonnes sont laissés tels quels.
 //
 //   x >= ALL (S) -> x >= (SELECT CASE WHEN COUNT(*) = 0 THEN -9e999 WHEN COUNT(c) < COUNT(*)
 //                         THEN NULL ELSE MAX(c) END FROM (S))   (sémantique Oracle : vide → vrai,
@@ -10,88 +10,66 @@
 //   x < ANY (S)  -> x < (SELECT MAX(c) FROM (S)) ; quantificateurs imbriqués réécrits récursivement
 //   x =  ANY (S) -> x IN (S)                        ; x <> ALL (S) -> x NOT IN (S)
 
-const CMP = ["<=", ">=", "<>", "!=", "<", ">", "="]; // plus longs d'abord
-const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
-const QUANT = /\b(ALL|ANY|SOME)\b/gi;
-const WORD = /[A-Za-z0-9_]/;
+// Lecture sur les jetons communs d'oracle-compat.js (Rewriter : commentaires, chaînes et noms
+// entre guillemets ou accentués y sont des jetons) : les bornes de la sous-requête, sa clause
+// FROM et le nom de sa colonne ne se trompent pas sur un `)` ou un FROM qu'ils contiennent.
+// Import circulaire (oracle-compat.js importe ce module) sans risque : aucun des deux modules
+// n'utilise l'autre au chargement, seulement à l'appel.
 
-function findBalanced(s, openIdx) {
-  let depth = 0, i = openIdx, inStr = false;
-  while (i < s.length) {
-    const c = s[i];
-    if (inStr) {
-      if (c === "'") {
-        if (i + 1 < s.length && s[i + 1] === "'") { i += 2; continue; }
-        inStr = false;
-      }
-    } else if (c === "'") inStr = true;
-    else if (c === "(") depth++;
-    else if (c === ")") { depth--; if (depth === 0) return i; }
-    i++;
+import { Rewriter, KEYWORDS } from "./oracle-compat.js";
+
+const CMP = ["<=", ">=", "<>", "!=", "<", ">", "="];
+const QUANTIFIERS = ["ALL", "ANY", "SOME"];
+const NAME = ["id", "qid"];
+
+// Projection d'une sous-requête `SELECT [DISTINCT] … FROM …` : { r, from, a, b } (jetons de
+// la projection : a ≤ … < b ; from : jeton FROM du premier niveau) ou null.
+function projection(subq) {
+  const r = new Rewriter(subq), t = r.t;
+  if (!r.isWord(0, "SELECT")) return null;
+  const a = r.isWord(1, "DISTINCT") ? 2 : 1;
+  let depth = 0;
+  for (let k = a; k < t.length; k++) {
+    if (r.isOp(k, "(")) depth++;
+    else if (r.isOp(k, ")")) depth--;
+    else if (depth === 0 && r.isWord(k, "FROM")) return k > a ? { r, a, b: k } : null;
   }
-  return -1;
-}
-
-function firstTopLevelFrom(body) {
-  let depth = 0, i = 0, inStr = false;
-  while (i < body.length) {
-    const c = body[i];
-    if (inStr) {
-      if (c === "'") {
-        if (i + 1 < body.length && body[i + 1] === "'") { i += 2; continue; }
-        inStr = false;
-      }
-    } else if (c === "'") inStr = true;
-    else if (c === "(") depth++;
-    else if (c === ")") depth--;
-    else if (depth === 0 && body.slice(i, i + 4).toUpperCase() === "FROM"
-             && (i === 0 || !WORD.test(body[i - 1]))
-             && (i + 4 >= body.length || !WORD.test(body[i + 4]))) return i;
-    i++;
-  }
-  return -1;
-}
-
-function projColname(subq) {
-  const m = /^\s*SELECT\s+/i.exec(subq);
-  if (!m) return null;
-  let body = subq.slice(m[0].length);
-  const md = /^DISTINCT\s+/i.exec(body);
-  if (md) body = body.slice(md[0].length);
-  const f = firstTopLevelFrom(body);
-  if (f < 0) return null;
-  const proj = body.slice(0, f).trim();
-  let mm = new RegExp("\\bAS\\s+(" + IDENT + ")\\s*$", "i").exec(proj);
-  if (mm) return mm[1];
-  mm = new RegExp("^(" + IDENT + ")(?:\\.(" + IDENT + "))?$").exec(proj);
-  if (mm) return mm[2] || mm[1];
   return null;
 }
 
-// `SELECT expr FROM …` → `SELECT expr AS q_ FROM …` (expression unique sans alias), pour
-// pouvoir écrire MAX(q_) ; null si la projection n'est pas une expression unique.
-function aliasProjection(subq) {
-  const m = /^\s*SELECT\s+(DISTINCT\s+)?/i.exec(subq);
-  if (!m) return null;
-  const body = subq.slice(m[0].length);
-  const f = firstTopLevelFrom(body);
-  if (f < 0) return null;
-  const proj = body.slice(0, f).replace(/\s+$/, "");
-  let depth = 0;
-  for (const c of proj) {
-    depth += (c === "(" ? 1 : 0) - (c === ")" ? 1 : 0);
-    if (depth === 0 && c === ",") return null;
-  }
-  return subq.slice(0, m[0].length) + proj + " AS q_ " + body.slice(f);
+// Jeton qui peut terminer une expression, donc précéder un alias écrit sans AS.
+function endsOperand(r, k) {
+  const [kind, text] = r.t[k];
+  if (kind === "id") return text.toUpperCase() === "END" || !KEYWORDS.has(text.toUpperCase());
+  return kind === "qid" || kind === "num" || kind === "str" || r.isOp(k, ")");
+}
+
+// Nom de la colonne unique de la projection, tel qu'écrit : alias (avec ou sans AS) ou colonne
+// seule, qualifiée ou non ; null pour une autre expression. Un mot-clé non réservé d'Oracle
+// (FIRST, NEXT, KEY…) peut être un alias ; seuls END (fin d'un CASE) et NULL, derniers
+// mots d'une expression, ne sont pas pris pour un alias écrit sans AS.
+function projColname({ r, a, b }) {
+  const t = r.t, last = b - 1;
+  if (!NAME.includes(t[last][0])) return null;
+  if (r.isWord(last - 1, "AS")) return last - 1 > a ? t[last][1] : null;      // expr AS alias
+  if (r.isWord(last, "END", "NULL")) return null;
+  if (last === a) return t[last][0] === "id" && KEYWORDS.has(t[last][1].toUpperCase()) ? null : t[last][1]; // colonne
+  if (last === a + 2 && NAME.includes(t[a][0]) && r.isOp(a + 1, ".")) return t[last][1]; // t.colonne
+  return endsOperand(r, last - 1) ? t[last][1] : null;                        // expr alias
 }
 
 // Projection `*` ou `t.*` : pas d'alias possible.
-function isStar(subq) {
-  const m = /^\s*SELECT\s+(DISTINCT\s+)?/i.exec(subq);
-  if (!m) return false;
-  const body = subq.slice(m[0].length);
-  const f = firstTopLevelFrom(body);
-  return f >= 0 && /^(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?\*$/.test(body.slice(0, f).trim());
+function isStar({ r, a, b }) {
+  return (b === a + 1 && r.isOp(a, "*")) ||
+    (b === a + 3 && NAME.includes(r.t[a][0]) && r.isOp(a + 1, ".") && r.isOp(a + 2, "*"));
+}
+
+// Expression unique sans nom : ` AS q_` après son dernier jeton (avant un éventuel
+// commentaire) ; null si la projection a plusieurs expressions.
+function aliasProjection(subq, p) {
+  if (p.r.splitTop(p.a, p.b).length > 1) return null;
+  const end = p.r.t[p.b - 1][3];
+  return subq.slice(0, end) + " AS q_" + subq.slice(end);
 }
 
 function build(op, kw, subq, cte) {
@@ -102,8 +80,10 @@ function build(op, kw, subq, cte) {
     let agg;
     if (kw === "ALL") agg = (op === ">" || op === ">=") ? "MAX" : "MIN";
     else agg = (op === ">" || op === ">=") ? "MIN" : "MAX";
-    let name = projColname(subq), head = "", from;
-    if (!name && isStar(subq)) {
+    const p = projection(subq);
+    if (!p) return null;
+    let name = projColname(p), head = "", from;
+    if (!name && isStar(p)) {
       // SELECT * FROM (…) (membre entre parenthèses enveloppé par oracle-compat.js) : la
       // colonne unique est nommée par la liste de colonnes d'une CTE.
       name = cte;
@@ -111,10 +91,10 @@ function build(op, kw, subq, cte) {
       from = cte;
     } else {
       if (!name) {
-        subq = aliasProjection(subq);
-        name = subq ? projColname(subq) : null;
+        subq = aliasProjection(subq, p);
+        if (!subq) return null;
+        name = "q_";
       }
-      if (!name) return null;
       from = `(${subq})`;
     }
     if (kw === "ALL") {
@@ -135,31 +115,18 @@ function freshName(sql) {
 }
 
 export function rewriteQuantifiers(sql, cte = freshName(sql)) {
-  let out = "", i = 0, m;
-  // Expression régulière locale : build() rappelle rewriteQuantifiers (récursion), qui
-  // ne doit pas déplacer le lastIndex de l'appel en cours.
-  const quant = new RegExp(QUANT.source, QUANT.flags);
-  while ((m = quant.exec(sql)) !== null) {
-    if (m.index < i) continue; // déjà consommé par une réécriture précédente
-    const kw = m[1].toUpperCase();
-    let j = m.index - 1;
-    while (j >= 0 && /\s/.test(sql[j])) j--;
-    let op = null, opStart = -1;
-    for (const cand of CMP) {
-      const L = cand.length;
-      if (j - L + 1 >= 0 && sql.slice(j - L + 1, j + 1) === cand) { op = cand; opStart = j - L + 1; break; }
-    }
-    if (!op) continue;
-    let k = m.index + m[0].length;
-    while (k < sql.length && /\s/.test(sql[k])) k++;
-    if (k >= sql.length || sql[k] !== "(") continue;
-    const close = findBalanced(sql, k);
-    if (close < 0) continue;
-    const repl = build(op, kw, sql.slice(k + 1, close), cte);
+  const r = new Rewriter(sql), t = r.t;
+  let out = "", i = 0;
+  for (let k = 1; k < t.length; k++) {
+    if (!r.isWord(k, ...QUANTIFIERS) || !r.isOp(k - 1, ...CMP) || !r.isOp(k + 1, "(")) continue;
+    const close = r.matchParen(k + 1, t.length);
+    if (close === null) continue;
+    // build() rappelle rewriteQuantifiers sur la sous-requête (quantificateurs imbriqués).
+    const repl = build(t[k - 1][1], t[k][1].toUpperCase(), sql.slice(t[k + 1][3], t[close][2]), cte);
     if (repl === null) continue;
-    out += sql.slice(i, opStart) + repl;
-    i = close + 1;
+    out += sql.slice(i, t[k - 1][2]) + repl;
+    i = t[close][3];
+    k = close;
   }
-  out += sql.slice(i);
-  return out;
+  return out + sql.slice(i);
 }
