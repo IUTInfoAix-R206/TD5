@@ -32,7 +32,7 @@
 //   session.close();
 
 import {
-  KEYWORDS, Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
+  Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
   scalarHeader, scalarMessage, schemaPrefixError,
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
@@ -40,6 +40,7 @@ import { canonCell } from "./canon.js";
 import { explainError, schemaOf } from "./error-explain.js";
 import { collect } from "./execute.js";
 import { RESERVED } from "./oracle-functions.js";
+import { readQuery } from "./query-reading.js";
 
 const NOT_SIMULATED = "non simulé : ";
 
@@ -721,29 +722,12 @@ export class Session {
     const idsOf = (where) => {
       if (!ids.has(where)) {
         const r = new Rewriter(where);
+        const q = readQuery(r);
         const found = new Set();
-        const clause = ["other"];
-        const set = (c) => { if (clause[clause.length - 1] !== "call") clause[clause.length - 1] = c; };
-        for (let k = 0; k < r.t.length; k++) {
+        for (let k = 1; k < r.t.length; k++) {
           const [kind, tok] = r.t[k];
-          if (r.isOp(k, "(")) {
-            // Appel de fonction : « ( » après un nom qui n'est pas un mot-clé, sauf une sous-requête.
-            const call = k > 0 && r.t[k - 1][0] === "id" && !KEYWORDS.has(r.t[k - 1][1].toUpperCase()) &&
-              !r.isWord(k + 1, "SELECT", "WITH");
-            clause.push(call ? "call" : "other");
-          } else if (r.isOp(k, ")")) {
-            if (clause.length > 1) clause.pop();
-          } else if (r.isWord(k, "FROM", "JOIN")) {
-            set("from");
-          } else if (r.isWord(k, "ON", "USING")) {
-            set("join");
-          } else if (r.isOp(k, ",") && clause[clause.length - 1] === "join") {
-            set("from");
-          } else if (r.isWord(k, "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "SELECT",
-            "UNION", "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES")) {
-            set("other");
-          } else if ((kind === "id" || kind === "qid") && k > 0 && !r.isOp(k + 1, ".") &&
-            ((clause[clause.length - 1] === "from" && (r.isWord(k - 1, "FROM", "JOIN") || r.isOp(k - 1, ","))) ||
+          if ((kind === "id" || kind === "qid") && !r.isOp(k + 1, ".") &&
+            ((q.clauseAt(k) === "from" && (r.isWord(k - 1, "FROM", "JOIN") || r.isOp(k - 1, ","))) ||
              r.isWord(k - 1, "INTO", "UPDATE"))) {
             found.add((kind === "qid" ? tok.slice(1, -1).replace(/""/g, '"') : tok).toUpperCase());
           }

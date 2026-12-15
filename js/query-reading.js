@@ -1,0 +1,135 @@
+// Lecture d'une requête : ce que la page sait de la structure d'un texte SQL, lu une seule fois
+// sur les jetons communs (Rewriter d'oracle-compat.js) : instructions, blocs SELECT et leurs
+// parents, clause de chaque jeton, sous-requêtes du WITH. Les contrôles stricts, la traduction,
+// les en-têtes, les explications d'erreur et la session l'interrogent au lieu de refaire le
+// parcours. Elle ne refuse rien et tolère un texte incomplet (parenthèse non fermée).
+// Voir GLOSSARY.md (« Lecture d'une requête »). Tests : scripts/test-query-reading.mjs.
+import { Rewriter, KEYWORDS } from "./oracle-compat.js";
+
+const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
+// Mots qui terminent une liste FROM ou une condition de jointure au même niveau.
+const OTHER_CLAUSES = ["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "UNION",
+  "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES", "RETURNING"];
+
+// readQuery(sql ou Rewriter) → lecture :
+// - tokens : les jetons ([nature, texte, début, fin]) ;
+// - statements : [{ start, end, block }], instructions séparées par « ; » au premier niveau
+//   (end exclu, sans le « ; ») ; block : son bloc principal ; statementOf(k) ;
+// - match(k) : position de la « ) » qui ferme la « ( » en k, -1 sinon ;
+// - blocks : [{ parent, kind, statement, open }], open = « ( » qui ouvre le bloc (début de
+//   l'instruction pour « top ») ; kind : top (instruction), cte (corps d'un WITH), derived
+//   (table dérivée du FROM), branch (1re branche entre parenthèses d'une opération
+//   ensembliste, requête entière entre parenthèses, seul contenu d'une parenthèse, requête
+//   d'un CREATE … AS (…)), sub (autre sous-requête) ; un enfant a un numéro plus grand que
+//   son parent ; blockOf(k) ;
+// - clauseAt(k) : clause du jeton k à son niveau de parenthèses : from (liste de relations,
+//   après FROM, JOIN ou une virgule qui suit une condition de jointure), join (condition ON,
+//   USING), call (arguments d'une fonction : le FROM d'EXTRACT ou de TRIM n'ouvre pas de
+//   clause), other ;
+// - ctes : [{ name, columns, body }] (positions : nom, colonnes listées, « ( » du corps) ;
+// - afterSetOp(k) : une branche suivante d'une opération ensembliste a commencé dans le bloc de k.
+export function readQuery(source) {
+  const rw = typeof source === "string" ? new Rewriter(source) : source;
+  const t = rw.t;
+  const n = t.length;
+
+  const closing = new Array(n).fill(-1);
+  for (let m = 0, open = []; m < n; m++) {
+    if (rw.isOp(m, "(")) open.push(m);
+    else if (rw.isOp(m, ")") && open.length) closing[open.pop()] = m;
+  }
+
+  const stmt = new Array(n).fill(0), starts = [0];
+  for (let m = 0, depth = 0; m < n; m++) {
+    stmt[m] = starts.length - 1;
+    if (rw.isOp(m, "(")) depth++;
+    else if (rw.isOp(m, ")")) depth = Math.max(0, depth - 1);
+    else if (rw.isOp(m, ";") && depth === 0) starts.push(m + 1);
+  }
+
+  // WITH nom [(colonnes)] AS ( … ) ; les sous-requêtes suivantes après une virgule.
+  const ctes = [], cteBody = new Set();
+  for (let m = 1; m < n; m++) {
+    if (!(rw.isWord(m - 1, "WITH") || rw.isOp(m - 1, ",")) || !["id", "qid"].includes(t[m][0])) continue;
+    let k = m + 1;
+    const columns = [];
+    if (rw.isOp(k, "(")) {
+      for (k++; k < n && !rw.isOp(k, ")"); k++) if (["id", "qid"].includes(t[k][0])) columns.push(k);
+      k++;
+    }
+    if (!(rw.isWord(k, "AS") && rw.isOp(k + 1, "("))) continue;
+    cteBody.add(k + 1);
+    ctes.push({ name: m, columns, body: k + 1 });
+  }
+
+  // « ( » de CREATE [OR REPLACE …] TABLE|VIEW nom [(colonnes)] AS ( … ) : la requête entre
+  // parenthèses nomme les colonnes créées.
+  const asParen = new Set();
+  for (const st of starts) {
+    if (!rw.isWord(st, "CREATE")) continue;
+    let k = st + 1;
+    while (rw.isWord(k, "OR", "REPLACE", "FORCE", "NOFORCE", "GLOBAL", "PRIVATE", "TEMPORARY")) k++;
+    if (!rw.isWord(k, "TABLE", "VIEW")) continue;
+    k += rw.isOp(k + 2, ".") ? 4 : 2;
+    if (rw.isOp(k, "(")) { if (closing[k] < 0) continue; k = closing[k] + 1; }
+    if (rw.isWord(k, "AS") && rw.isOp(k + 1, "(")) asParen.add(k + 1);
+  }
+
+  const setOpBefore = (m) => m > 0 && (rw.isWord(m - 1, ...SET_OPS) ||
+    (m > 1 && rw.isWord(m - 1, "ALL") && rw.isWord(m - 2, "UNION")));
+  const blocks = [{ parent: -1, kind: "top", statement: 0, open: 0 }];
+  const statements = [{ start: 0, block: 0 }];
+  const blockOf = new Array(n).fill(0), clause = new Array(n).fill("other"), afterSet = new Array(n).fill(false);
+  const setSeen = [false];
+  const frames = [{ clause: "other", block: 0 }];
+  const top = () => frames[frames.length - 1];
+  const set = (c) => { if (top().clause !== "call") top().clause = c; };
+  for (let m = 0; m < n; m++) {
+    blockOf[m] = top().block;
+    clause[m] = top().clause;
+    afterSet[m] = setSeen[top().block];
+    if (rw.isOp(m, "(")) {
+      if (rw.isWord(m + 1, "SELECT", "WITH") || (rw.isOp(m + 1, "(") && rw.isWord(m + 2, "SELECT"))) {
+        const close = closing[m];
+        const branch = !setOpBefore(m) && (m === 0 || rw.isOp(m - 1, ";") || asParen.has(m) ||
+          (close >= 0 && (rw.isWord(close + 1, ...SET_OPS) || (rw.isOp(m - 1, "(") && rw.isOp(close + 1, ")")))));
+        const kind = cteBody.has(m) ? "cte" : top().clause === "from" ? "derived" : branch ? "branch" : "sub";
+        blocks.push({ parent: top().block, kind, statement: stmt[m], open: m });
+        setSeen.push(false);
+        frames.push({ clause: "other", block: blocks.length - 1 });
+      } else {
+        const call = m > 0 && t[m - 1][0] === "id" && !KEYWORDS.has(t[m - 1][1].toUpperCase());
+        frames.push({ clause: call ? "call" : "other", block: top().block });
+      }
+      continue;
+    }
+    if (rw.isOp(m, ")")) { if (frames.length > 1) frames.pop(); continue; }
+    if (rw.isOp(m, ";") && frames.length === 1) {
+      blocks.push({ parent: -1, kind: "top", statement: stmt[m] + 1, open: m + 1 });
+      setSeen.push(false);
+      statements.push({ start: m + 1, block: blocks.length - 1 });
+      frames[0] = { clause: "other", block: blocks.length - 1 };
+      continue;
+    }
+    if (rw.isWord(m, "FROM", "JOIN")) set("from");
+    else if (rw.isWord(m, "ON", "USING")) set("join");
+    else if (rw.isOp(m, ",") && top().clause === "join") set("from");
+    else if (rw.isWord(m, ...OTHER_CLAUSES)) {
+      if (rw.isWord(m, ...SET_OPS)) setSeen[top().block] = true;
+      set("other");
+    }
+  }
+  statements.forEach((s, i) => { s.end = i + 1 < statements.length ? statements[i + 1].start - 1 : n; });
+
+  return {
+    tokens: t,
+    statements,
+    statementOf: (k) => stmt[k],
+    match: (k) => closing[k] ?? -1,
+    blocks,
+    blockOf: (k) => blockOf[k],
+    clauseAt: (k) => clause[k],
+    ctes,
+    afterSetOp: (k) => afterSet[k],
+  };
+}
