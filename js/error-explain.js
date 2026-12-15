@@ -25,8 +25,12 @@ export function schemaOf(db) {
     const res = db.exec("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')" +
       " AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'ora\\_\\_%' ESCAPE '\\' AND name <> 'DUAL'");
     for (const [name] of res.length ? res[0].values : []) {
-      const info = db.exec(`PRAGMA table_info("${String(name).replace(/"/g, '""')}")`);
-      out[name] = info.length ? info[0].values.map((r) => r[1]) : [];
+      try {
+        const info = db.exec(`PRAGMA table_info("${String(name).replace(/"/g, '""')}")`);
+        out[name] = info.length ? info[0].values.map((r) => r[1]) : [];
+      } catch {
+        out[name] = [];   // vue dont une table ou une colonne a disparu : les autres objets restent lus
+      }
     }
   } catch {
     // Base fermée ou illisible : explication sans schéma.
@@ -59,6 +63,7 @@ class Query extends Rewriter {
   constructor(sql) {
     super(sql ?? "");
     this.info = this.clauses();
+    this.ctes = this.withColumns();
     this.items = this.fromItems();
   }
 
@@ -76,16 +81,18 @@ class Query extends Rewriter {
   }
 
   // Pour chaque jeton : clause (SELECT, FROM, WHERE, GROUP, HAVING, ORDER, ON, SET, VALUES),
-  // bloc SELECT, profondeur d'agrégat (dans les parenthèses d'un COUNT(…) : 1).
+  // bloc SELECT, profondeur d'agrégat (dans les parenthèses d'un COUNT(…) : 1). this.parents :
+  // bloc qui englobe chaque bloc SELECT (0 : l'instruction elle-même).
   clauses() {
     const info = [];
-    const stack = [{ clause: null, block: 0, agg: 0 }];
+    const stack = [{ clause: null, block: 0, agg: 0, outer: 0 }];
     this.groupBlocks = new Set();
+    this.parents = [null];
     let blocks = 0;
     for (let k = 0; k < this.t.length; k++) {
       const top = stack[stack.length - 1];
       const w = this.word(k);
-      if (w === "SELECT") { top.clause = "SELECT"; top.block = ++blocks; }
+      if (w === "SELECT") { top.clause = "SELECT"; top.block = ++blocks; this.parents[blocks] = top.outer; }
       else if (w === "JOIN") top.clause = "FROM";
       else if (["FROM", "WHERE", "HAVING", "ON", "SET", "VALUES"].includes(w)) top.clause = w;
       else if ((w === "GROUP" || w === "ORDER") && this.word(k + 1) === "BY") {
@@ -95,7 +102,7 @@ class Query extends Rewriter {
       info.push({ clause: top.clause, block: top.block, agg: top.agg, depth: stack.length - 1 });
       if (this.isOp(k, "(")) {
         const agg = AGGREGATES.has(this.word(k - 1) ?? "") ? 1 : 0;
-        stack.push({ clause: top.clause, block: top.block, agg: top.agg + agg });
+        stack.push({ clause: top.clause, block: top.block, agg: top.agg + agg, outer: top.block });
       } else if (this.isOp(k, ")") && stack.length > 1) {
         stack.pop();
       }
@@ -103,17 +110,53 @@ class Query extends Rewriter {
     return info;
   }
 
-  // Tables, vues et sous-requêtes nommées dans les FROM, JOIN, INTO et UPDATE (relations de la
-  // Lecture) : { table, alias, cols? (sous-requête : noms de son SELECT) }.
+  // Tables, vues et sous-requêtes nommées dans les FROM, JOIN, INTO, UPDATE et DELETE sans FROM
+  // (relations de la Lecture) : { table, alias, cols? (sous-requête : noms de son SELECT),
+  // inner? (sous-requête : son bloc), block (bloc SELECT qui les lit ; 0 : table visée par
+  // INSERT, UPDATE ou DELETE), source (élément du FROM, entre virgules : les tables d'une jointure
+  // ANSI en partagent un), joined (membre d'une jointure ANSI) }.
   fromItems() {
     return readQuery(this).relations.map((r) => ({
       table: r.table === null ? null : this.bare(r.table),
       alias: r.alias === null ? null : this.bare(r.alias),
-      ...(r.open === null ? {} : { cols: this.selectNames(r.open + 1, r.close) }),
+      ...(r.open === null ? {} : { cols: this.selectNames(r.open + 1, r.close), inner: this.info[r.open + 1]?.block }),
+      block: this.info[r.at].block,
+      source: r.source,
+      joined: r.joined,
     }));
   }
 
-  // Noms des colonnes renvoyées par le SELECT de [a, b) (dernier identifiant de chaque élément).
+  // Colonnes des CTE (WITH nom [(colonnes)] AS (SELECT …), …) : nom en majuscules → colonnes.
+  withColumns() {
+    const out = new Map();
+    for (let k = 0; k < this.t.length; k++) {
+      if (this.word(k) !== "WITH") continue;
+      let m = k + 1;
+      if (this.word(m) === "RECURSIVE") m++;
+      while (this.isName(m)) {
+        const name = up(this.bare(m));
+        let cols = null;
+        m++;
+        if (this.isOp(m, "(")) {
+          const close = this.matchParen(m, this.t.length);
+          if (close === null) break;
+          cols = this.splitTop(m + 1, close).map(([a]) => this.bare(a));
+          m = close + 1;
+        }
+        if (this.word(m) !== "AS" || !this.isOp(m + 1, "(")) break;
+        const close = this.matchParen(m + 1, this.t.length);
+        if (close === null) break;
+        out.set(name, { cols: cols ?? this.selectNames(m + 2, close), block: this.info[m + 2].block });
+        m = close + 1;
+        if (!this.isOp(m, ",")) break;
+        m++;
+      }
+    }
+    return out;
+  }
+
+  // Noms des colonnes renvoyées par le SELECT de [a, b) (dernier identifiant de chaque élément ;
+  // « * » ou « t.* », développés par columnsOf d'après le schéma).
   selectNames(a, b) {
     if (this.word(a) !== "SELECT") return [];
     let end = b;
@@ -122,9 +165,35 @@ class Query extends Rewriter {
     }
     const start = ["DISTINCT", "ALL"].includes(this.word(a + 1)) ? a + 2 : a + 1;
     return this.splitTop(start, end).map(([x, y]) => {
+      if (this.isOp(y - 1, "*") && (y - 1 === x || (this.isOp(y - 2, ".") && y - 3 === x))) {
+        return y - 1 === x ? "*" : `${this.bare(x)}.*`;
+      }
       for (let m = y - 1; m >= x; m--) if (["id", "qid"].includes(this.t[m][0])) return this.bare(m);
       return "?";
     });
+  }
+
+  // Blocs SELECT des citations de col sans préfixe (0 : hors de tout SELECT, dans INSERT,
+  // UPDATE ou DELETE), dans l'ordre du texte.
+  blocksOf(col) {
+    const out = [];
+    for (let k = 0; k < this.t.length; k++) {
+      if (["id", "qid"].includes(this.t[k][0]) && same(this.bare(k), col) && !this.isOp(k - 1, ".") &&
+          !this.isOp(k + 1, ".")) out.push(this.info[k].block);
+    }
+    return out;
+  }
+
+  // Portée d'une colonne citée dans le bloc b : b, puis les blocs qui l'englobent, du plus proche
+  // au plus lointain. La table où INSERT insère n'est pas lue par son SELECT ni par ses VALUES.
+  chain(b) {
+    const out = [];
+    for (let x = b; x !== null && x !== undefined; x = this.parents[x]) {
+      if (x === 0 && b !== 0 && this.word(0) === "INSERT") break;
+      out.push(x);
+      if (x === 0) break;
+    }
+    return out;
   }
 
   label(item) {
@@ -165,8 +234,21 @@ function tableName(schema, name) {
   return Object.keys(schema).find((t) => same(t, name)) ?? null;
 }
 
-function columnsOf(schema, q, item) {
-  if (item.cols) return item.cols;
+function columnsOf(schema, q, item, seen = new Set()) {
+  const cte = item.cols ? null : item.table && q.ctes.get(up(item.table));   // un CTE masque la table
+  if (item.cols || cte) {
+    // Vue en ligne ou CTE : ses colonnes, « * » et « t.* » développés d'après les tables de son bloc.
+    if (seen.has(item)) return [];
+    seen.add(item);
+    const [cols, block] = item.cols ? [item.cols, item.inner] : [cte.cols, cte.block];
+    const from = q.items.filter((i) => i.block === block);
+    return cols.flatMap((c) => {
+      if (c === "*") return from.flatMap((i) => columnsOf(schema, q, i, seen));
+      if (!c.endsWith(".*")) return [c];
+      const owner = from.find((i) => same(i.alias ?? i.table ?? "", c.slice(0, -2)));
+      return owner ? columnsOf(schema, q, owner, seen) : [];
+    });
+  }
   const t = item.table && tableName(schema, item.table);
   return t ? schema[t] : [];
 }
@@ -189,6 +271,34 @@ const NOT_SIMULATED = [
 
 // ── Colonnes et tables ───────────────────────────────────────────────────────
 
+// Résolution de col comme Oracle : pour chaque citation sans préfixe, les tables du premier bloc
+// de sa portée qui ont cette colonne ([] : aucune ne l'a). { block, owners }[] dans l'ordre du texte.
+function resolutions(q, schema, col) {
+  return q.blocksOf(col).map((block) => {
+    for (const b of q.chain(block)) {
+      const owners = q.items.filter((i) => i.block === b && hasColumn(columnsOf(schema, q, i), col));
+      if (owners.length) return { block, owners };
+    }
+    return { block, owners: [] };
+  });
+}
+
+// « appears in X and Y » d'Oracle 23ai : parmi les éléments du FROM (séparés par des virgules)
+// qui ont la colonne, les deux derniers, le dernier d'abord. Un élément sans nom : jointure ANSI,
+// vue en ligne ; une jointure qui a elle-même deux de ces tables : « appears in  and ».
+function appearsIn(owners, sql) {
+  const sources = [];
+  for (const i of owners) {
+    const last = sources[sources.length - 1];
+    if (last && last.source === i.source) last.count++;
+    else sources.push({ source: i.source, count: 1, item: i });
+  }
+  if (sources.some((x) => x.item.joined && x.count >= 2)) return "appears in  and ";
+  const name = ({ item }) => (item.joined || !item.table ? "" : oraName(item.table, sql));
+  const [a, b] = sources.slice(-2).reverse().map(name);
+  return `appears in ${a} and ${b}`;
+}
+
 function ambiguous(q, schema, name, sql) {
   const parts = name.split(".");
   const col = parts[parts.length - 1];
@@ -198,13 +308,15 @@ function ambiguous(q, schema, name, sql) {
     const twins = q.items.filter((i) => i.alias && same(i.alias, alias));
     if (twins.length >= 2) {
       const tables = twins.map((i) => i.table ?? "(sous-requête)");
-      return `ORA-00918: ${up(col)}: column ambiguously specified - appears in ${list(tables.map(up), "and")}` +
+      return `ORA-00918: ${up(col)}: column ambiguously specified - ${appearsIn(twins, sql)}` +
         ` - les tables ${list(tables)} portent le même alias ${alias} : donnez-leur des alias différents.`;
     }
   }
-  const owners = q.items.filter((i) => hasColumn(columnsOf(schema, q, i), col));
+  // Tables du bloc où la citation ambiguë est résolue ; à défaut, toutes celles de l'instruction.
+  const owners = resolutions(q, schema, col).find((r) => r.owners.length >= 2)?.owners ??
+    q.items.filter((i) => hasColumn(columnsOf(schema, q, i), col));
   const head = `ORA-00918: ${oraName(col, sql)}: column ambiguously specified` +
-    (owners.length >= 2 ? ` - appears in ${list(owners.map((i) => up(i.table ?? q.label(i))), "and")}` : "");
+    (owners.length >= 2 ? ` - ${appearsIn(owners, sql)}` : "");
   if (owners.length < 2) {
     return `${head} - la colonne ${col} existe dans plusieurs tables du FROM : préfixez-la par la table ` +
       "ou par son alias (Table.colonne).";
@@ -237,28 +349,53 @@ function noColumn(q, schema, ref, sql) {
 
 function unqualified(q, schema, col) {
   const items = q.items;
+  // Portée : la citation qu'aucune table visible ne résout, puis les tables de son bloc et des
+  // blocs qui l'englobent, du plus proche au plus lointain (UPDATE T SET c = (SELECT kx FROM U) :
+  // U, puis T). Citation introuvable : toutes les tables de l'instruction.
+  const block = resolutions(q, schema, col).find((r) => !r.owners.length)?.block ?? null;
+  const groups = block === null ? [items] : q.chain(block).map((b) => items.filter((i) => i.block === b));
+  const visible = groups.flat();
   const elsewhere = Object.keys(schema).filter((t) => hasColumn(schema[t], col) &&
-    !items.some((i) => i.table && same(i.table, t)));
+    !visible.some((i) => i.table && same(i.table, t)));
   if (!items.length && !q.t.some((_, k) => q.word(k) === "FROM")) {
     return elsewhere.length
       ? `la requête n'a pas de FROM : ${col} est une colonne de ${list(elsewhere, "ou de")} ` +
         `(SELECT … FROM ${elsewhere[0]}).`
       : "la requête n'a pas de FROM : précisez la table interrogée.";
   }
-  const names = items.map((i) => i.table ?? q.label(i));
-  const fromCols = items.flatMap((i) => columnsOf(schema, q, i).map((c) => [c, q.label(i)]));
-  const near = closest(col, fromCols.map(([c]) => c));
-  if (near) {
-    const owner = fromCols.find(([c]) => c === near)[1];
-    return `aucune table du FROM n'a de colonne ${col} : vouliez-vous dire ${near} (${owner}) ?`;
+  // Portée : les tables du bloc où la colonne est écrite passent avant celles des blocs qui
+  // l'englobent (UPDATE T SET c = (SELECT kx FROM U) : U, puis T).
+  const scoped = groups[0] ?? [];
+  if (block === 0 && scoped.length === 1 && scoped[0].table && ["INSERT", "UPDATE", "DELETE"].includes(q.word(0))) {
+    // Colonne de la table visée : liste de INSERT, SET ou WHERE de l'UPDATE ou du DELETE.
+    const cols = columnsOf(schema, q, scoped[0]);
+    const near = closest(col, cols);
+    const what = `la table ${tableName(schema, scoped[0].table) ?? scoped[0].table} n'a pas de colonne ${col}`;
+    if (near) return `${what} : vouliez-vous dire ${near} ?`;
+    if (cols.length) return `${what} (colonnes : ${cols.join(", ")}).`;
   }
+  const names = visible.map((i) => i.table ?? q.label(i));
+  const target = block > 0 && q.word(0) === "INSERT"
+    ? items.find((i) => i.block === 0 && i.table && hasColumn(columnsOf(schema, q, i), col)) : null;
+  if (target) {
+    return `la colonne ${col} n'appartient à aucune table du FROM (${list(names)}) : elle est dans ` +
+      `${target.table}, la table où l'on insère, que le SELECT ne lit pas.`;
+  }
+  // Une table qui a exactement cette colonne l'emporte sur un nom approchant.
   if (elsewhere.length) {
     return `la colonne ${col} n'appartient à aucune table du FROM (${list(names)}) : elle est dans ` +
       `${list(elsewhere, "ou dans")}. Ajoutez cette table au FROM avec sa condition de jointure.`;
   }
+  for (const group of groups) {
+    const near = closest(col, group.flatMap((i) => columnsOf(schema, q, i)));
+    if (near) {
+      const owner = group.find((i) => columnsOf(schema, q, i).includes(near));
+      return `aucune table du FROM n'a de colonne ${col} : vouliez-vous dire ${near} (${q.label(owner)}) ?`;
+    }
+  }
   const near2 = closest(col, Object.values(schema).flat());
   if (near2) return `aucune table de la base n'a de colonne ${col} : vouliez-vous dire ${near2} ?`;
-  const shown = items.filter((i) => columnsOf(schema, q, i).length).slice(0, 3)
+  const shown = visible.filter((i) => columnsOf(schema, q, i).length).slice(0, 3)
     .map((i) => `${q.label(i)} (${columnsOf(schema, q, i).join(", ")})`);
   return `aucune table du FROM n'a de colonne ${col}` + (shown.length ? `. Colonnes : ${shown.join(" ; ")}.` : ".");
 }

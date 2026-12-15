@@ -15,6 +15,8 @@ const AFTER_ON = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", 
 // Mots qui terminent une liste FROM ou une condition de jointure au même niveau.
 const OTHER_CLAUSES = ["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "UNION",
   "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES", "RETURNING"];
+// Mots qui terminent la condition d'une jointure du FROM, et avec elle la liste de relations.
+const JOIN_END = new Set([...AFTER_ON, ...OTHER_CLAUSES]);
 
 // readQuery(sql ou Rewriter) → lecture :
 // - tokens : les jetons ([nature, texte, début, fin]) ;
@@ -47,11 +49,15 @@ const OTHER_CLAUSES = ["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT",
 //   qui n'est pas un mot clé, null sinon), ons ([début, fin[ des conditions ON des
 //   jointures) } ; calculées à la première demande ;
 // - selectOf(k) : la requête SELECT la plus intérieure qui contient k (mot SELECT exclu), null ;
-// - relations : [{ start, schema, table, open, close, alias }], relations nommées après FROM, JOIN,
-//   INTO et UPDATE, à tout niveau, dans l'ordre de ces mots puis des virgules qui les
-//   suivent ; lecture tolérante, celle des explications d'erreurs : AS admis devant l'alias,
-//   la liste s'arrête au premier élément qui n'est ni un nom ni une parenthèse fermée ;
-//   table dérivée : open et close (ses parenthèses), table null ; calculées à la première demande.
+// - relations : [{ start, schema, table, open, close, alias, at, source, joined }], relations
+//   nommées après FROM, JOIN, INTO, UPDATE et DELETE sans FROM en tête d'instruction, à tout
+//   niveau, dans l'ordre de ces mots puis des virgules qui les suivent (aussi après la
+//   condition ON ou USING d'une jointure) ; lecture tolérante, celle des explications
+//   d'erreurs : AS admis devant l'alias, la liste s'arrête au premier élément qui n'est ni un
+//   nom ni une parenthèse fermée ; table dérivée : open et close (ses parenthèses), table null ;
+//   at : position du mot qui ouvre la liste ; source : numéro de l'élément du FROM (entre
+//   virgules : les tables d'une jointure ANSI en partagent un) ; joined : membre d'une jointure
+//   ANSI ; calculées à la première demande.
 export function readQuery(source) {
   const rw = typeof source === "string" ? new Rewriter(source) : source;
   const t = rw.t;
@@ -172,16 +178,17 @@ export function readQuery(source) {
     afterSetOp: (k) => afterSet[k],
     get selects() { readSelects(); return selects; },
     selectOf: (k) => { readSelects(); return selectAt[k] ?? null; },
-    get relations() { return (relations ??= readRelations(rw)); },
+    get relations() { return (relations ??= readRelations(rw, statements)); },
   };
 }
 
-// Relations nommées après FROM, JOIN, INTO et UPDATE (voir relations ci-dessus) : la lecture
-// tolérante des explications d'erreurs, qui suit un texte souvent erroné.
-function readRelations(rw) {
+// Relations nommées après FROM, JOIN, INTO, UPDATE et DELETE (voir relations ci-dessus) : la
+// lecture tolérante des explications d'erreurs, qui suit un texte souvent erroné.
+function readRelations(rw, statements) {
   const t = rw.t;
   const word = (k) => (k >= 0 && k < t.length && t[k][0] === "id" ? t[k][1].toUpperCase() : null);
   const isName = (k) => k < t.length && ["id", "qid"].includes(t[k][0]) && !KEYWORDS.has(t[k][1].toUpperCase());
+  const heads = new Set(statements.map((s) => s.start));
   const relations = [];
   const relation = (m) => {
     const item = { start: m, schema: null, table: null, open: null, close: null, alias: null };
@@ -201,15 +208,49 @@ function readRelations(rw) {
     relations.push(item);
     return m;
   };
+  // Fin de la condition d'une jointure (ON …, USING (…)) commencée en m : la virgule qui ouvre
+  // l'élément suivant du FROM, ou null (fin du FROM, autre jointure, clause suivante).
+  const afterJoin = (m) => {
+    for (let j = m + 1; j < t.length; j++) {
+      if (rw.isOp(j, "(")) { const close = rw.matchParen(j, t.length); if (close === null) return null; j = close; continue; }
+      if (rw.isOp(j, ",")) return j;
+      if (rw.isOp(j, ")") || rw.isOp(j, ";") || JOIN_END.has(word(j))) return null;
+    }
+    return null;
+  };
+  let sources = 0;
   for (let k = 0; k < t.length; k++) {
-    if (!["FROM", "JOIN", "INTO", "UPDATE"].includes(word(k))) continue;
-    for (let m = k + 1; ;) {
+    const w = word(k);
+    if (!["FROM", "JOIN", "INTO", "UPDATE"].includes(w) && !(w === "DELETE" && heads.has(k) && word(k + 1) !== "FROM")) continue;
+    // JOIN : même élément du FROM que la relation qui le précède au même niveau.
+    const left = w === "JOIN" ? relations.findLast((r) => depthBetween(rw, r.start, k)) : null;
+    if (left) left.joined = true;
+    for (let m = k + 1, first = true; ; first = false) {
+      const before = relations.length;
       m = relation(m);
+      if (relations.length > before) {
+        const item = relations[relations.length - 1];
+        item.at = k;
+        item.source = first && left ? left.source : ++sources;
+        item.joined = Boolean(first && left);
+      }
+      if (m !== null && ["ON", "USING"].includes(word(m))) m = afterJoin(m);
       if (m === null || !rw.isOp(m, ",")) break;
       m++;
     }
   }
   return relations;
+}
+
+// La position a et la position b sont au même niveau de parenthèses, sans « ) » ni « ; » entre elles.
+function depthBetween(rw, a, b) {
+  let depth = 0;
+  for (let j = a; j < b; j++) {
+    if (rw.isOp(j, "(")) depth++;
+    else if (rw.isOp(j, ")")) { if (--depth < 0) return false; }
+    else if (rw.isOp(j, ";") && depth === 0) return false;
+  }
+  return depth === 0;
 }
 
 // Requête SELECT dont le mot SELECT est en k (voir selects ci-dessus).

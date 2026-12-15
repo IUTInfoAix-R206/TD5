@@ -436,6 +436,7 @@ export class Session {
         } catch {
           fail(never);
         }
+        this.refreshViews();
         return null;
       }
       p.finish();
@@ -485,6 +486,7 @@ export class Session {
       } catch (e) {
         this.sql("ROLLBACK");
         this.inTransaction = false;
+        this.refreshViews();
         if (e.message.includes("FOREIGN KEY constraint failed")) {
           fail("ORA-02091: transaction rolled back - clé étrangère différée violée (ORA-02291)");
         }
@@ -499,8 +501,15 @@ export class Session {
     if (this.inTransaction) {
       this.sql("ROLLBACK");
       this.inTransaction = false;
+      this.refreshViews();
     }
     return null;
+  }
+
+  // Le dictionnaire est une table de la base : une annulation y défait aussi la revalidation
+  // d'une vue, qu'Oracle garde. On le réécrit d'après le catalogue.
+  refreshViews() {
+    if (this.views.length) this.refreshDictionary();
   }
 
   block(p) {
@@ -556,6 +565,7 @@ export class Session {
         try {
           this.sql("ROLLBACK TO ora__block");
           this.sql("RELEASE ora__block");
+          this.refreshViews();
         } catch {
           this.rollback();
         }
@@ -579,6 +589,7 @@ export class Session {
       explain,
     });
     if (r.error) fail(r.error, r.interrupted);
+    this.revalidate(statement);
     return r;
   }
 
@@ -708,48 +719,106 @@ export class Session {
     return explainError(statement ?? this.statement ?? null, message, () => schemaOf(this.db));
   }
 
-  // ORA-04063 : la requête lit une vue dont une table a disparu (SQLite : « no such table: T »
-  // alors que T n'est pas nommée dans la requête). text : requête, ou nom de la vue. La vue
-  // nommée est celle de la requête qui lit T, directement ou par d'autres vues ; s'il y en a
-  // plusieurs, ou aucune, le message reste générique.
-  invalidView(message, text) {
-    const m = /no such table: (?:main\.|temp\.)?(\S+)/.exec(message);
-    if (!m) return null;
-    // Relations lues : identifiants (jetons id, qid) en place de table, après FROM, JOIN, une
-    // virgule d'une liste FROM, INTO ou UPDATE ; jamais une chaîne, un commentaire, un alias ou
-    // le FROM d'une fonction (EXTRACT(YEAR FROM d)).
-    const ids = new Map();
-    const idsOf = (where) => {
-      if (!ids.has(where)) {
-        const r = new Rewriter(where);
-        const q = readQuery(r);
-        const found = new Set();
-        for (let k = 1; k < r.t.length; k++) {
-          const [kind, tok] = r.t[k];
-          if ((kind === "id" || kind === "qid") && !r.isOp(k + 1, ".") &&
-            ((q.clauseAt(k) === "from" && (r.isWord(k - 1, "FROM", "JOIN") || r.isOp(k - 1, ","))) ||
-             r.isWord(k - 1, "INTO", "UPDATE"))) {
-            found.add((kind === "qid" ? tok.slice(1, -1).replace(/""/g, '"') : tok).toUpperCase());
-          }
-        }
-        ids.set(where, found);
+  // ── Vues invalides (ORA-04063) ─────────────────────────────────────────────
+  // Une vue est invalide quand SQLite ne peut plus la compiler (table ou colonne disparue). Comme
+  // Oracle : le LDD qui la casse la marque INVALID (invalid) ; toute instruction qui la lit est
+  // refusée (ORA-04063, avant toute autre erreur), et cette lecture manquée fait passer ses
+  // colonnes au type UNDEFINED dans le dictionnaire (undefined) ; seule une lecture réussie la
+  // revalide, même si un LDD l'a réparée entre-temps ; un ROLLBACK ne défait pas ces changements.
+
+  // Message de SQLite si la vue ne se compile plus, sinon null.
+  compileError(view) {
+    try {
+      this.db.prepare(`SELECT * FROM ${quote(view.name)} LIMIT 0`).free();
+      return null;
+    } catch (e) {
+      return String(e.message ?? e);
+    }
+  }
+
+  // Relations lues par text (en majuscules) : identifiants (jetons id, qid) en place de table,
+  // après FROM, JOIN, une virgule d'une liste FROM, INTO, UPDATE ou DELETE en tête d'instruction ;
+  // jamais une chaîne, un commentaire, un alias, un CTE ou le FROM d'une fonction (EXTRACT(YEAR FROM d)).
+  relationsRead(text) {
+    const r = new Rewriter(text);
+    const q = readQuery(r);
+    const name = (k) => {
+      const [kind, tok] = r.t[k];
+      return (kind === "qid" ? tok.slice(1, -1).replace(/""/g, '"') : tok).toUpperCase();
+    };
+    const heads = new Set(q.statements.map((s) => s.start));
+    const statementAt = (k) => q.statements.findIndex((s) => s.start <= k && k <= s.end);
+    // Un CTE masque la vue homonyme, dans l'instruction qui le déclare seulement.
+    const masked = new Set(q.ctes.map((c) => `${statementAt(c.name)}\x1f${name(c.name)}`));
+    const found = new Set();
+    for (let k = 1; k < r.t.length; k++) {
+      const kind = r.t[k][0];
+      if ((kind === "id" || kind === "qid") && !r.isOp(k + 1, ".") &&
+        ((q.clauseAt(k) === "from" && (r.isWord(k - 1, "FROM", "JOIN") || r.isOp(k - 1, ","))) ||
+         r.isWord(k - 1, "INTO", "UPDATE") || (r.isWord(k - 1, "DELETE") && heads.has(k - 1) && !r.isWord(k, "FROM"))) &&
+        !masked.has(`${statementAt(k)}\x1f${name(k)}`)) {
+        found.add(name(k));
       }
-      return ids.get(where);
+    }
+    return found;
+  }
+
+  // Vues nommées par text, puis, de proche en proche, les vues qu'elles lisent.
+  viewsRead(text) {
+    const out = [];
+    const visit = (where) => {
+      const read = this.relationsRead(where);
+      for (const v of this.views) {
+        if (!out.includes(v) && read.has(v.name.toUpperCase())) { out.push(v); visit(v.text); }
+      }
     };
-    const named = (name, where) => idsOf(where).has(name.replace(/^\[|\]$/g, "").toUpperCase());
-    if (named(m[1], text)) return null;
-    const reads = (view, seen = new Set()) => {
-      if (seen.has(view)) return false;
-      seen.add(view);
-      return named(m[1], view.text) || this.views.some((v) => v !== view && named(v.name, view.text) && reads(v, seen));
-    };
-    const used = this.views.filter((v) => named(v.name, text));
-    if (!used.length) return null;
-    const broken = used.filter((v) => reads(v));
-    const missing = `${m[1].toUpperCase()}, qui n'existe plus : recréez cette table ou supprimez la vue (DROP VIEW).`;
-    return broken.length === 1
-      ? `ORA-04063: view "${broken[0].key}" has errors - elle lit ${missing}`
-      : `ORA-04063: view has errors - une vue lue par la requête lit ${missing}`;
+    visit(text);
+    return out;
+  }
+
+  // Lecture réussie de text : ses vues invalides redeviennent valides.
+  revalidate(text) {
+    const repaired = this.viewsRead(text).filter((v) => v.invalid || v.undefined);
+    for (const v of repaired) v.invalid = v.undefined = false;
+    if (repaired.length) this.refreshDictionary();
+  }
+
+  // ORA-04063 : l'instruction text lit une vue qui ne se compile plus (directement, ou par une
+  // vue qu'elle lit) ; message : erreur de SQLite. Une table disparue nommée par l'instruction
+  // elle-même reste ORA-00942. S'il y a plusieurs vues fautives, le message reste générique.
+  invalidView(message, text) {
+    const read = this.relationsRead(text);
+    const m = /no such table: (?:main\.|temp\.)?(\S+)/.exec(message);
+    if (m && read.has(m[1].replace(/^\[|\]$/g, "").toUpperCase())) return null;
+    const broken = this.views.filter((v) => read.has(v.name.toUpperCase()) && this.compileError(v));
+    if (!broken.length) return null;
+    // Lecture manquée : Oracle a tenté de recompiler ces vues et celles qu'elles lisent.
+    const failed = this.viewsRead(text).filter((v) => !v.undefined && this.compileError(v));
+    for (const v of failed) v.invalid = v.undefined = true;
+    if (failed.length) this.refreshDictionary();
+    if (broken.length === 1) return `ORA-04063: view "${broken[0].key}" has errors - ${this.whyInvalid(broken[0])}`;
+    return "ORA-04063: view has errors - " + (m
+      ? `une vue lue par la requête lit ${m[1].toUpperCase()}, qui n'existe plus : recréez-la ou supprimez la vue (DROP VIEW).`
+      : "des vues lues par la requête ne sont plus valides : réparez leurs tables, ou recréez-les (CREATE OR REPLACE VIEW).");
+  }
+
+  // Pourquoi la vue ne se compile plus, pour l'étudiant.
+  whyInvalid(view) {
+    const read = this.relationsRead(view.text);
+    const inner = this.views.find((v) => v !== view && read.has(v.name.toUpperCase()) && this.compileError(v));
+    if (inner) {
+      return `elle lit la vue ${inner.key}, qui n'est plus valide : réparez ${inner.key}, ou supprimez ${view.key} (DROP VIEW).`;
+    }
+    const message = this.compileError(view) ?? "";
+    let m = /no such table: (?:main\.|temp\.)?(\S+)/.exec(message);
+    if (m) return `elle lit ${m[1].replace(/^\[|\]$/g, "").toUpperCase()}, qui n'existe plus : recréez-la ou supprimez ${view.key} (DROP VIEW).`;
+    m = /no such column: (\S+)/.exec(message);
+    if (m) {
+      const col = m[1].split(".").pop().replace(/^\[|\]$/g, "").toUpperCase();
+      return `elle lit la colonne ${col}, qui n'existe plus : rajoutez-la à sa table (ALTER TABLE … ADD), ` +
+        "recréez la vue sans elle (CREATE OR REPLACE VIEW) ou supprimez-la (DROP VIEW).";
+    }
+    return "elle ne se compile plus : recréez-la (CREATE OR REPLACE VIEW) ou supprimez-la (DROP VIEW).";
   }
 
   // Tables puis vues, pour le panneau des bacs à sable : nom, colonnes, clés, nombre de lignes (null :
@@ -779,7 +848,10 @@ export class Session {
         return { ...info, count, rows };
       } catch (e) {
         if (!(e instanceof SessionError)) throw e;
-        const error = (kind === "view" && this.invalidView(e.message, obj.name)) || this.explain(e.message, `SELECT * FROM ${obj.name}`);
+        // Le panneau n'est pas une lecture de l'étudiant : il ne touche pas au dictionnaire.
+        const error = kind === "view" && this.compileError(obj)
+          ? `ORA-04063: view "${obj.key}" has errors - ${this.whyInvalid(obj)}`
+          : this.explain(e.message, `SELECT * FROM ${obj.name}`);
         return { ...info, count: 0, rows: [], error };
       }
     };
@@ -802,6 +874,7 @@ export class Session {
     this.sql("BEGIN");
     try {
       action();
+      for (const v of this.views) if (!v.invalid && this.compileError(v)) v.invalid = true;
       this.refreshDictionary();
       this.sql("COMMIT");
       // Seuls les noms créés (table, vue et leurs colonnes) : pas un alias ou un WITH du corps.
@@ -1610,8 +1683,12 @@ export class Session {
     const rows = Object.fromEntries(DICTIONARY.map(([name]) => [name, []]));
     for (const [obj, isTable] of [...this.tables.map((t) => [t, true]), ...this.views.map((v) => [v, false])]) {
       const key = obj.key;
-      rows.User_Objects.push([key, isTable ? "TABLE" : "VIEW", "VALID"]);
+      rows.User_Objects.push([key, isTable ? "TABLE" : "VIEW", obj.invalid ? "INVALID" : "VALID"]);
       obj.cols.forEach((col, i) => {
+        if (obj.undefined) {                      // vue invalide déjà lue : Oracle n'en connaît plus les types
+          rows.User_Tab_Columns.push([key, col.key, "UNDEFINED", 0, null, null, "Y", i + 1]);
+          return;
+        }
         const required = isTable ? this.notNull(obj, col.key) : col.notNull;
         rows.User_Tab_Columns.push([key, col.key, col.type, dataLength(col),
           col.precision, col.scale, required ? "N" : "Y", i + 1]);
@@ -1683,7 +1760,10 @@ export class Session {
       }
       objects[t.key] = ["TABLE", cols, keys.sort().join(RS), rows(t.name)].join(GS);
     }
-    for (const v of this.views) objects[v.key] = ["VIEW", String(v.cols.length), rows(v.name)].join(GS);
+    // Une vue invalide (ORA-04063) ne se lit pas : elle est notée telle, jamais égale à une vue attendue.
+    for (const v of this.views) {
+      objects[v.key] = ["VIEW", String(v.cols.length), this.compileError(v) ? "\x00INVALID" : rows(v.name)].join(GS);
+    }
     return objects;
   }
 
