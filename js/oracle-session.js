@@ -32,7 +32,7 @@
 //   session.close();
 
 import {
-  ORACLE_SETUP_SQL, Rewriter, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
+  ORACLE_SETUP_SQL, Rewriter, oracleHeaders, sqliteColumns, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
   scalarHeader,
 } from "./oracle-compat.js";
 import { canonCell } from "./canon.js";
@@ -573,7 +573,8 @@ export class Session {
       if (kind === "id" && text.toUpperCase() === "DEFERRABLE") sql = `${sql.slice(0, a)}[${text}]${sql.slice(b)}`;
     }
     try {
-      return this.sql(translateOracle(sql));
+      const [names, rows] = this.sql(translateOracle(sql));
+      return [oracleHeaders(statement, names, sqliteColumns(this.db, { quoted: false })), rows];
     } catch (e) {
       return fail(this.explain(e.message, statement), e.interrupted);
     }
