@@ -14,6 +14,7 @@
 
 import { Rewriter, KEYWORDS } from "./oracle-compat.js";
 import { FUNCTIONS, AGGREGATES, distance, closest, argumentsError, functionError } from "./oracle-functions.js";
+import { readQuery } from "./query-reading.js";
 
 // ── Schéma ───────────────────────────────────────────────────────────────────
 
@@ -102,42 +103,14 @@ class Query extends Rewriter {
     return info;
   }
 
-  // Tables, vues et sous-requêtes nommées dans les FROM, JOIN, INTO et UPDATE :
-  // { table, alias, cols? (sous-requête : noms de son SELECT) }.
+  // Tables, vues et sous-requêtes nommées dans les FROM, JOIN, INTO et UPDATE (relations de la
+  // Lecture) : { table, alias, cols? (sous-requête : noms de son SELECT) }.
   fromItems() {
-    const items = [];
-    for (let k = 0; k < this.t.length; k++) {
-      const w = this.word(k);
-      if (!["FROM", "JOIN", "INTO", "UPDATE"].includes(w)) continue;
-      let m = k + 1;
-      for (;;) {
-        m = this.fromItem(m, items);
-        if (m === null || !this.isOp(m, ",")) break;
-        m++;
-      }
-    }
-    return items;
-  }
-
-  fromItem(m, items) {
-    let item;
-    if (this.isOp(m, "(")) {
-      const close = this.matchParen(m, this.t.length);
-      if (close === null) return null;
-      item = { table: null, alias: null, cols: this.selectNames(m + 1, close) };
-      m = close + 1;
-    } else if (this.isName(m)) {
-      let name = this.bare(m);
-      m++;
-      if (this.isOp(m, ".") && this.isName(m + 1)) { name = this.bare(m + 1); m += 2; }   // schéma.table
-      item = { table: name, alias: null };
-    } else {
-      return null;
-    }
-    if (this.word(m) === "AS") m++;
-    if (this.isName(m)) { item.alias = this.bare(m); m++; }
-    items.push(item);
-    return m;
+    return readQuery(this).relations.map((r) => ({
+      table: r.table === null ? null : this.bare(r.table),
+      alias: r.alias === null ? null : this.bare(r.alias),
+      ...(r.open === null ? {} : { cols: this.selectNames(r.open + 1, r.close) }),
+    }));
   }
 
   // Noms des colonnes renvoyées par le SELECT de [a, b) (dernier identifiant de chaque élément).

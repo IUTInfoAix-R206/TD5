@@ -597,6 +597,16 @@ const ORA_00979 = (name, where) => `ORA-00979: "${name}": must appear in the GRO
   `aggregate function - ${where}`;
 
 class Checker extends Rewriter {
+  // Lecture du texte (query-reading.js), faite une fois : les jetons ne changent pas.
+  reading() {
+    return (this.queryReading ??= readQuery(this));
+  }
+
+  // Requête SELECT dont le mot SELECT est en k.
+  selectAt(k) {
+    return this.reading().selects.find((s) => s.k === k);
+  }
+
   norm(a, b) {
     let s = "";
     for (let m = a; m < b; m++) s += this.t[m][0] === "str" ? this.t[m][1] : this.t[m][1].toUpperCase();
@@ -729,27 +739,9 @@ class Checker extends Rewriter {
     return null;
   }
 
-  // Éléments du SELECT, sans leur alias : [début, fin, alias].
-  selectItems(a, b) {
-    if (this.isWord(a, "DISTINCT", "UNIQUE", "ALL")) a++;
-    return this.splitTop(a, b).map(([s, e]) => {
-      let alias = null;
-      if (e - s >= 3 && this.isWord(e - 2, "AS")) {
-        alias = this.t[e - 1][1].toUpperCase(); e -= 2;
-      } else if (e - s >= 2 && ["id", "qid"].includes(this.t[e - 1][0]) &&
-          !(this.t[e - 1][0] === "id" && KEYWORDS.has(this.t[e - 1][1].toUpperCase())) &&
-          !(this.t[e - 2][0] === "op" && this.t[e - 2][1] !== ")")) {
-        alias = this.t[e - 1][1].toUpperCase(); e -= 1;
-      }
-      return [s, e, alias];
-    });
-  }
-
   checkBlock(k) {
-    const end = this.blockEnd(k);
-    const pos = this.clauses(k, end);
-    const firstClause = Object.keys(pos).length ? Math.min(...Object.values(pos)) : end;
-    const frm = this.region(pos, "FROM", end);
+    const sel = this.selectAt(k);
+    const frm = sel.region("FROM");
     if (frm) {
       let depth = 0;
       for (let m = frm[0]; m < frm[1]; m++) {
@@ -760,9 +752,9 @@ class Checker extends Rewriter {
         }
       }
     }
-    const items = this.selectItems(k + 1, firstClause);
-    const group = this.region(pos, "GROUP", end, 2);
-    const having = this.region(pos, "HAVING", end);
+    const items = sel.items;
+    const group = sel.region("GROUP", 2);
+    const having = sel.region("HAVING");
     const aggregated = group !== null || items.some(([s, e]) => this.hasAggregate(s, e));
     if (!aggregated) return null;
     const keys = new Set(), columns = [];
@@ -830,7 +822,7 @@ class Checker extends Rewriter {
     // Structure : instructions, blocs, clause de chaque jeton, WITH (Lecture d'une requête).
     // Un alias ou un WITH ne vaut que dans son instruction ; un nom créé par le LDD (table, vue,
     // colonne, contrainte) vaut dans son instruction et dans les suivantes (created).
-    const q = readQuery(this);
+    const q = this.reading();
     const match = (k) => q.match(k);
     const stmtOf = (k) => q.statementOf(k);
     const starts = q.statements.map((st) => st.start);
@@ -994,14 +986,12 @@ class Checker extends Rewriter {
       }
     }
     // Blocs SELECT : fin, clauses, alias (nom → position de sa définition).
-    const blocks = [];
-    for (let k = 0; k < n; k++) {
-      if (!word(k, "SELECT")) continue;
-      const end = this.blockEnd(k);
-      const pos = this.clauses(k, end);
-      const first = Object.keys(pos).length ? Math.min(...Object.values(pos)) : end;
+    const q = this.reading();
+    const blocks = new Map();
+    for (const sel of q.selects) {
+      const { k } = sel;
       const aliases = new Map();
-      for (const [, e, alias] of this.selectItems(k + 1, first)) {
+      for (const [, e, alias] of sel.items) {
         if (alias) { const at = word(e, "AS") ? e + 1 : e; aliases.set(name(at), at); }
       }
       // Requête qui nomme des colonnes : table dérivée, WITH, CREATE VIEW / TABLE … AS.
@@ -1011,40 +1001,20 @@ class Checker extends Rewriter {
       if (exported) for (const a of aliases.keys()) real.add(a);
       // Tables du FROM (au premier niveau du bloc) et leurs colonnes.
       const columns = [];
-      const frm = this.region(pos, "FROM", end);
-      if (frm) {
-        for (let m = frm[0], depth = 0; m < frm[1]; m++) {
-          if (depth === 0 && isName(m) && (word(m - 1, "FROM", "JOIN") || m === frm[0] || op(m - 1, ","))) {
-            const t = op(m + 1, ".") && isName(m + 2) ? m + 2 : m;  // schéma.table
-            const cols = tableColumns.get(this.t[t][0] === "qid" ? name(t) : this.t[t][1]) ?? tableColumns.get(name(t));
-            if (cols) columns.push(cols);
-          }
-          depth += (op(m, "(") ? 1 : 0) - (op(m, ")") ? 1 : 0);
-        }
+      for (const it of sel.from) {
+        if (it.table === null || !isName(it.start)) continue;
+        const t = op(it.start + 1, ".") && isName(it.start + 2) ? it.start + 2 : it.start;  // schéma.table
+        const cols = tableColumns.get(this.t[t][0] === "qid" ? name(t) : this.t[t][1]) ?? tableColumns.get(name(t));
+        if (cols) columns.push(cols);
       }
-      blocks.push({ k, end, pos, aliases, columns });
+      blocks.set(sel, { aliases, columns });
     }
-    const own = (m) => {
-      let best = null;
-      for (const b of blocks) if (b.k < m && m < b.end && (best === null || b.k > best.k)) best = b;
-      return best;
-    };
-    const parentOf = new Map(blocks.map((b) => [b, own(b.k)]));
-    for (const b of blocks) {
+    const own = (m) => blocks.get(q.selectOf(m)) ?? null;
+    const parentOf = new Map([...blocks].map(([sel, b]) => [b, own(sel.k)]));
+    for (const [sel, b] of blocks) {
       // Conditions du bloc : WHERE, START WITH, CONNECT BY, et ON des jointures du FROM.
-      const ranges = [this.region(b.pos, "WHERE", b.end), this.region(b.pos, "START", b.end, 2),
-        this.region(b.pos, "CONNECT", b.end, 2)].filter(Boolean);
-      const frm = this.region(b.pos, "FROM", b.end);
-      if (frm) {
-        for (let m = frm[0], depth = 0, start = null; m <= frm[1]; m++) {
-          const stop = m === frm[1] || (depth === 0 && (op(m, ",") ||
-            word(m, "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "USING")));
-          if (stop && start !== null) { ranges.push([start, m]); start = null; }
-          if (m === frm[1]) break;
-          if (depth === 0 && word(m, "ON")) start = m + 1;
-          depth += (op(m, "(") ? 1 : 0) - (op(m, ")") ? 1 : 0);
-        }
-      }
+      const ranges = [sel.region("WHERE"), sel.region("START", 2), sel.region("CONNECT", 2), ...sel.ons]
+        .filter(Boolean);
       for (const [a, z] of ranges) {
         for (let m = a; m < z; m++) {
           if (!isName(m) || op(m - 1, ".", ":") || op(m + 1, ".", "(") || own(m) !== b) continue;
@@ -1077,7 +1047,7 @@ class Checker extends Rewriter {
     const op = (m, o) => m >= 0 && m < n && t[m][0] === "op" && t[m][1] === o;
     const isName = (m) => m >= 0 && m < n && (t[m][0] === "id" || t[m][0] === "qid");
     const BEFORE = new Set(["FROM", "JOIN", "INTO", "UPDATE", "DELETE", "TABLE", "VIEW", "REFERENCES", "INDEX", "EXISTS"]);
-    const q = readQuery(this);
+    const q = this.reading();
     for (let m = 0; m < n; m++) {
       if (!isName(m) || !op(m + 1, ".") || !isName(m + 2) || op(m + 3, ".")) continue;
       const start = q.statements[q.statementOf(m)].start;
@@ -1188,13 +1158,11 @@ class Checker extends Rewriter {
         }
       }
       if (!this.isWord(k, "SELECT")) continue;
-      const end = this.blockEnd(k);
-      const pos = this.clauses(k, end);
-      const first = Object.keys(pos).length ? Math.min(...Object.values(pos)) : end;
+      const sel = this.selectAt(k);
       // Alias de colonne : « expr AS mot » ou « expr mot », mot en dernier dans l'élément.
       let a = k + 1;
       if (this.isWord(a, "DISTINCT", "UNIQUE", "ALL")) a++;
-      for (const [s, e] of this.splitTop(a, first)) {
+      for (const [s, e] of this.splitTop(a, sel.first)) {
         const m = e - 1;
         if (e - s < 2 || !reserved(m)) continue;
         if (this.isWord(m - 1, "AS") ||
@@ -1203,24 +1171,15 @@ class Checker extends Rewriter {
         }
       }
       // Alias de table : un mot réservé juste après une table ou une table dérivée du FROM.
-      const frm = this.region(pos, "FROM", end);
-      if (!frm) continue;
-      let depth = 0;
-      for (let m = frm[0]; m < frm[1]; m++) {
-        depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
-        if (depth !== 0 || !reserved(m) || this.isWord(m, "ON", "AS") ||
+      const frm = sel.region("FROM");
+      for (const { start, after: m } of sel.from) {
+        if (m === null || m >= frm[1] || !reserved(m) || this.isWord(m, "ON", "AS") ||
             (this.isWord(m, "WITH") && this.isWord(m + 1, "READ", "CHECK"))) continue;
-        let r = m - 1;                                   // début de la table qui précède
-        if (this.isOp(r, ")")) r = this.openOf(r);
-        else if (["id", "qid"].includes(t[r]?.[0])) { while (this.isOp(r - 1, ".")) r -= 2; }
-        else continue;
-        if (r !== null && (r === frm[0] || this.isOp(r - 1, ",") || this.isWord(r - 1, "JOIN"))) {
-          // Codes d'Oracle 23ai : après JOIN, le mot est lu comme une clause (ON ou USING
-          // attendu) ; dans une sous-requête entre parenthèses, comme la fin de celle-ci.
-          if (this.isWord(r - 1, "JOIN")) return `ORA-02000: missing ON or USING keyword${hint(m)}`;
-          if (this.depthAt(k) > 0) return `ORA-00907: missing right parenthesis${hint(m)}`;
-          return `ORA-03048: SQL reserved word '${word(m)}' is not syntactically valid following '${t[m - 1][1]}'${hint(m)}`;
-        }
+        // Codes d'Oracle 23ai : après JOIN, le mot est lu comme une clause (ON ou USING
+        // attendu) ; dans une sous-requête entre parenthèses, comme la fin de celle-ci.
+        if (this.isWord(start - 1, "JOIN")) return `ORA-02000: missing ON or USING keyword${hint(m)}`;
+        if (this.depthAt(k) > 0) return `ORA-00907: missing right parenthesis${hint(m)}`;
+        return `ORA-03048: SQL reserved word '${word(m)}' is not syntactically valid following '${t[m - 1][1]}'${hint(m)}`;
       }
     }
     return null;

@@ -7,6 +7,11 @@
 import { Rewriter, KEYWORDS } from "./oracle-compat.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
+// Clauses d'une requête SELECT, au premier niveau de ses parenthèses.
+const SELECT_CLAUSES = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "FETCH", "OFFSET", "LIMIT", "WINDOW",
+  "CONNECT", "START"];
+// Mots qui terminent la condition ON d'une jointure du FROM.
+const AFTER_ON = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "USING"];
 // Mots qui terminent une liste FROM ou une condition de jointure au même niveau.
 const OTHER_CLAUSES = ["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "UNION",
   "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES", "RETURNING"];
@@ -27,7 +32,26 @@ const OTHER_CLAUSES = ["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT",
 //   USING), call (arguments d'une fonction : le FROM d'EXTRACT ou de TRIM n'ouvre pas de
 //   clause), other ;
 // - ctes : [{ name, columns, body }] (positions : nom, colonnes listées, « ( » du corps) ;
-// - afterSetOp(k) : une branche suivante d'une opération ensembliste a commencé dans le bloc de k.
+// - afterSetOp(k) : une branche suivante d'une opération ensembliste a commencé dans le bloc de k ;
+// - selects : une requête SELECT par mot SELECT, dans l'ordre du texte : { k (le mot SELECT),
+//   end (« ) », « ; » ou opération ensembliste qui la termine, ou fin du texte), clauses
+//   (mot → position de sa 1re occurrence au premier niveau : FROM WHERE GROUP HAVING ORDER FETCH
+//   OFFSET LIMIT WINDOW CONNECT START ; GROUP et ORDER suivis de BY), first (1re clause ou end),
+//   region(nom, saut = 1) ([début, fin[ d'une clause, null si absente), items ([début, fin,
+//   alias] des éléments du SELECT, alias en majuscules ou null, hors de [début, fin[),
+//   from ([{ start, schema, table, open, after, alias }] : relations du FROM au premier
+//   niveau, après FROM, une virgule ou JOIN ; table : position de la dernière partie du nom
+//   (c dans a.b.c), schema : celle de la partie qui la précède, null pour un nom simple ;
+//   table et schema null pour une table dérivée dont open est la « ( » ; after : position
+//   qui suit la relation (dernière partie du nom ou « ) ») ; alias : after si c'est un nom
+//   qui n'est pas un mot clé, null sinon), ons ([début, fin[ des conditions ON des
+//   jointures) } ; calculées à la première demande ;
+// - selectOf(k) : la requête SELECT la plus intérieure qui contient k (mot SELECT exclu), null ;
+// - relations : [{ start, schema, table, open, close, alias }], relations nommées après FROM, JOIN,
+//   INTO et UPDATE, à tout niveau, dans l'ordre de ces mots puis des virgules qui les
+//   suivent ; lecture tolérante, celle des explications d'erreurs : AS admis devant l'alias,
+//   la liste s'arrête au premier élément qui n'est ni un nom ni une parenthèse fermée ;
+//   table dérivée : open et close (ses parenthèses), table null ; calculées à la première demande.
 export function readQuery(source) {
   const rw = typeof source === "string" ? new Rewriter(source) : source;
   const t = rw.t;
@@ -121,6 +145,21 @@ export function readQuery(source) {
   }
   statements.forEach((s, i) => { s.end = i + 1 < statements.length ? statements[i + 1].start - 1 : n; });
 
+  // Requêtes SELECT et relations : lues à la première demande (les explications d'erreurs ne
+  // veulent que les relations).
+  let selects = null, selectAt = null, relations = null;
+  const readSelects = () => {
+    if (selects !== null) return;
+    selects = [];
+    selectAt = new Array(n).fill(null);
+    for (let k = 0; k < n; k++) {
+      if (!rw.isWord(k, "SELECT")) continue;
+      const sel = readSelect(rw, k);
+      selects.push(sel);
+      for (let m = k + 1; m < sel.end; m++) selectAt[m] = sel;
+    }
+  };
+
   return {
     tokens: t,
     statements,
@@ -131,5 +170,119 @@ export function readQuery(source) {
     clauseAt: (k) => clause[k],
     ctes,
     afterSetOp: (k) => afterSet[k],
+    get selects() { readSelects(); return selects; },
+    selectOf: (k) => { readSelects(); return selectAt[k] ?? null; },
+    get relations() { return (relations ??= readRelations(rw)); },
   };
+}
+
+// Relations nommées après FROM, JOIN, INTO et UPDATE (voir relations ci-dessus) : la lecture
+// tolérante des explications d'erreurs, qui suit un texte souvent erroné.
+function readRelations(rw) {
+  const t = rw.t;
+  const word = (k) => (k >= 0 && k < t.length && t[k][0] === "id" ? t[k][1].toUpperCase() : null);
+  const isName = (k) => k < t.length && ["id", "qid"].includes(t[k][0]) && !KEYWORDS.has(t[k][1].toUpperCase());
+  const relations = [];
+  const relation = (m) => {
+    const item = { start: m, schema: null, table: null, open: null, close: null, alias: null };
+    if (rw.isOp(m, "(")) {
+      const close = rw.matchParen(m, t.length);
+      if (close === null) return null;
+      Object.assign(item, { open: m, close });
+      m = close + 1;
+    } else if (isName(m)) {
+      item.table = m++;
+      if (rw.isOp(m, ".") && isName(m + 1)) { item.schema = item.table; item.table = m + 1; m += 2; }   // schéma.table
+    } else {
+      return null;
+    }
+    if (word(m) === "AS") m++;
+    if (isName(m)) item.alias = m++;
+    relations.push(item);
+    return m;
+  };
+  for (let k = 0; k < t.length; k++) {
+    if (!["FROM", "JOIN", "INTO", "UPDATE"].includes(word(k))) continue;
+    for (let m = k + 1; ;) {
+      m = relation(m);
+      if (m === null || !rw.isOp(m, ",")) break;
+      m++;
+    }
+  }
+  return relations;
+}
+
+// Requête SELECT dont le mot SELECT est en k (voir selects ci-dessus).
+function readSelect(rw, k) {
+  const t = rw.t;
+  const isName = (m) => m >= 0 && m < t.length && (t[m][0] === "id" || t[m][0] === "qid");
+  let end = k + 1;
+  for (let depth = 0; end < t.length; end++) {
+    if (rw.isOp(end, "(")) depth++;
+    else if (rw.isOp(end, ")")) {
+      if (depth === 0) break;
+      depth--;
+    } else if (depth === 0 && (rw.isOp(end, ";") || rw.isWord(end, ...SET_OPS))) break;
+  }
+  const clauses = {};
+  for (let m = k + 1, depth = 0; m < end; m++) {
+    if (rw.isOp(m, "(")) depth++;
+    else if (rw.isOp(m, ")")) depth--;
+    else if (depth === 0 && t[m][0] === "id") {
+      const up = t[m][1].toUpperCase();
+      if (SELECT_CLAUSES.includes(up) && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY"))) {
+        clauses[up] = m;
+      }
+    }
+  }
+  const region = (name, skip = 1) => {
+    if (!(name in clauses)) return null;
+    const after = Object.values(clauses).filter((p) => p > clauses[name]);
+    return [clauses[name] + skip, after.length ? Math.min(...after) : end];
+  };
+  const first = Object.keys(clauses).length ? Math.min(...Object.values(clauses)) : end;
+
+  // Éléments du SELECT : [début, fin, alias], l'alias (et son AS) hors de [début, fin[.
+  let a = k + 1;
+  if (rw.isWord(a, "DISTINCT", "UNIQUE", "ALL")) a++;
+  const items = rw.splitTop(a, first).map(([s, e]) => {
+    let alias = null;
+    if (e - s >= 3 && rw.isWord(e - 2, "AS")) {
+      alias = t[e - 1][1].toUpperCase(); e -= 2;
+    } else if (e - s >= 2 && isName(e - 1) &&
+        !(t[e - 1][0] === "id" && KEYWORDS.has(t[e - 1][1].toUpperCase())) &&
+        !(t[e - 2][0] === "op" && t[e - 2][1] !== ")")) {
+      alias = t[e - 1][1].toUpperCase(); e -= 1;
+    }
+    return [s, e, alias];
+  });
+
+  // Relations du FROM et conditions ON, au premier niveau.
+  const from = [], ons = [];
+  const frm = region("FROM");
+  if (frm) {
+    for (let m = frm[0], depth = 0, on = null; m <= frm[1]; m++) {
+      const stop = m === frm[1] || (depth === 0 && (rw.isOp(m, ",") || rw.isWord(m, ...AFTER_ON)));
+      if (stop && on !== null) { ons.push([on, m]); on = null; }
+      if (m === frm[1]) break;
+      if (depth === 0 && rw.isWord(m, "ON")) on = m + 1;
+      if (depth === 0 && (m === frm[0] || rw.isOp(m - 1, ",") || rw.isWord(m - 1, "JOIN"))) {
+        const item = { start: m, schema: null, table: null, open: null, after: null, alias: null };
+        if (isName(m)) {
+          item.table = m;                                   // [schéma.]table, ou a.b.c
+          while (rw.isOp(item.table + 1, ".") && isName(item.table + 2)) { item.schema = item.table; item.table += 2; }
+          item.after = item.table + 1;
+        } else if (rw.isOp(m, "(")) {
+          item.open = m;
+          const close = rw.matchParen(m, frm[1]);
+          item.after = close === null ? frm[1] : close + 1;
+        }
+        if (item.after !== null && item.after < frm[1] && isName(item.after) &&
+            !(t[item.after][0] === "id" && KEYWORDS.has(t[item.after][1].toUpperCase()))) item.alias = item.after;
+        if (item.after !== null || item.open !== null) from.push(item);
+      }
+      depth += (rw.isOp(m, "(") ? 1 : 0) - (rw.isOp(m, ")") ? 1 : 0);
+    }
+  }
+  return { k, end, clauses, first, region, items, from, ons };
 }
