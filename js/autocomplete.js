@@ -567,6 +567,26 @@ export function completionAction(mode, textBefore, schema, force = false, fullTe
   return { type: "list", start: res.start, word: res.word, items: res.items };
 }
 
+// Vrai si la liste ouverte pour le mot commençant en anchorStart vaut encore au curseur pos :
+// le curseur est toujours dans ce mot (ni avant, ni dans un autre mot, ni plus loin).
+export function anchorStillValid(mode, text, pos, anchorStart, schema) {
+  if (pos < anchorStart) return false;
+  return suggest(mode, text.slice(0, pos), schema, true, text).start === anchorStart;
+}
+
+// Modification qu'apporte l'acceptation de item ({label, kind}) dans la liste ouverte pour le mot
+// commençant en anchorStart, curseur en pos : { start, end, text } (remplacer [start, end) par
+// text), ou null si la liste est périmée parce que le curseur a quitté ce mot (clic, flèches...) :
+// sans ce contrôle, la proposition s'écrivait à l'endroit du curseur, loin du mot.
+export function acceptEdit(mode, text, pos, anchorStart, item, schema) {
+  if (!anchorStillValid(mode, text, pos, anchorStart, schema)) return null;
+  let insert = item.label;
+  // En algèbre, insérer une relation/attribut ajoute le séparateur attendu (/, ->, virgule),
+  // de sorte que l'appel de complétion suivant propose la suite (attributs, nouveau nom...).
+  if (mode === "algebra") insert += algebraAcceptSuffix(text.slice(0, anchorStart), item.kind);
+  return { start: anchorStart, end: pos, text: insert };
+}
+
 // Vrai si le curseur est dans une chaîne « non fermée » (échappement SQL '' géré).
 function inString(text) {
   let inStr = false;
@@ -694,12 +714,19 @@ function caretCoords(textarea, position) {
   return { top, left, height };
 }
 
+// Touches qui déplacent le curseur sans écrire : la liste se ferme (Haut/Bas la parcourent).
+const MOVE_KEYS = new Set(["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
+
+// attachAutocomplete(textarea, { getMode, getSchema, apply })
+//   apply({ start, end, text }) : l'éditeur remplace [start, end) par text (en gardant Ctrl+Z) ;
+//   la complétion lit la zone de saisie mais n'y écrit jamais.
 export function attachAutocomplete(textarea, opts) {
   const popup = document.createElement("ul");
   popup.className = "ac-popup";
   popup.style.display = "none";
   document.body.appendChild(popup);
   let items = [], active = -1, anchorStart = 0;
+  let inserting = false; // insertion faite par la complétion : son « input » ne relance rien
 
   const isOpen = () => popup.style.display !== "none";
   function close() { popup.style.display = "none"; items = []; active = -1; }
@@ -745,10 +772,8 @@ export function attachAutocomplete(textarea, opts) {
     if (act.type === "none") return close();
     if (act.type === "separator") {
       // Nom déjà complet : on insère directement le séparateur, sans proposer le mot lui-même.
-      textarea.value = textarea.value.slice(0, pos) + act.text + textarea.value.slice(pos);
-      textarea.selectionStart = textarea.selectionEnd = pos + act.text.length;
       close();
-      if (opts.onInsert) opts.onInsert();
+      apply({ start: pos, end: pos, text: act.text });
       return;
     }
     items = act.items; anchorStart = act.start; active = 0;
@@ -758,20 +783,23 @@ export function attachAutocomplete(textarea, opts) {
     position();
   }
 
+  // Seule sortie vers l'éditeur : c'est lui qui écrit dans la zone de saisie (opts.apply).
+  function apply(edit) {
+    inserting = true;
+    try { opts.apply(edit); } finally { inserting = false; }
+  }
+
+  // Vrai si la proposition a été insérée ; sinon (liste périmée) la touche garde son effet.
   function accept(i) {
-    if (i < 0 || i >= items.length) return;
+    if (i < 0 || i >= items.length) return false;
     const pos = textarea.selectionStart;
-    let insert = items[i].label;
-    // En algèbre, insérer une relation/attribut ajoute le séparateur attendu (/, ->, virgule),
-    // de sorte que l'appel de complétion suivant propose la suite (attributs, nouveau nom...).
-    if (opts.getMode() === "algebra") {
-      insert += algebraAcceptSuffix(textarea.value.slice(0, anchorStart), items[i].kind);
-    }
-    textarea.value = textarea.value.slice(0, anchorStart) + insert + textarea.value.slice(pos);
-    textarea.selectionStart = textarea.selectionEnd = anchorStart + insert.length;
+    const edit = pos === textarea.selectionEnd
+      ? acceptEdit(opts.getMode(), textarea.value, pos, anchorStart, items[i], opts.getSchema())
+      : null;
     close();
-    textarea.focus();
-    if (opts.onInsert) opts.onInsert();
+    if (!edit) return false;
+    apply(edit);
+    return true;
   }
 
   function handleKeydown(e) {
@@ -781,19 +809,27 @@ export function attachAutocomplete(textarea, opts) {
       }
       return false;
     }
+    if (MOVE_KEYS.has(e.key)) { close(); return false; }
     switch (e.key) {
       case "ArrowDown": e.preventDefault(); active = (active + 1) % items.length; render(); return true;
       case "ArrowUp": e.preventDefault(); active = (active - 1 + items.length) % items.length; render(); return true;
       case "Enter":
         if (e.ctrlKey || e.metaKey) { close(); return false; } // Ctrl+Entrée : exécuter
-        e.preventDefault(); accept(active); return true;
-      case "Tab": e.preventDefault(); accept(active); return true;
+        if (!accept(active)) return false; // liste périmée : Entrée passe à la ligne
+        e.preventDefault(); return true;
+      case "Tab":
+        // Maj+Tab sort du champ, Ctrl/Alt+Tab change d'onglet ou de fenêtre : pas d'acceptation.
+        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) { close(); return false; }
+        if (!accept(active)) return false; // liste périmée : Tab indente
+        e.preventDefault(); return true;
       case "Escape": e.preventDefault(); close(); return true;
       default: return false;
     }
   }
 
-  textarea.addEventListener("input", () => update(false));
+  textarea.addEventListener("input", () => { if (!inserting) update(false); });
+  // Un clic place le curseur ailleurs : la liste ne correspond plus.
+  textarea.addEventListener("mousedown", close);
   textarea.addEventListener("blur", () => setTimeout(close, 120));
   return { handleKeydown, update, close, isOpen };
 }

@@ -18,12 +18,14 @@ export function keyAction(key, { ctrl = false, meta = false, shift = false, alt 
   return null;
 }
 
-// Insère du texte à la place de la sélection en gardant l'historique d'annulation (Ctrl+Z) ;
-// réécrire textarea.value l'effacerait.
-function insertText(textarea, text) {
+// Remplace [start, end) (par défaut la sélection) par text en gardant l'historique
+// d'annulation (Ctrl+Z) : réécrire textarea.value l'effacerait. Seul endroit qui modifie
+// le texte (frappe mise à part) ; déclenche « input », donc changed().
+function insertText(textarea, text, start = textarea.selectionStart, end = textarea.selectionEnd) {
   textarea.focus();
+  textarea.setSelectionRange(start, end);
   if (document.execCommand && document.execCommand("insertText", false, text)) return;
-  textarea.setRangeText(text, textarea.selectionStart, textarea.selectionEnd, "end");
+  textarea.setRangeText(text, start, end, "end");
   textarea.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
@@ -48,7 +50,8 @@ export function createEditor({ mode = "sql", text = "", placeholder = "", rows =
   const changed = () => { paint(); onChange(textarea.value); };
 
   const completion = getSchema
-    ? attachAutocomplete(textarea, { getMode: () => mode, getSchema, onInsert: changed })
+    ? attachAutocomplete(textarea, { getMode: () => mode, getSchema,
+      apply: ({ start, end, text: insert }) => insertText(textarea, insert, start, end) })
     : null;
   textarea.addEventListener("input", changed);
   textarea.addEventListener("scroll", scroll);
