@@ -1405,9 +1405,16 @@ class Hierarchy extends Checker {
     const start = part("START", 2), where = part("WHERE", 1), order = part("ORDER", 2);
     // Chemin : un segment par ancêtre, rowid (ordre du parcours) puis valeurs des colonnes
     // lues par PRIOR. Comme Oracle, il y a boucle quand ces valeurs sont celles d'un ancêtre ;
-    // sans PRIOR (CONNECT BY LEVEL <= 4), aucune boucle n'est cherchée.
+    // sans PRIOR (CONNECT BY LEVEL <= 4), aucune boucle n'est cherchée. Un NUMBER d'Oracle
+    // n'a qu'une écriture : un réel entier (1.0, -0.0), gardé par une colonne sans affinité
+    // (CREATE TABLE … AS SELECT), est écrit comme l'entier égal, sinon quote() les distingue.
+    // CASE imbriqués : ROUND (traduit en ORA_ROUND, qui lève une erreur sur un infini) n'est
+    // évalué que sur un réel fini, à l'intérieur des entiers de SQLite (2^63 ≈ 9,22e18).
     const name = `_h${n}`;
-    const key = (a) => this.prior.map((c) => `char(31) || quote(${a}.${c})`).join(" || ");
+    const value = (v) => `CASE WHEN typeof(${v}) = 'real' AND ABS(${v}) < 9.2e18 ` +
+      `THEN CASE WHEN ${v} = ROUND(${v}) THEN printf('%d', ${v}) ELSE quote(${v}) END ` +
+      `ELSE quote(${v}) END`;
+    const key = (a) => this.prior.map((c) => `char(31) || ${value(`${a}.${c}`)}`).join(" || ");
     const segment = (a) => `printf('%010d', ${a}.rowid)` + (this.prior.length ? ` || ${key(a)}` : "");
     const base = `SELECT ${alias}.*, 1 AS LEVEL_, ${segment(alias)} AS _path FROM ${table} ${alias}` +
       (start ? ` WHERE ${this.text(...start)}` : "");
