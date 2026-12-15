@@ -828,8 +828,12 @@ export function attachAutocomplete(textarea, opts) {
   }
 
   textarea.addEventListener("input", () => { if (!inserting) update(false); });
-  // Un clic place le curseur ailleurs : la liste ne correspond plus.
+  // Un clic place le curseur ailleurs (la barre de défilement comprise) : la liste ne correspond plus.
   textarea.addEventListener("mousedown", close);
+  // Défilement par l'utilisateur (molette, doigt) : la liste ne serait plus en face du mot.
+  // Pas l'événement « scroll » : la frappe d'une longue ligne fait défiler et le déclencherait.
+  textarea.addEventListener("wheel", close, { passive: true });
+  textarea.addEventListener("touchmove", close, { passive: true });
   textarea.addEventListener("blur", () => setTimeout(close, 120));
   return { handleKeydown, update, close, isOpen };
 }
