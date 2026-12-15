@@ -17,6 +17,66 @@ export function debounce(fn, ms) {
   return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
 }
 
+// Stockage du navigateur, parfois refusé (navigation privée) : la page marche sans.
+export const storage = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch { /* ignore */ } },
+};
+
+export function button(text, onClick, cls = "", attrs = {}) {
+  const b = el("button", { class: ("btn " + cls).trim(), text, attrs: { type: "button", ...attrs } });
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+// ── Taille du texte ─────────────────────────────────────────────────────────
+
+const ZOOMS = [100, 125, 150, 175, 200]; // taille du texte, en %
+
+// A− / A+ : changent la taille de base posée sur <html> (toutes les tailles sont en rem),
+// retenue sous `key` dans ce navigateur.
+export function zoomButtons(key) {
+  let level = Math.max(0, ZOOMS.indexOf(Number(storage.get(key))));
+  const smaller = button("A−", () => change(-1), "", { title: "Réduire le texte", "aria-label": "Réduire le texte" });
+  const larger = button("A+", () => change(1), "", { title: "Agrandir le texte", "aria-label": "Agrandir le texte" });
+  function change(step) {
+    level = Math.min(ZOOMS.length - 1, Math.max(0, level + step));
+    document.documentElement.style.fontSize = ZOOMS[level] + "%";
+    smaller.disabled = level === 0;
+    larger.disabled = level === ZOOMS.length - 1;
+    if (step) storage.set(key, ZOOMS[level]);
+  }
+  change(0);
+  return el("div", { class: "btn-group" }, [smaller, larger]);
+}
+
+// Titre de la barre : « R1.05 - TD6 » devient le badge du module puis le nom.
+export function barTitle(label, title) {
+  const [module, ...rest] = label.split(" - ");
+  return el("h1", {}, [
+    el("span", { class: "bar-module", text: module }),
+    ...(rest.length ? [el("span", { text: rest.join(" - ") })] : []),
+    ...(title ? [el("span", { class: "bar-label", text: title })] : []),
+  ]);
+}
+
+// ── Éditeur ─────────────────────────────────────────────────────────────────
+
+// Numéros de ligne d'un éditeur : un calque de même typographie que la saisie, dont le texte,
+// invisible, répète les mêmes retours à la ligne ; update() après chaque changement du texte.
+export function lineNumbers(textarea) {
+  const node = el("div", { class: "q-highlight q-gutter", attrs: { "aria-hidden": "true" } });
+  const scroll = () => { node.scrollTop = textarea.scrollTop; };
+  textarea.addEventListener("scroll", scroll);
+  return {
+    node,
+    update() {
+      node.replaceChildren(...textarea.value.split("\n").map((line) => el("div", { text: line })));
+      scroll();
+    },
+  };
+}
+
 // ── Exécution de la sélection ───────────────────────────────────────────────
 
 // Partie sélectionnée de la saisie, ou null si rien (ou tout) est sélectionné.

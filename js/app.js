@@ -8,7 +8,7 @@ import { makeStore, buildExport, parseExport, downloadText, exportFilename } fro
 import { highlightSQL, highlightAlgebra } from "./highlight.js";
 import { compileAlgebra, AlgebraError } from "./algebra.js";
 import { attachAutocomplete } from "./autocomplete.js";
-import { el, debounce, selectedPart, bindRunLabel, renderTable, renderSteps } from "./ui.js";
+import { el, debounce, selectedPart, bindRunLabel, renderTable, renderSteps, zoomButtons, barTitle, lineNumbers } from "./ui.js";
 
 let questions = null;
 let store = null;
@@ -47,7 +47,8 @@ async function waiting(resultEl, promise) {
 
 // ── Rendu de l'en-tête ──────────────────────────────────────────────────────
 
-function renderHeader(root) {
+// Barre du module (titre, progression, feuille de réponses) dans root, présentation du TD dans page.
+function renderHeader(root, page) {
   const progress = el("span", { class: "progress", attrs: { id: "progress" }, text: "" });
 
   const nameInput = el("input", {
@@ -61,7 +62,8 @@ function renderHeader(root) {
 
   // En mode algèbre, l'export est un fichier texte .algebre (pas .sql).
   const exportExt = mode === "algebra" ? "algebre" : "sql";
-  const exportBtn = el("button", { class: "btn", text: `Enregistrer ma feuille (.${exportExt})` });
+  const exportBtn = el("button", { class: "btn", text: "Enregistrer ma feuille",
+    attrs: { title: `Télécharger vos réponses dans un fichier .${exportExt}` } });
   exportBtn.addEventListener("click", () => {
     downloadText(exportFilename(questions.tdId, state.name, exportExt), buildExport(questions, state));
   });
@@ -99,13 +101,12 @@ function renderHeader(root) {
     location.reload();
   });
 
-  const actions = el("div", { class: "header-actions" }, [nameInput, exportBtn, importBtn, fileInput, resetBtn]);
-  const titleRow = el("div", { class: "title-row" }, [
-    el("h1", { text: `${questions.tdLabel} - ${questions.title}` }),
-    progress,
-  ]);
+  root.appendChild(el("header", { class: "bar" }, [
+    barTitle(questions.tdLabel, questions.title),
+    el("div", { class: "bar-tools" }, [progress, zoomButtons(`webtd:${questions.tdId}:zoom`), exportBtn, importBtn, fileInput]),
+  ]));
 
-  const header = el("header", { class: "app-header" }, [titleRow]);
+  const header = el("div", { class: "td-intro" });
   if (questions.intro) header.appendChild(el("p", { class: "intro", text: questions.intro }));
   if (questions.subjectPdf) {
     header.appendChild(el("p", { class: "subject-pdf" }, [
@@ -115,12 +116,12 @@ function renderHeader(root) {
       }),
     ]));
   }
-  header.appendChild(actions);
+  header.appendChild(el("div", { class: "header-actions" }, [nameInput, resetBtn]));
   header.appendChild(el("p", {
     class: "hint",
     text: "Vos réponses sont enregistrées automatiquement, dans ce navigateur uniquement : pour changer de poste, enregistrez votre feuille puis reprenez-la. La base est réinitialisée à chaque exécution.",
   }));
-  root.appendChild(header);
+  page.appendChild(header);
 }
 
 // ── Panneau schéma ──────────────────────────────────────────────────────────
@@ -225,9 +226,10 @@ function renderHowItWorks(root) {
   try { textarea.value = localStorage.getItem(pgKey) || ""; } catch { /* ignore */ }
   const code = el("code");
   const pre = el("pre", { class: "q-highlight", attrs: { "aria-hidden": "true" } }, [code]);
-  const editor = el("div", { class: "q-editor" }, [pre, textarea]);
+  const gutter = lineNumbers(textarea);
+  const editor = el("div", { class: "q-editor" }, [pre, gutter.node, textarea]);
   const highlight = isAlg ? highlightAlgebra : highlightSQL;
-  const sync = () => { code.innerHTML = highlight(textarea.value + "\n"); pre.scrollTop = textarea.scrollTop; pre.scrollLeft = textarea.scrollLeft; };
+  const sync = () => { code.innerHTML = highlight(textarea.value + "\n"); gutter.update(); pre.scrollTop = textarea.scrollTop; pre.scrollLeft = textarea.scrollLeft; };
   const savePg = debounce(() => { try { localStorage.setItem(pgKey, textarea.value); } catch { /* ignore */ } }, 400);
   const resultEl = el("div", { class: "q-result" });
 
@@ -460,12 +462,14 @@ function renderQuestion(container, question) {
   textarea.value = state.answers[question.id] || "";
   const highlightCode = el("code");
   const highlightPre = el("pre", { class: "q-highlight", attrs: { "aria-hidden": "true" } }, [highlightCode]);
-  const editor = el("div", { class: "q-editor" }, [highlightPre, textarea]);
+  const gutter = lineNumbers(textarea);
+  const editor = el("div", { class: "q-editor" }, [highlightPre, gutter.node, textarea]);
   const highlight = mode === "algebra" ? highlightAlgebra : highlightSQL;
 
   function syncHighlight() {
     // Ajoute un espace final pour qu'une ligne vide terminale s'affiche comme dans le textarea.
     highlightCode.innerHTML = highlight(textarea.value + "\n");
+    gutter.update();
     highlightPre.scrollTop = textarea.scrollTop;
     highlightPre.scrollLeft = textarea.scrollLeft;
   }
@@ -527,7 +531,7 @@ function renderQuestion(container, question) {
   }
 
   function setStatus(exact) {
-    status.textContent = exact ? "✓" : "";
+    status.textContent = exact ? "✓ Exacte" : "";
     status.className = "q-status " + (exact ? "ok" : "");
   }
 
@@ -690,10 +694,13 @@ async function main() {
   sheet = makeSheet({ questions: graded, answers: state.answers, evaluate: evaluateAnswer,
     execute: executePart, save: () => store.save(state) });
 
-  renderHeader(root);
-  await renderSchemaPanel(root);
-  if (mode === "algebra") renderSyntaxPanel(root);
-  renderHowItWorks(root);
+  root.classList.add("td");
+  const page = el("div", { class: "td-page" });
+  renderHeader(root, page);
+  root.appendChild(page);
+  await renderSchemaPanel(page);
+  if (mode === "algebra") renderSyntaxPanel(page);
+  renderHowItWorks(page);
 
   const main = el("main", { class: "sections" });
   for (const section of questions.sections) {
@@ -707,10 +714,10 @@ async function main() {
       }
     }
   }
-  root.appendChild(main);
+  page.appendChild(main);
 
   const status = el("p", { class: "engine-status", text: "Chargement de SQLite (WASM)…" });
-  root.appendChild(status);
+  page.appendChild(status);
   try {
     await initEngine(questions.database);
     status.remove();
