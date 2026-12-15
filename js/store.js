@@ -72,7 +72,9 @@ export function buildExport(questions, state) {
       const stmt = keyboardSafe((item.statement || "").replace(/\s+/g, " ").trim());
       lines.push(`-- Q${item.num} - ${stmt}`);
       const answer = (state.answers[item.id] || "").trim();
-      if (item.expectedCols === null) {
+      // Question de cours : aucun résultat attendu et pas de notation sur l'état de la base
+      // (une question LDD/LMD a aussi expectedCols null, mais une session : on garde sa réponse).
+      if (item.expectedCols === null && !item.session) {
         lines.push(THEORY);
       } else if (answer) {
         // Le « ; » termine une instruction SQL ; il n'existe pas dans la notation algébrique.
