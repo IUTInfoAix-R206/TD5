@@ -79,8 +79,17 @@ a:hover { color: var(--accent-dark); }
 .progress:empty { display: none; }
 .td-intro { margin-bottom: 1.5rem; }
 .intro { margin: 0 0 .8rem; font-size: 1.05rem; }
-.subject-pdf { margin: .6rem 0; }
-.subject-pdf a { font-weight: 600; }
+.subject-pdf { margin: .9rem 0; }
+/* Sujet : bouton secondaire de la charte, icône de document dessinée en CSS (couleur du texte). */
+.subject-pdf a {
+  display: inline-flex; align-items: center; gap: .5rem; padding: .45rem .9rem; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--card); color: var(--accent); font-weight: 600; font-size: .95rem; text-decoration: none;
+}
+.subject-pdf a:hover { border-color: var(--accent); background: var(--accent-pale); color: var(--accent-dark); }
+.subject-pdf a::before {
+  content: ""; width: 1.1em; height: 1.1em; flex: none; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/%3E%3Cpath d='M14 2v6h6M8 13h8M8 17h5'/%3E%3C/svg%3E") center / contain no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/%3E%3Cpath d='M14 2v6h6M8 13h8M8 17h5'/%3E%3C/svg%3E") center / contain no-repeat;
+}
 .hint { color: var(--muted); font-size: .85rem; margin: .6rem 0 0; }
 .header-actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin-top: .8rem; }
 .name-input {

@@ -1,9 +1,7 @@
 // app.js - interface du TP SQL en ligne.
 
-import { initEngine, runQuery, runSession, getSchema } from "./engine-client.js";
-import { gradeSession, lastResult } from "./session-grade.js";
+import { initEngine, runQuery, getSchema, evaluate, execute } from "./engine-client.js";
 import { makeSheet } from "./sheet.js";
-import { hashResult } from "./canon.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { highlightSQL, highlightAlgebra } from "./highlight.js";
 import { compileAlgebra, AlgebraError } from "./algebra.js";
@@ -111,7 +109,7 @@ function renderHeader(root, page) {
   if (questions.subjectPdf) {
     header.appendChild(el("p", { class: "subject-pdf" }, [
       el("a", {
-        text: "📄 Ouvrir le sujet (PDF)",
+        text: "Ouvrir le sujet (PDF)",
         attrs: { href: questions.subjectPdf, target: "_blank", rel: "noopener" },
       }),
     ]));
@@ -274,70 +272,7 @@ function renderHowItWorks(root) {
   root.appendChild(details);
 }
 
-// ── Évaluation d'une réponse ────────────────────────────────────────────────
-
-// Permutations des indices 0..n-1 (hors identité), pour reconnaître un résultat juste
-// aux colonnes près. Limité à 6 colonnes (720 permutations).
-function permutations(n) {
-  const out = [];
-  const rec = (prefix, rest) => {
-    if (!rest.length) { out.push(prefix); return; }
-    rest.forEach((x, i) => rec(prefix.concat(x), rest.slice(0, i).concat(rest.slice(i + 1))));
-  };
-  rec([], [...Array(n).keys()]);
-  return out.slice(1);
-}
-
-async function columnsPermuted(question, result) {
-  const n = result.cols.length;
-  if (n < 2 || n > 6) return false;
-  for (const perm of permutations(n)) {
-    const rows = result.rows.map((r) => perm.map((i) => r[i]));
-    if (question.hashesSorted.includes(await hashResult(n, rows, false))) return true;
-  }
-  return false;
-}
-
-async function grade(question, result, input = "") {
-  if (result.error) return { kind: "error", message: result.error };
-  const ncols = result.cols.length;
-  const nrows = result.rows.length;
-  const colsOk = ncols === question.expectedCols;
-  const rowsOk = nrows === question.expectedRows;
-
-  let sortedHash, orderedHash = null;
-  try {
-    sortedHash = await hashResult(ncols, result.rows, false);
-    if (question.orderSensitive) orderedHash = await hashResult(ncols, result.rows, true);
-  } catch (e) {
-    return { kind: "hashfail", message: String(e && e.message || e), colsOk, rowsOk, ncols, nrows };
-  }
-  const sortedMatch = question.hashesSorted.includes(sortedHash);
-
-  let exact = sortedMatch;
-  let orderWrong = false;
-  if (question.orderSensitive) {
-    const orderedMatch = orderedHash === question.hashOrdered;
-    exact = sortedMatch && orderedMatch;
-    orderWrong = sortedMatch && !orderedMatch;
-  }
-
-  let kind;
-  let permuted = false, roundHint = false;
-  if (exact) kind = "exact";
-  else if (orderWrong) kind = "order";
-  else kind = "wrong";
-  if (kind === "wrong" && colsOk && rowsOk) {
-    if (await columnsPermuted(question, result)) {
-      permuted = true;
-      // En algèbre relationnelle, l'ordre des attributs n'a pas de sens.
-      kind = mode === "algebra" && !question.orderSensitive ? "exact" : "columns";
-    } else if (mode === "sql" && /\b(ROUND|TRUNC)\s*\(/i.test(input)) {
-      roundHint = true;
-    }
-  }
-  return { kind, colsOk, rowsOk, ncols, nrows, permuted, roundHint };
-}
+// ── Rendu de la notation (la notation elle-même : evaluator.js) ─────────────
 
 function chip(label, ok) {
   return el("span", { class: "chip " + (ok ? "chip-ok" : "chip-ko"), text: `${ok ? "✓" : "✗"} ${label}` });
@@ -613,49 +548,6 @@ function errorFeedback(message) {
   return el("div", { class: "feedback feedback-error" }, [el("span", { class: "chip chip-ko", text: "✗ " + message })]);
 }
 
-// ── Évaluateur de la page (sheet.js) : exécute dans le Worker, puis note ─────
-
-// Exécute et note une réponse : { state, detail } (voir sheet.js).
-async function evaluateAnswer(question, input, prereqs) {
-  if (question.session) {
-    const run = await runSession(prereqs, input, question.session.probes, question.session.mode);
-    if (run.error) return { state: run.interrupted ? "interrompue" : "erreur", detail: { compileError: run.error } };
-    const g = await gradeSession(question, run);
-    g.state = g.exact;
-    if (question.expectedCols !== null) {
-      const r = lastResult(run.steps);
-      g.result = r
-        ? await grade(question, { cols: r.cols, rows: r.rows }, input)
-        : { kind: "error", message: "aucune requête d'interrogation : terminez par la requête demandée" };
-      g.exact = g.state && g.result.kind === "exact";
-    }
-    return { state: g.exact ? "exacte" : "inexacte", detail: { steps: run.steps, g } };
-  }
-  let sql = input;
-  if (mode === "algebra") {
-    try {
-      sql = compileAlgebra(input, catalog).sql;
-    } catch (e) {
-      return { state: "erreur", detail: { compileError: String(e && e.message || e) } };
-    }
-  }
-  const result = await runQuery(sql, mode);
-  const g = await grade(question, result, input);
-  const state = result.interrupted ? "interrompue" : g.kind === "exact" ? "exacte" : g.kind === "error" ? "erreur" : "inexacte";
-  return { state, detail: { result, g, sql: mode === "algebra" ? sql : null } };
-}
-
-// Exécute une partie de la réponse, sans la noter.
-async function executePart(question, part, prereqs) {
-  if (question.session) {
-    const r = await runSession(prereqs, part, [], "result");
-    if (r.error) throw new Error(r.error);
-    return { steps: r.steps };
-  }
-  const sql = mode === "algebra" ? compileAlgebra(part, catalog).sql : part;
-  return { result: await runQuery(sql, mode) };
-}
-
 // Question de cours : énoncé seul, sans éditeur ni auto-évaluation.
 function renderTheory(container, question) {
   const card = el("section", { class: "question-card question-theory", attrs: { id: question.id } });
@@ -691,8 +583,8 @@ async function main() {
   state = store.load();
   const graded = questions.sections.flatMap((s) => s.items)
     .filter((i) => i.type === "question" && !(i.expectedCols === null && !i.session));
-  sheet = makeSheet({ questions: graded, answers: state.answers, evaluate: evaluateAnswer,
-    execute: executePart, save: () => store.save(state) });
+  sheet = makeSheet({ questions: graded, answers: state.answers, evaluate,
+    execute, save: () => store.save(state) });
 
   root.classList.add("td");
   const page = el("div", { class: "td-page" });
@@ -719,7 +611,7 @@ async function main() {
   const status = el("p", { class: "engine-status", text: "Chargement de SQLite (WASM)…" });
   page.appendChild(status);
   try {
-    await initEngine(questions.database);
+    await initEngine({ ...questions.database, mode });
     status.remove();
     // Progression : réévalue les réponses enregistrées dans ce navigateur.
     await sheet.reevaluateAll();
