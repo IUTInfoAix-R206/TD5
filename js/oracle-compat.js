@@ -1322,9 +1322,9 @@ export function checkOracle(sql, known = null, schema = null) {
 //   WITH RECURSIVE _hN AS (
 //       SELECT a.*, 1 AS LEVEL_, <chemin> AS _path FROM T a WHERE <START WITH>
 //       UNION ALL
-//       SELECT _c.*, _p.LEVEL_ + 1, _p._path || '/' || <id> FROM T _c JOIN _hN _p
+//       SELECT _c.*, _p.LEVEL_ + 1, _p._path || '/' || <segment> FROM T _c JOIN _hN _p
 //           ON <CONNECT BY : PRIOR col → _p.col, col → _c.col>
-//           WHERE <ligne absente du chemin : arrêt sur cycle>
+//           WHERE <valeurs PRIOR absentes du chemin : arrêt sur boucle>
 //       ORDER BY _path)                       -- file : parcours en profondeur (Oracle)
 //   SELECT <liste, LEVEL → LEVEL_> FROM _hN a [WHERE …] [ORDER BY …]
 // Le WHERE d'origine s'applique après la construction de la hiérarchie, comme sous Oracle.
@@ -1362,8 +1362,10 @@ class Hierarchy extends Checker {
     return [m + 1, this.t[m][1]];
   }
 
+  // Condition de CONNECT BY traduite ; this.prior reçoit les colonnes lues par PRIOR.
   connectCondition(a, b, names) {
     let out = "", m = a;
+    this.prior = [];
     while (m < b) {
       if (m > a) out += this.gap(m - 1, m);
       if (this.isOp(m, "(") && this.isSubquery(m)) return null;
@@ -1371,6 +1373,7 @@ class Hierarchy extends Checker {
         const ref = this.column(m + 1, b, names);
         if (ref === null) return null;
         out += `_p.${ref[1]}`;
+        if (!this.prior.some((c) => c.toUpperCase() === ref[1].toUpperCase())) this.prior.push(ref[1]);
         m = ref[0];
         continue;
       }
@@ -1417,12 +1420,17 @@ class Hierarchy extends Checker {
     const cond = this.connectCondition(ca, cb, new Set([table.toUpperCase(), alias.toUpperCase()]));
     if (cond === null) return null;
     const start = part("START", 2), where = part("WHERE", 1), order = part("ORDER", 2);
-    const name = `_h${n}`, rowId = (a) => `printf('%010d', ${a}.rowid)`;
-    const base = `SELECT ${alias}.*, 1 AS LEVEL_, ${rowId(alias)} AS _path FROM ${table} ${alias}` +
+    // Chemin : un segment par ancêtre, rowid (ordre du parcours) puis valeurs des colonnes
+    // lues par PRIOR. Comme Oracle, il y a boucle quand ces valeurs sont celles d'un ancêtre ;
+    // sans PRIOR (CONNECT BY LEVEL <= 4), aucune boucle n'est cherchée.
+    const name = `_h${n}`;
+    const key = (a) => this.prior.map((c) => `char(31) || quote(${a}.${c})`).join(" || ");
+    const segment = (a) => `printf('%010d', ${a}.rowid)` + (this.prior.length ? ` || ${key(a)}` : "");
+    const base = `SELECT ${alias}.*, 1 AS LEVEL_, ${segment(alias)} AS _path FROM ${table} ${alias}` +
       (start ? ` WHERE ${this.text(...start)}` : "");
-    const step = `SELECT _c.*, _p.LEVEL_ + 1, _p._path || '/' || ${rowId("_c")} ` +
-      `FROM ${table} _c JOIN ${name} _p ON ${cond} ` +
-      `WHERE instr('/' || _p._path || '/', '/' || ${rowId("_c")} || '/') = 0`;
+    const step = `SELECT _c.*, _p.LEVEL_ + 1, _p._path || '/' || ${segment("_c")} ` +
+      `FROM ${table} _c JOIN ${name} _p ON ${cond}` +
+      (this.prior.length ? ` WHERE instr(_p._path || '/', ${key("_c")} || '/') = 0` : "");
     const cte = `WITH RECURSIVE ${name} AS (${base} UNION ALL ${step} ORDER BY _path)`;
     const final = `SELECT ${this.withLevel(k + 1, pos.FROM)} FROM ${name} ${alias}` +
       (where ? ` WHERE ${this.withLevel(...where)}` : "") +
