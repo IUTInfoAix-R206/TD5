@@ -16,8 +16,9 @@ export async function initEngine(database, options = {}) {
   // L'exécutant n'est pas au même endroit que la page : adresses absolues.
   const url = (file) => file && new URL(file, globalThis.document?.baseURI).href;
   const files = { schemaFile: url(database.schemaFile), insertFile: url(database.insertFile), oracleFile: url(database.oracleFile) };
-  runner = interruptible({ spawn: spawnWorker, ...options, opening: () => ({ type: "open", database: files }) });
-  ({ schema } = await runner.open());
+  runner = interruptible({ spawn: spawnWorker, ...options, opening: () => ({ type: "open", database: files }),
+    onOpen: (reply) => { schema = reply.schema; } });
+  await runner.open();
 }
 
 async function ask(type, args) {

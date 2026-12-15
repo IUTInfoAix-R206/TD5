@@ -44,6 +44,15 @@ async function waiting(resultEl, promise) {
   try { return await promise; } finally { clearTimeout(slow); }
 }
 
+// Exécutions et réévaluations passent une par une sur toute la page : les questions LDD/LMD
+// lisent l'état d'autres questions, qui ne doit pas changer pendant ce temps.
+let turns = Promise.resolve();
+function takeTurn(task) {
+  const done = turns.then(task);
+  turns = done.catch(() => {});
+  return done;
+}
+
 // ── Rendu de l'en-tête ──────────────────────────────────────────────────────
 
 function renderHeader(root) {
@@ -593,7 +602,13 @@ function renderQuestion(container, question) {
   async function run() {
     if (running) return;
     running = true;
-    try { await runAnswer(); } finally { running = false; }
+    try {
+      let begin;
+      const turn = new Promise((resolve) => { begin = resolve; });
+      const done = takeTurn(() => { begin(); return runAnswer(); });
+      await waiting(resultEl, turn);
+      await done;
+    } finally { running = false; }
   }
 
   async function runAnswer() {
@@ -601,7 +616,8 @@ function renderQuestion(container, question) {
     if (!input) {
       resultEl.replaceChildren();
       feedbackEl.replaceChildren();
-      status.textContent = "";
+      setStatus(false);
+      await afterChange(question.id);
       return;
     }
     state.answers[question.id] = textarea.value;
@@ -611,12 +627,19 @@ function renderQuestion(container, question) {
     try {
       const { result, g, compileError, steps, locked, interrupted } = await waiting(resultEl, evaluate(input));
       tooLong = interrupted ? input : null;
+      if (textarea.value.trim() !== input) { // modifiée pendant l'exécution
+        resultEl.replaceChildren();
+        feedbackEl.replaceChildren(el("p", { class: "q-partial", text: "La réponse a changé pendant l'exécution : exécutez-la de nouveau." }));
+        setStatus(false);
+        await afterChange(question.id);
+        return;
+      }
       if (locked) return;
       if (steps) {
         resultEl.replaceChildren(renderSteps(steps));
         feedbackEl.replaceChildren(renderSessionFeedback(question, g));
         setStatus(g.exact);
-        await afterChange();
+        await afterChange(question.id);
         return;
       }
       if (compileError) {
@@ -624,15 +647,16 @@ function renderQuestion(container, question) {
         feedbackEl.replaceChildren(el("div", { class: "feedback feedback-error" }, [
           el("span", { class: "chip chip-ko", text: "✗ " + compileError }),
         ]));
-        status.textContent = "";
-        updateProgress();
+        setStatus(false);
+        await afterChange(question.id);
         return;
       }
       resultEl.replaceChildren(renderTable(result));
       feedbackEl.replaceChildren(renderFeedback(question, g));
       setStatus(g.kind === "exact");
-      await afterChange();
+      await afterChange(question.id);
     } catch (e) {
+      resultEl.replaceChildren();
       feedbackEl.replaceChildren(el("div", { class: "feedback feedback-error" }, [
         el("span", { class: "chip chip-ko", text: "✗ Erreur interne : " + String(e && e.message || e) }),
       ]));
@@ -657,7 +681,8 @@ function renderQuestion(container, question) {
   // Réévalue la réponse enregistrée (au chargement, ou quand un prérequis change). Une réponse
   // déjà interrompue n'est pas relancée : elle ferait attendre toute la page à chaque fois.
   let tooLong = null;
-  async function restore() {
+  async function restore(changed = false) {
+    if (changed) tooLong = null; // un prérequis a changé : la réponse mérite un nouvel essai
     refreshLock();
     const input = textarea.value.trim();
     setStatus(false);
@@ -669,7 +694,7 @@ function renderQuestion(container, question) {
     } catch { /* ignore */ }
   }
 
-  cards.set(question.id, { status, restore, session: Boolean(question.session) });
+  cards.set(question.id, { status, restore, requires: question.session?.requires ?? [] });
 }
 
 // Question de cours : énoncé seul, sans éditeur ni auto-évaluation.
@@ -689,8 +714,13 @@ function isExact(id) {
 }
 
 // Une réponse a changé : les questions LDD/LMD qui en partent sont réévaluées, dans l'ordre.
-async function afterChange() {
-  for (const refs of cards.values()) if (refs.session) await refs.restore();
+async function afterChange(id) {
+  const changed = new Set([id]);
+  for (const [other, refs] of cards) {
+    if (!refs.requires.some((r) => changed.has(r))) continue;
+    changed.add(other);
+    await refs.restore(true);
+  }
   updateProgress();
 }
 
@@ -748,7 +778,7 @@ async function main() {
     await initEngine(questions.database);
     status.remove();
     // Progression : réévalue les réponses enregistrées dans ce navigateur.
-    for (const refs of cards.values()) await refs.restore();
+    await Promise.all([...cards.values()].map((refs) => takeTurn(() => refs.restore())));
   } catch (e) {
     status.className = "engine-status fatal";
     status.textContent = "Échec du chargement de SQLite : " + (e.message || e)
