@@ -41,6 +41,9 @@ const SQL_COMPARATORS = ["=", "<>", "<", ">", "<=", ">="];
 const SQL_PREDICATE_KW = ["IN", "LIKE", "BETWEEN", "IS", "NOT"];
 const SQL_CONNECTORS = ["AND", "OR"];
 const SQL_FUNCS_SET = new Set(SQL_FUNCTIONS);
+// Agrégats interdits dans WHERE et ON (ORA-00934) : seules les fonctions de ligne y sont proposées.
+const SQL_AGGREGATES = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX"]);
+const SQL_ROW_FUNCTIONS = SQL_FUNCTIONS.filter((f) => !SQL_AGGREGATES.has(f));
 // Début d'instruction (texte vide ou après « ; ») : SELECT d'abord, puis le LDD/LMD d'Oracle.
 const SQL_STATEMENT_START = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP",
   "ALTER", "COMMIT", "ROLLBACK"];
@@ -280,7 +283,8 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
       return kws([...SQL_CONNECTORS, ...SQL_NEXT_CLAUSE[ctx]]); // AND/OR ou clause suivante
     }
     // Sinon (début, après opérateur/AND/OR...) -> opérande : colonnes + fonctions.
-    return [...scopedCols(), ...SQL_FUNCTIONS.map((x) => ({ label: x, kind: "kw" })), ...subquery];
+    const funcs = ctx === "HAVING" ? SQL_FUNCTIONS : SQL_ROW_FUNCTIONS;
+    return [...scopedCols(), ...funcs.map((x) => ({ label: x, kind: "kw" })), ...subquery];
   }
 
   // GROUP BY / ORDER BY : colonnes + fonctions + ASC/DESC (pas DISTINCT/AS/connecteurs).
@@ -713,8 +717,18 @@ export function attachAutocomplete(textarea, opts) {
       li.addEventListener("mousedown", (e) => { e.preventDefault(); accept(i); });
       popup.appendChild(li);
     });
+    reveal();
+  }
+
+  // Fait défiler la liste (et elle seule, pas la page) pour montrer la ligne active en entier.
+  // Pas de scrollIntoView : sans effet tant que la liste est masquée, et il fait défiler la page.
+  function reveal() {
     const cur = popup.children[active];
-    if (cur) cur.scrollIntoView({ block: "nearest" });
+    if (!cur || !isOpen()) return;
+    const pad = 4; // marge intérieure de .ac-popup
+    const top = cur.offsetTop - pad, bottom = cur.offsetTop + cur.offsetHeight + pad;
+    if (top < popup.scrollTop) popup.scrollTop = Math.max(0, top);
+    else if (bottom > popup.scrollTop + popup.clientHeight) popup.scrollTop = bottom - popup.clientHeight;
   }
 
   function position() {
@@ -740,6 +754,7 @@ export function attachAutocomplete(textarea, opts) {
     items = act.items; anchorStart = act.start; active = 0;
     render();
     popup.style.display = "block";
+    popup.scrollTop = 0; // nouvelle liste : en haut, pas à la position de la liste précédente
     position();
   }
 
