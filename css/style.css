@@ -1,4 +1,4 @@
-/* Pages des TD et des bacs à sable, à la charte des pages de R5.10 (IUTInfoAix-R510/charte) :
+/* Pages des TD, des bacs à sable et pages « PDF seul » / d'accueil, à la charte des pages de R5.10 (IUTInfoAix-R510/charte) :
    mêmes polices, bleu, encre et filets, recopiés ici pour que la page ne dépende d'aucun autre site.
    Toutes les tailles sont en rem : A− / A+ ne change que la taille de base, posée sur <html>. */
 @font-face { font-family: "Space Grotesk"; src: url("../polices/space-grotesk.woff2") format("woff2"); font-weight: 500 700; font-display: swap; }
@@ -86,7 +86,7 @@ a:hover { color: var(--accent-dark); }
   background: var(--card); color: var(--accent); font-weight: 600; font-size: .95rem; text-decoration: none;
 }
 .subject-pdf a:hover { border-color: var(--accent); background: var(--accent-pale); color: var(--accent-dark); }
-.subject-pdf a::before {
+.subject-pdf a::before, .landing .pdf-open::before {
   content: ""; width: 1.1em; height: 1.1em; flex: none; background: currentColor;
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/%3E%3Cpath d='M14 2v6h6M8 13h8M8 17h5'/%3E%3C/svg%3E") center / contain no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/%3E%3Cpath d='M14 2v6h6M8 13h8M8 17h5'/%3E%3C/svg%3E") center / contain no-repeat;
 }
@@ -290,5 +290,27 @@ a:hover { color: var(--accent-dark); }
 .ac-kind-col { color: var(--accent); }
 .ac-kind-op { color: #b7791f; }
 @media (prefers-color-scheme: dark) { .ac-kind-table, .ac-kind-rel { color: #68d391; } .ac-kind-op { color: #f6ad55; } }
+
+/* Pages « PDF seul » (R1.05 TD3/TD4/TD5) et accueil d'un TD en plusieurs exercices (TD2),
+   générées par scripts/generate-web-td-landing.py : <body class="landing">. */
+.landing main { max-width: 44rem; margin: 0 auto; padding: 2.5rem 1.5rem 4rem; }
+.landing .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1.6rem; }
+.landing h2 { margin: 0 0 .4rem; color: var(--ink); font-family: var(--titre); font-size: 1.65rem; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
+.landing p.intro { margin: .4rem 0 1.4rem; }
+.landing p.intro:last-child { margin-bottom: 0; }
+/* Seule action de la page : bouton plein, comme « Exécuter ». */
+.landing .pdf-open {
+  display: inline-flex; align-items: center; gap: .5rem; text-decoration: none; background: var(--accent); color: var(--accent-ink);
+  font-weight: 600; font-size: 1rem; border-radius: 6px; padding: .65rem 1.15rem;
+}
+.landing .pdf-open:hover { background: var(--accent-dark); color: var(--accent-ink); }
+.landing .pdf-open::before { width: 1.15em; height: 1.15em; }
+.landing .cards { display: grid; gap: 1rem; margin-top: 1.5rem; }
+.landing a.card { display: block; text-decoration: none; color: inherit; padding: 1.2rem 1.4rem; }
+.landing a.card:hover { border-color: var(--accent); color: inherit; }
+.landing a.card h3 { margin: 0 0 .3rem; color: var(--accent); font-family: var(--titre); font-size: 1.15rem; font-weight: 600; letter-spacing: -.01em; }
+.landing a.card h3::after { content: " →"; }
+.landing a.card p { margin: 0; color: var(--muted); font-size: .95rem; }
+.landing footer { margin-top: 2rem; color: var(--muted); font-size: .82rem; }
 
 @media (prefers-reduced-motion: reduce) { .schema-panel summary::before { transition: none; } }
