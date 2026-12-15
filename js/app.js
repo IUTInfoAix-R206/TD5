@@ -6,7 +6,7 @@ import { natureOf } from "./nature.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { compileAlgebra, AlgebraError } from "./algebra.js";
 import { createEditor } from "./editor.js";
-import { el, debounce, selectedPart, bindRunLabel, renderTable, renderSteps, zoomButtons, barTitle, statementNode } from "./ui.js";
+import { el, debounce, renderTable, renderSteps, zoomButtons, barTitle, statementNode } from "./ui.js";
 
 let questions = null;
 let store = null;
@@ -215,17 +215,17 @@ function renderHowItWorks(root) {
   const savePg = debounce((text) => { try { localStorage.setItem(pgKey, text); } catch { /* ignore */ } }, 400);
   let saved = "";
   try { saved = localStorage.getItem(pgKey) || ""; } catch { /* ignore */ }
+  const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   const pg = createEditor({
-    mode, text: saved, rows: 5, getSchema, onChange: savePg, onRun: () => runPg(),
+    mode, text: saved, rows: 5, getSchema, onChange: savePg, onRun: () => runPg(), runButton: runBtn,
     placeholder: isAlg ? "Écrivez une expression algébrique à tester…" : "Écrivez une requête SQL à tester…",
   });
-  const textarea = pg.textarea;
   const resultEl = el("div", { class: "q-result" });
 
   let pgRunning = false;
   async function runPg() {
     if (pgRunning) return;
-    const input = selectedPart(textarea) || textarea.value.trim();
+    const input = pg.selection() || pg.text().trim();
     if (!input) { resultEl.replaceChildren(); return; }
     let sql = input;
     if (isAlg) {
@@ -238,9 +238,7 @@ function renderHowItWorks(root) {
     finally { pgRunning = false; }
   }
 
-  const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   runBtn.addEventListener("click", runPg);
-  bindRunLabel(textarea, runBtn);
   body.appendChild(pg.node);
   body.appendChild(el("div", { class: "q-actions" }, [runBtn, el("span", { class: "run-hint", text: "Ctrl/Cmd + Entrée" })]));
   body.appendChild(resultEl);
@@ -364,15 +362,14 @@ function renderQuestion(container, question) {
   }
 
   // Éditeur commun (editor.js) : la réponse va dans la feuille à chaque changement.
+  const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   const editor = createEditor({
-    mode, text: state.answers[question.id] || "", rows: 4, getSchema,
+    mode, text: state.answers[question.id] || "", rows: 4, getSchema, runButton: runBtn,
     placeholder: mode === "algebra" ? "Écrivez votre expression algébrique ici…" : "Écrivez votre requête SQL ici…",
     onChange: (text) => sheet.edit(question.id, text),
     onRun: () => run(),
   });
-  const textarea = editor.textarea;
 
-  const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   const hint = el("span", { class: "run-hint", text: "Ctrl/Cmd + Entrée" });
   const resultEl = el("div", { class: "q-result" });
   const feedbackEl = el("div", { class: "q-feedback" });
@@ -463,7 +460,7 @@ function renderQuestion(container, question) {
     if (busy) return;
     busy = true;
     try {
-      const part = selectedPart(textarea);
+      const part = editor.selection();
       slow = setTimeout(() => resultEl.replaceChildren(el("p", { class: "q-partial", text: "Exécution en cours…" })), 300);
       const out = await (part ? sheet.runSelection(question.id, part) : sheet.run(question.id));
       stopWaiting();
@@ -474,7 +471,6 @@ function renderQuestion(container, question) {
   }
 
   runBtn.addEventListener("click", run);
-  bindRunLabel(textarea, runBtn);
 
   card.appendChild(editor.node);
   card.appendChild(el("div", { class: "q-actions" }, [runBtn, hint]));

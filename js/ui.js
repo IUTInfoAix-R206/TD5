@@ -77,25 +77,6 @@ export function lineNumbers(textarea) {
   };
 }
 
-// ── Exécution de la sélection ───────────────────────────────────────────────
-
-// Partie sélectionnée de la saisie, ou null si rien (ou tout) est sélectionné.
-export function selectedPart(textarea) {
-  const part = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd).trim();
-  return part && part !== textarea.value.trim() ? part : null;
-}
-
-// Le bouton annonce ce qu'il va exécuter (la sélection reste active quand l'éditeur perd le focus).
-export function bindRunLabel(textarea, button) {
-  const update = () => {
-    button.textContent = selectedPart(textarea) ? "Exécuter la sélection ▶" : "Exécuter ▶";
-  };
-  for (const type of ["select", "keyup", "mouseup", "input", "focus"]) textarea.addEventListener(type, update);
-  // Un clic dans l'éditeur ne vide la sélection qu'après « mouseup ».
-  textarea.addEventListener("click", () => setTimeout(update));
-  document.addEventListener("selectionchange", update);
-}
-
 // ── Résultats ───────────────────────────────────────────────────────────────
 
 // ── Énoncés ─────────────────────────────────────────────────────────────────

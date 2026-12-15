@@ -1,7 +1,8 @@
 // editor.js - l'éditeur des pages : réponse d'une question, terrain d'essai, bac à sable.
 // Une zone de saisie transparente au-dessus d'un calque <pre> colorié, avec numéros de ligne,
 // Tab (4 espaces), Ctrl/Cmd + Entrée (exécuter) et, si getSchema est fourni, la complétion.
-// L'appelant garde l'enregistrement (onChange) et l'exécution (onRun).
+// L'appelant garde l'enregistrement (onChange) et l'exécution (onRun) ; il lit le texte par
+// text() et selection(), jamais la zone de saisie elle-même (scripts/test-editor.mjs le vérifie).
 
 import { el, lineNumbers } from "./ui.js";
 import { highlightSQL, highlightAlgebra } from "./highlight.js";
@@ -18,6 +19,16 @@ export function keyAction(key, { ctrl = false, meta = false, shift = false, alt 
   return null;
 }
 
+// Partie de `value` sélectionnée entre start et end, à exécuter seule : null s'il n'y a pas de
+// sélection, si elle ne contient que des blancs ou si elle couvre toute la réponse.
+export function selectionOf(value, start, end) {
+  const part = value.slice(start, end).trim();
+  return part && part !== value.trim() ? part : null;
+}
+
+// Libellé du bouton d'exécution : il annonce ce qui va être exécuté.
+export const runLabel = (part) => (part ? "Exécuter la sélection ▶" : "Exécuter ▶");
+
 // Remplace [start, end) (par défaut la sélection) par text en gardant l'historique
 // d'annulation (Ctrl+Z) : réécrire textarea.value l'effacerait. Seul endroit qui modifie
 // le texte (frappe mise à part) ; déclenche « input », donc changed().
@@ -29,12 +40,14 @@ function insertText(textarea, text, start = textarea.selectionStart, end = texta
   textarea.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
-// createEditor({ mode, text, placeholder, rows, label, getSchema, onChange, onRun })
+// createEditor({ mode, text, placeholder, rows, label, getSchema, onChange, onRun, runButton })
 //   mode : "sql" | "algebra" ; onChange(text) après chaque changement du texte (frappe, Tab,
-//   complétion, setText) ; onRun() sur Ctrl/Cmd + Entrée.
-//   → { node, textarea, setText(text), focus() }
+//   complétion, setText) ; onRun() sur Ctrl/Cmd + Entrée ; runButton : bouton d'exécution dont
+//   l'éditeur tient le libellé à jour (« Exécuter » ou « Exécuter la sélection »).
+//   → { node, text(), selection(), setText(text), focus() }
+//   text() : tout le texte ; selection() : la partie sélectionnée à exécuter seule, ou null.
 export function createEditor({ mode = "sql", text = "", placeholder = "", rows = 4, label = "",
-  getSchema = null, onChange = () => {}, onRun = () => {} } = {}) {
+  getSchema = null, onChange = () => {}, onRun = () => {}, runButton = null } = {}) {
   const attrs = { spellcheck: "false", rows: String(rows), placeholder };
   if (label) attrs["aria-label"] = label;
   const textarea = el("textarea", { class: "q-input", attrs });
@@ -65,9 +78,21 @@ export function createEditor({ mode = "sql", text = "", placeholder = "", rows =
   });
   paint();
 
+  const selection = () => selectionOf(textarea.value, textarea.selectionStart, textarea.selectionEnd);
+  if (runButton) {
+    // La sélection reste active quand l'éditeur perd le focus : le bouton la montre encore.
+    const update = () => { runButton.textContent = runLabel(selection()); };
+    for (const type of ["select", "keyup", "mouseup", "input", "focus"]) textarea.addEventListener(type, update);
+    // Un clic dans l'éditeur ne vide la sélection qu'après « mouseup ».
+    textarea.addEventListener("click", () => setTimeout(update));
+    document.addEventListener("selectionchange", update);
+    update();
+  }
+
   return {
     node: el("div", { class: "q-editor" }, [pre, gutter.node, textarea]),
-    textarea,
+    text: () => textarea.value,
+    selection,
     // Remplace tout le texte (ouverture d'un fichier) en une étape que Ctrl+Z annule :
     // réécrire textarea.value perdrait le texte précédent sans retour possible.
     setText(value) {
