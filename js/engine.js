@@ -21,7 +21,7 @@ let schemaCache = null;
 let oracleScript = null;
 
 // Fonctions de compatibilité Oracle (ORA_*, LIKE sensible à la casse), réenregistrées
-// sur chaque base fraîche. Voir oracle-compat.js (jumeau de scripts/oracle_compat.py).
+// sur chaque base fraîche. Voir oracle-compat.js.
 function registerFunctions(db) {
   registerOracleFunctions(db);
 }

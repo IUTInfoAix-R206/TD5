@@ -1,6 +1,8 @@
 // sql-quantifiers.js - réécrit les comparaisons quantifiées (ALL / ANY / SOME) en
-// équivalents que SQLite comprend. Jumeau de scripts/sql_quantifiers.py (sortie
-// identique, prouvée par scripts/test-sql-quantifiers.mjs).
+// équivalents que SQLite comprend (tests : scripts/test-sql-quantifiers.mjs ; conformité à
+// Oracle : sondes de scripts/oracle-compat-probes.json). Portée : sous-requête mono-colonne
+// (colonne simple nommée) ; `= ALL`, `<> ANY` (rares) et les sous-requêtes à projection
+// complexe sont laissés tels quels.
 //
 //   x >= ALL (S) -> x >= (SELECT CASE WHEN COUNT(*) = 0 THEN -9e999 WHEN COUNT(c) < COUNT(*)
 //                         THEN NULL ELSE MAX(c) END FROM (S))   (sémantique Oracle : vide → vrai,

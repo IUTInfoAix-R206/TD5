@@ -1,18 +1,30 @@
 // oracle-compat.js - couche de compatibilité Oracle → SQLite (navigateur).
 //
-// Les pages web des TD simulent Oracle, SGBD du cours, avec SQLite (sql.js). Ce module
-// est la moitié JavaScript d'un JUMEAU : scripts/oracle_compat.py implémente exactement
-// la même traduction et les mêmes fonctions pour le générateur, qui précalcule les
-// empreintes attendues. Toute modification doit être répercutée des deux côtés ; la
-// parité est prouvée par scripts/test-oracle-compat.mjs, et le comportement attendu est
-// défini par Oracle lui-même (scripts/oracle-compat-probes.json, vérifié par
-// scripts/verify-oracle-parity.py). Voir la docstring de oracle_compat.py pour le détail.
+// Les pages web des TD simulent Oracle, SGBD du cours, avec SQLite (sql.js). Ce module est
+// la seule implémentation de cette traduction (docs/adr/0001-simulation-oracle-en-javascript.md) :
+// la page l'exécute, le générateur aussi (scripts/webtd-run.mjs) pour précalculer les
+// empreintes attendues. Le comportement attendu est défini par Oracle lui-même
+// (scripts/oracle-compat-probes.json, vérifié par scripts/verify-oracle-parity.py) ; tests
+// sans Oracle : scripts/test-oracle-compat.mjs.
 //
-// translateOracle(sql) : ALL/ANY/SOME ; + - / || → ORA_ADD/SUB/DIV/CONCAT ; fonctions
-// Oracle → ORA_<NOM> (arguments optionnels complétés), DECODE → CASE, GREATEST/LEAST →
-// MAX/MIN, EXTRACT ; opérande comparé à une date → ORA_AS_DATE, à un nombre → ORA_AS_NUM ; SYSDATE ; DATE '…' ; '' → NULL ; MINUS → EXCEPT ; OFFSET/FETCH →
-// LIMIT ; NULL en dernier (ASC) / en premier (DESC) dans ORDER BY.
-// setupOracle(db) : fonctions, table DUAL, LIKE sensible à la casse.
+// translateOracle(sql), idempotente, laisse intacts chaînes, identifiants entre guillemets,
+// commentaires et instructions CREATE TABLE / ALTER TABLE (SQLite y interdit les fonctions
+// non déterministes, que sql.js ne sait pas déclarer) :
+//   - comparaisons quantifiées ALL / ANY / SOME (sql-quantifiers.js) ;
+//   - opérateurs binaires + - / || → ORA_ADD, ORA_SUB, ORA_DIV, ORA_CONCAT, en respectant
+//     les priorités (|| > * / % > + -), l'associativité à gauche et le moins unaire ;
+//   - fonctions Oracle → ORA_<NOM>(…) avec arguments optionnels complétés (NVL, NVL2, MOD,
+//     LPAD, RPAD, INITCAP, SUBSTR, INSTR, REGEXP_LIKE, TO_NUMBER, TO_CHAR, TO_DATE,
+//     ADD_MONTHS, MONTHS_BETWEEN, LAST_DAY, TRUNC) ; DECODE → CASE ; GREATEST / LEAST →
+//     MAX / MIN scalaires ; EXTRACT(YEAR FROM d) → ORA_EXTRACT('YEAR', d) ;
+//   - opérande comparé à une date → ORA_AS_DATE, à un nombre → ORA_AS_NUM ;
+//   - SYSDATE → ORA_SYSDATE() ; littéral DATE '…' → '…' ; '' → NULL (Oracle) ;
+//   - MINUS → EXCEPT ; OFFSET n ROWS / FETCH FIRST n ROWS ONLY → LIMIT / OFFSET ;
+//   - ORDER BY : NULL en dernier en ordre croissant, en premier en décroissant (Oracle) ;
+//   - START WITH / CONNECT BY → WITH RECURSIVE (classe Hierarchy).
+// setupOracle(db) : fonctions, table DUAL, LIKE sensible à la casse. Les dates sont
+// stockées en texte ISO 'YYYY-MM-DD' (ou 'YYYY-MM-DD HH:MM:SS') ; le calendrier est
+// calculé en arithmétique entière.
 // oracleHint(sql) : explication pour les constructions Oracle non simulées.
 
 import { rewriteQuantifiers } from "./sql-quantifiers.js";
@@ -778,7 +790,16 @@ export function checkOracle(sql) {
 }
 
 // ── Requêtes hiérarchiques : START WITH / CONNECT BY → WITH RECURSIVE ────────
-// Voir _Hierarchy dans scripts/oracle_compat.py (jumeau) pour le schéma de traduction.
+// Un bloc SELECT hiérarchique (table unique) devient une requête récursive :
+//   WITH RECURSIVE _hN AS (
+//       SELECT a.*, 1 AS LEVEL_, <chemin> AS _path FROM T a WHERE <START WITH>
+//       UNION ALL
+//       SELECT _c.*, _p.LEVEL_ + 1, _p._path || '/' || <id> FROM T _c JOIN _hN _p
+//           ON <CONNECT BY : PRIOR col → _p.col, col → _c.col>
+//           WHERE <ligne absente du chemin : arrêt sur cycle>
+//       ORDER BY _path)                       -- file : parcours en profondeur (Oracle)
+//   SELECT <liste, LEVEL → LEVEL_> FROM _hN a [WHERE …] [ORDER BY …]
+// Le WHERE d'origine s'applique après la construction de la hiérarchie, comme sous Oracle.
 
 const SET_OPS = ["UNION", "INTERSECT", "EXCEPT", "MINUS"];
 

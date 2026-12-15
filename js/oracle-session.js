@@ -1,11 +1,30 @@
 // oracle-session.js - session Oracle simulée sur sql.js : LDD, LMD, transactions,
 // dictionnaire de données.
 //
-// Moitié JavaScript d'un JUMEAU : scripts/oracle_session.py fait exactement la même chose
-// pour le générateur. Toute modification doit être répercutée des deux côtés ; la parité
-// est prouvée par scripts/test-oracle-session.mjs, et le comportement attendu est celui
-// d'Oracle (scripts/verify-oracle-session.py). Voir la docstring du jumeau pour le principe :
-// un catalogue Oracle, d'où le SQLite (tables recréées, déclencheurs) est déduit.
+// Seule implémentation de la session (docs/adr/0001-simulation-oracle-en-javascript.md) :
+// la page l'exécute, le générateur aussi (scripts/session-run.mjs, session-expect.mjs). Le
+// comportement attendu est celui d'Oracle, instruction par instruction
+// (scripts/verify-oracle-session.py) ; tests sans Oracle : scripts/test-oracle-session.mjs.
+//
+// SQLite ne sait ni modifier une contrainte ou un type (selon sa version), ni contrôler les
+// types, ni tenir un dictionnaire. La session garde donc son propre catalogue Oracle
+// (colonnes, types, contraintes nommées, vues) et en déduit le SQLite :
+//   - ALTER TABLE : le catalogue change puis la table est recréée avec ses données ;
+//   - types, NOT NULL, CHECK : déclencheurs (erreurs ORA, arrondi NUMBER(p,s), fonctions
+//     Oracle utilisables dans un CHECK) ;
+//   - PRIMARY KEY, UNIQUE, FOREIGN KEY : contraintes SQLite ;
+//   - vue simple sur une table : modifiable, WITH CHECK OPTION et READ ONLY respectés ;
+//   - User_Tables, User_Tab_Columns, User_Constraints, User_Cons_Columns, User_Objects,
+//     User_Views : tables temporaires recalculées après chaque LDD ;
+//   - un LDD valide la transaction, même s'il échoue ; un LMD ouvre une transaction ;
+//     un bloc BEGIN … END; est annulé en entier à la première erreur.
+// Ce qui n'est pas simulé est refusé avec un message explicite, jamais exécuté autrement.
+//
+// Limite connue : SQLite contrôle l'unicité ligne à ligne, Oracle en fin d'instruction ;
+// « UPDATE T SET cle = cle + 1 » peut donc être refusé (ORA-00001) à tort, et, à travers
+// une vue WITH CHECK OPTION, l'unicité est contrôlée avant la condition de la vue.
+// Limite connue : un nombre rangé sans TO_CHAR dans une colonne de texte prend le format
+// SQLite (« 0.5 », « 1.0 ») et non celui d'Oracle (« .5 », « 1 »).
 //
 //   const session = new Session(SQL);   // SQL : module renvoyé par initSqlJs
 //   session.run(script);                // [{ sql, cols, rows } | { sql, error }]
@@ -135,7 +154,7 @@ function literal(value) {
 const raise = (message) => `SELECT RAISE(ABORT, ${literal(message)})`;
 
 // Lecture séquentielle des jetons d'une instruction.
-class Parser extends Rewriter {
+export class Parser extends Rewriter {
   constructor(sql) {
     super(sql);
     this.k = 0;
@@ -284,7 +303,7 @@ function dataLength(col) {
   return { DATE: 7, TIMESTAMP: 11, CLOB: 4000, BINARY_FLOAT: 4, BINARY_DOUBLE: 8 }[col.type] ?? 22;
 }
 
-function family(col) {
+export function family(col) {
   if (["NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE"].includes(col.type)) return "number";
   if (col.type === "DATE" || col.type === "TIMESTAMP") return "date";
   return "text";
@@ -299,7 +318,7 @@ function column(table, name) {
   return find(table.cols, name) ?? fail(`ORA-00904: "${name.toUpperCase()}": invalid identifier`);
 }
 
-function conditionColumns(table, cond) {
+export function conditionColumns(table, cond) {
   const used = new Rewriter(cond).t
     .filter(([kind]) => kind === "id" || kind === "qid")
     .map(([, text]) => unquote(text).toUpperCase());
@@ -1497,7 +1516,7 @@ export class Session {
       this.tables.map((t) => [t.key, this.rows(`SELECT * FROM ${quote(t.name)} ORDER BY rowid`)]));
   }
 
-  // État noté d'une question LDD/LMD : { OBJET: texte canonique } (voir le jumeau Python).
+  // État noté d'une question LDD/LMD : { OBJET: texte canonique } (voir scripts/session-expect.mjs).
   canonicalState() {
     const today = String(this.rows("SELECT ORA_SYSDATE()")[0][0]).slice(0, 10);
     const rows = (name) => this.rows(`SELECT * FROM ${quote(name)}`)

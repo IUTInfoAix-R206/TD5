@@ -1,15 +1,12 @@
 // canon.js - canonicalisation des résultats SQL et hash SHA-256.
 //
-// Ce fichier est la moitié JavaScript d'un CONTRAT partagé avec Python
-// (scripts/webtd_canon.py). Les deux implémentations doivent produire des
-// hashes bit-à-bit identiques pour un même résultat de requête.
+// Seule implémentation des empreintes : la page les calcule avec ce fichier, et le
+// générateur aussi (scripts/webtd-run.mjs, scripts/session-expect.mjs) pour précalculer
+// celles de questions.json. Dans Node ≥ 18, `crypto.subtle` et `TextEncoder` sont des
+// globales. Le contrat est figé par scripts/test-canon.mjs : le modifier change toutes les
+// empreintes publiées.
 //
-// Il est utilisé tel quel :
-//   - dans le navigateur (module ES importé par app.js) ;
-//   - dans Node ≥ 18 par le vérificateur (scripts/verify-web-td.mjs) -
-//     `crypto.subtle` et `TextEncoder` y sont des globales.
-//
-// Contrat (voir webtd_canon.py - toute modification doit être répercutée) :
+// Contrat :
 //   Séparateurs : US=\x1f (cellules), RS=\x1e (lignes), GS=\x1d (en-tête/corps).
 //   canon_cell :
 //     NULL          -> "\x00N"
