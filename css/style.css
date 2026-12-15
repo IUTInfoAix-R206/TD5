@@ -231,8 +231,9 @@ body {
   padding: .25rem .5rem; border-radius: 5px; cursor: pointer; white-space: nowrap;
 }
 .ac-item:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
-.ac-active { background: var(--accent); color: var(--accent-ink); }
-.ac-active .ac-kind { color: var(--accent-ink); opacity: .8; }
+/* .ac-item.ac-active (0,2,0), après :hover : la ligne active reste lisible sous la souris. */
+.ac-item.ac-active { background: var(--accent); color: var(--accent-ink); }
+.ac-item.ac-active .ac-kind { color: var(--accent-ink); opacity: .8; }
 .ac-label { overflow: hidden; text-overflow: ellipsis; }
 .ac-kind { font-size: .72rem; color: var(--muted); font-family: system-ui, sans-serif; }
 .ac-kind-table, .ac-kind-rel { color: #2f855a; }
