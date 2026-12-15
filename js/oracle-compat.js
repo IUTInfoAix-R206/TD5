@@ -1847,6 +1847,20 @@ export function scalarHeader(name) {
   return name.includes(CTE) ? name.replace(SCALAR_HEAD, "") : name;
 }
 
+// Message d'erreur de SQLite → celui de la requête écrite, sans le nom de l'enveloppe (il peut
+// venir du SQL d'une vue, traduit à sa création). written : texte de l'étudiant ; un nom qu'il y
+// a écrit lui-même (CTE "ora-01427 #1") reste cité.
+// (Limite : si l'étudiant écrit le nom même de l'enveloppe d'une vue qu'il lit, un message venu de
+// cette vue le cite tel quel.)
+const SCALAR_NAME = /\[?(ora-01427_* #\d+)\]?/g;
+export function scalarMessage(message, written = "") {
+  if (!message.includes("ora-01427")) return message;
+  const own = (name) => (written ?? "").toLowerCase().includes(name);
+  const m = /^table (ora-01427_* #\d+) has (\d+) values for 1 columns$/.exec(message);
+  if (m && !own(m[1])) return `sub-select returns ${m[2]} columns - expected 1`;
+  return message.replace(SCALAR_NAME, (all, name) => (own(name) ? all : "subquery"));
+}
+
 // ── En-têtes des colonnes ────────────────────────────────────────────────────
 // SQLite nomme une colonne calculée d'après le texte exécuté, donc traduit (ORA_NVL(a, 0),
 // ORA_ADD(a, 1), LEVEL_). Oracle (relevé sous 23ai avec DBMS_SQL.DESCRIBE_COLUMNS2) la

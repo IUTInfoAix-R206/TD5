@@ -33,7 +33,7 @@
 
 import {
   KEYWORDS, Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
-  scalarHeader, schemaPrefixError,
+  scalarHeader, scalarMessage, schemaPrefixError,
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
 import { canonCell } from "./canon.js";
@@ -641,6 +641,8 @@ export class Session {
   // tout ce qui ne dépend pas du catalogue de la session). statement : instruction d'origine.
   explain(message, statement = null, verb = null, target = null, p = null) {
     if (/^(ORA|SP2|PLS)-/.test(message)) return message;
+    // Appel direct (panneau des objets, LDD) : le message peut nommer l'enveloppe d'une vue.
+    message = scalarMessage(message, statement ?? this.statement ?? "");
     const table = target ? find(this.tables, target) : null;
     let m = /^UNIQUE constraint failed: (.+)$/.exec(message);
     if (m) {

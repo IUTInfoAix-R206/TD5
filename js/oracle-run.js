@@ -7,12 +7,14 @@
 //   3. traduction de la syntaxe Oracle (translateOracle) ;
 //   4. exécution (execute.js, avec ses garde-fous) : résultat de la dernière instruction ;
 //   5. en-têtes d'Oracle, tirés du texte de l'étudiant (oracleHeaders) ;
-//   ou, à l'échec, message d'Oracle expliqué (explainError, ou explain de l'appelant).
+//   ou, à l'échec, message d'Oracle expliqué (explainError, ou explain de l'appelant), à partir
+//      du message de SQLite pour la requête écrite : le nom de l'enveloppe des sous-requêtes
+//      scalaires ([ora-01427 #N]) n'y figure jamais (scalarMessage).
 //
 // La base est prête : setupOracle (fonctions ORA_*, table DUAL) déjà appelé sur elle, ou sur
 // la base dont elle est la copie (registerOracleFunctions suffit alors).
 
-import { checkOracle, translateOracle, oracleHeaders, sqliteColumns } from "./oracle-compat.js";
+import { checkOracle, translateOracle, oracleHeaders, sqliteColumns, scalarMessage } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { executeAll } from "./execute.js";
 
@@ -21,7 +23,7 @@ import { executeAll } from "./execute.js";
 //   prepare  (statement) → SQL à traduire ; ce qu'il lève n'est pas rattrapé (refus propre à
 //            l'appelant, déjà rédigé) ;
 //   columns  colonnes d'une table ou d'une vue pour développer les * (sqliteColumns) ;
-//   explain  (message SQLite) → message d'Oracle expliqué ; défaut : explainError ;
+//   explain  (message SQLite, sans nom interne) → message d'Oracle expliqué ; défaut : explainError ;
 //   map      transformation de chaque cellule (heures seules de la page : hourOnly).
 // Rend { cols, rows, translated } (empty: true si le texte n'a aucune instruction), ou
 // { error } ; une interruption par les garde-fous rend { error, interrupted: true }, son
@@ -42,7 +44,7 @@ export function runOracle(db, statement, {
     return { cols: oracleHeaders(statement, last.cols, columns ?? sqliteColumns(db)), rows: last.rows, translated };
   } catch (e) {
     if (e.interrupted) return { error: e.message, interrupted: true };
-    const message = String(e.message ?? e);
+    const message = scalarMessage(String(e.message ?? e), statement);
     // Schéma relu : les instructions exécutées avant l'erreur ont pu le changer.
     return { error: explain ? explain(message) : explainError(statement, message, () => schemaOf(db)) };
   }
