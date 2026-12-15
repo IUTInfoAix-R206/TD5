@@ -33,7 +33,7 @@
 
 import {
   KEYWORDS, ORACLE_SETUP_SQL, Rewriter, oracleHeaders, sqliteColumns, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
-  scalarHeader,
+  scalarHeader, schemaPrefixError,
 } from "./oracle-compat.js";
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
@@ -211,6 +211,21 @@ export class Parser extends Rewriter {
     }
     this.k++;
     return text;
+  }
+
+  // Nom de la table ou de la vue d'une instruction LDD ; « schéma.nom » est refusé comme par
+  // Oracle (schéma inexistant) : ORA-01918 si l'instruction le crée (created, voir
+  // schemaPrefixError), ORA-00942 sinon ; null sans erreur pour DROP … IF EXISTS (ifExists).
+  objectName(created = false, ifExists = false) {
+    const at = this.k;
+    const name = this.name("ORA-00903: invalid table name");
+    if (this.atOp(".")) {
+      this.k++;
+      this.name("ORA-00903: invalid table name");
+      if (ifExists) return null;
+      fail(schemaPrefixError(this.t[at][1], this.t[at + 2][1], created));
+    }
+    return name;
   }
 
   // Bornes [début, fin] du contenu du groupe parenthésé courant.
@@ -596,7 +611,7 @@ export class Session {
       if (!p.accept("FROM")) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;   // FROM est facultatif sous Oracle
     }
     const named = p.k;
-    const target = p.name("ORA-00903: invalid table name");
+    const target = p.objectName();
     if ((verb === "UPDATE" || verb === "DELETE") && !p.done() && p.t[p.k][0] === "id" &&
         !["SET", "WHERE", "AS", "RETURNING"].includes(p.t[p.k][1].toUpperCase())) {
       // « UPDATE table alias » : SQLite exige AS.
@@ -870,7 +885,7 @@ export class Session {
     } else if ((col && p.peek("REFERENCES")) || (!col && p.accept("FOREIGN", "KEY"))) {
       Object.assign(c, { type: "R", cols: own() });
       p.expect("REFERENCES");
-      c.ref = p.name("ORA-00903: invalid table name").toUpperCase();
+      c.ref = p.objectName().toUpperCase();
       if (p.atOp("(")) c.refcols = p.names().map((x) => x.toUpperCase());
       if (p.accept("ON", "DELETE")) {
         if (p.accept("CASCADE")) c.action = "CASCADE";
@@ -1153,7 +1168,7 @@ export class Session {
 
   createTable(p) {
     const ifMissing = p.accept("IF", "NOT", "EXISTS");
-    const name = p.name("ORA-00903: invalid table name");
+    const name = p.objectName("user");
     if (ifMissing && find(this.tables, name)) return;
     this.checkFreeName(name);
     if (p.peek("AS")) {
@@ -1192,7 +1207,7 @@ export class Session {
   }
 
   alterTable(p) {
-    const table = this.table(p.name("ORA-00903: invalid table name"));
+    const table = this.table(p.objectName());
     const before = clone(table);
     const added = [];
     if (p.accept("ADD")) {
@@ -1309,11 +1324,11 @@ export class Session {
 
   dropTable(p) {
     const ifExists = p.accept("IF", "EXISTS");
-    const name = p.name("ORA-00903: invalid table name");
+    const name = p.objectName(false, ifExists);
     const cascade = p.accept("CASCADE", "CONSTRAINTS");
     p.accept("PURGE");
     p.finish();
-    if (ifExists && !find(this.tables, name)) return;
+    if (ifExists && (name === null || !find(this.tables, name))) return;
     const table = this.table(name);
     const children = this.referencing(table).filter(([t]) => t !== table);
     if (children.length && !cascade) {
@@ -1325,7 +1340,7 @@ export class Session {
   }
 
   truncate(p) {
-    const table = this.table(p.name("ORA-00903: invalid table name"));
+    const table = this.table(p.objectName());
     p.finish();
     if (this.referencing(table).some(([t]) => t !== table)) {
       fail("ORA-02266: unique/primary keys in table referenced by enabled foreign keys");
@@ -1337,7 +1352,7 @@ export class Session {
 
   createView(p, replace) {
     const ifMissing = p.accept("IF", "NOT", "EXISTS");
-    const name = p.name("ORA-00903: invalid table name");
+    const name = p.objectName(ifMissing ? "role" : "user");
     const existing = find(this.views, name);
     if (existing && ifMissing) return;
     if (!(existing && replace)) this.checkFreeName(name);
@@ -1578,10 +1593,10 @@ export class Session {
 
   dropView(p) {
     const ifExists = p.accept("IF", "EXISTS");
-    const name = p.name("ORA-00903: invalid table name");
+    const name = p.objectName(false, ifExists);
     p.accept("CASCADE", "CONSTRAINTS");
     p.finish();
-    const view = find(this.views, name);
+    const view = name === null ? null : find(this.views, name);
     if (!view) {
       if (ifExists) return;
       fail(this.noTable(name));

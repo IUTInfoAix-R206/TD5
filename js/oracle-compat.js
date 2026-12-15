@@ -1097,14 +1097,71 @@ class Checker extends Rewriter {
     return null;
   }
 
+  // Relation préfixée d'un schéma (« S.T ») : la page n'a qu'un schéma, celui de l'étudiant, et
+  // n'en connaît pas le nom. Comme Oracle pour un schéma inexistant : ORA-01918 pour l'objet
+  // que crée un CREATE TABLE / VIEW / INDEX, ORA-00942 avec le nom complet partout ailleurs.
+  schemaPrefix() {
+    this.dropped = new Set();   // jetons du nom d'un DROP … IF EXISTS S.T, hors contrôle de casse
+    const t = this.t;
+    const n = t.length;
+    const up = (m) => (m >= 0 && m < n && t[m][0] === "id" ? t[m][1].toUpperCase() : "");
+    const op = (m, o) => m >= 0 && m < n && t[m][0] === "op" && t[m][1] === o;
+    const isName = (m) => m >= 0 && m < n && (t[m][0] === "id" || t[m][0] === "qid");
+    const CALLS = new Set(["EXTRACT", "TRIM", "SUBSTRING", "OVERLAY", "POSITION", "CAST"]);
+    const ENDS = new Set(["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "UNION",
+      "INTERSECT", "MINUS", "EXCEPT", "SET", "VALUES", "FETCH", "OFFSET", "RETURNING"]);
+    const BEFORE = new Set(["FROM", "JOIN", "INTO", "UPDATE", "DELETE", "TABLE", "VIEW", "REFERENCES", "INDEX", "EXISTS"]);
+    const frames = [];
+    let frame = { call: false, clause: null };
+    let start = 0;
+    for (let m = 0; m < n; m++) {
+      if (op(m, "(")) {
+        frames.push(frame);
+        frame = { call: CALLS.has(up(m - 1)), clause: null };
+        continue;
+      }
+      if (op(m, ")")) { frame = frames.pop() ?? { call: false, clause: null }; continue; }
+      if (op(m, ";")) { start = m + 1; frame = { call: false, clause: null }; continue; }
+      const w = up(m);
+      if (w === "FROM" && !frame.call) frame.clause = "from";
+      else if (w === "ON" && frame.clause === "from") frame.clause = "on";
+      else if (ENDS.has(w)) frame.clause = null;
+      else if (op(m, ",") && frame.clause === "on") frame.clause = "from";
+      if (!isName(m) || !op(m + 1, ".") || !isName(m + 2) || op(m + 3, ".")) continue;
+      const before = up(m - 1);
+      // CREATE [OR REPLACE] [GLOBAL|PRIVATE TEMPORARY | UNIQUE | BITMAP] TABLE|VIEW|INDEX
+      // [IF NOT EXISTS] cible
+      let k = start + (up(start + 1) === "OR" && up(start + 2) === "REPLACE" ? 3 : 1);
+      if (["GLOBAL", "PRIVATE"].includes(up(k)) && up(k + 1) === "TEMPORARY") k += 2;
+      else if (["UNIQUE", "BITMAP"].includes(up(k))) k++;
+      const ifMissing = up(k + 1) === "IF" && up(k + 2) === "NOT" && up(k + 3) === "EXISTS";
+      const creates = up(start) === "CREATE" && m === k + 1 + (ifMissing ? 3 : 0) &&
+        ["TABLE", "VIEW", "INDEX"].includes(up(k));
+      // DROP … IF EXISTS S.T : rien à supprimer, Oracle ne dit rien (voir rewriteDropPrefixed).
+      if (up(start) === "DROP" && before === "EXISTS" && up(m - 2) === "IF") {
+        this.dropped.add(m).add(m + 2);
+        continue;
+      }
+      const relation = (BEFORE.has(before) && !(before === "FROM" && frame.call)) ||
+        (op(m - 1, ",") && frame.clause === "from") ||
+        (before === "ON" && up(start) === "CREATE" && up(k) === "INDEX");
+      // Oracle nomme un « user or role » pour CREATE VIEW IF NOT EXISTS.
+      const created = creates && (ifMissing && up(k) === "VIEW" ? "role" : "user");
+      if (creates || relation) return schemaPrefixError(t[m][1], t[m + 2][1], created);
+    }
+    return null;
+  }
+
   runChecks() {
+    const prefixed = this.schemaPrefix();
+    if (prefixed) return prefixed;
     // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
     // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).
     let names = null;
     const unknown = [];
     for (let m = 0; m < this.t.length; m++) {
       const [kind, text] = this.t[m];
-      if (kind === "qid" && text.startsWith('"') && text.length >= 2) {
+      if (kind === "qid" && text.startsWith('"') && text.length >= 2 && !this.dropped.has(m)) {
         const inner = text.slice(1, -1);
         if (inner !== inner.toUpperCase()) {
           if (names === null) names = this.quotedNames();
@@ -1138,6 +1195,19 @@ class Checker extends Rewriter {
     }
     return null;
   }
+}
+
+// Erreur d'Oracle pour un objet préfixé d'un schéma inexistant (schema, name : texte des
+// jetons, entre guillemets ou non) ; created : l'objet est celui que crée l'instruction
+// ("role" : message de CREATE VIEW IF NOT EXISTS).
+export function schemaPrefixError(schema, name, created) {
+  const norm = (s) => (s.startsWith('"') ? s.slice(1, -1) : s.toUpperCase());
+  const hint = " - le préfixe de schéma n'est pas simulé : les tables du TD sont dans votre propre " +
+    "schéma, nommez-les sans préfixe";
+  if (created === "role") return `ORA-01917: user or role '${norm(schema)}' does not exist${hint}`;
+  return created
+    ? `ORA-01918: user '${norm(schema)}' does not exist${hint}`
+    : `ORA-00942: table or view "${norm(schema)}"."${norm(name)}" does not exist${hint}`;
 }
 
 // Message d'erreur Oracle (ORA-… + explication) si la requête serait refusée par Oracle
@@ -1403,7 +1473,35 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteHierarchical(rewriteQuantifiers(rewriteScalarSubqueries(
-    rewriteQueryMembers(sql)))));
+    rewriteQueryMembers(rewriteDropPrefixed(sql))))));
+}
+
+// DROP TABLE|VIEW IF EXISTS S.T : la page n'a pas d'autre schéma, Oracle ne fait rien.
+// L'instruction (avec CASCADE CONSTRAINTS, et PURGE pour une table) devient une instruction
+// sans effet ni résultat : aucun DROP n'atteint SQLite, où main.T supprimerait T (main est son
+// schéma) et "S.T" un objet ainsi nommé ; en dernière position, comme un DROP, rien ne
+// s'affiche. Une suite invalide est laissée telle quelle : SQLite la refuse.
+const NO_OP = 'SAVEPOINT "ora-noop"; RELEASE "ora-noop"';
+function rewriteDropPrefixed(sql) {
+  const r = new Rewriter(sql);
+  const t = r.t;
+  const up = (m) => (m < t.length && t[m][0] === "id" ? t[m][1].toUpperCase() : "");
+  const isName = (m) => m < t.length && (t[m][0] === "id" || t[m][0] === "qid");
+  let out = "";
+  let last = 0;
+  for (let m = 0; m < t.length; m++) {
+    if (up(m) !== "DROP" || !(m === 0 || r.isOp(m - 1, ";")) || !["TABLE", "VIEW"].includes(up(m + 1)) ||
+        up(m + 2) !== "IF" || up(m + 3) !== "EXISTS" || !isName(m + 4) || !r.isOp(m + 5, ".") ||
+        !isName(m + 6)) continue;
+    let e = m + 7;
+    if (up(e) === "CASCADE" && up(e + 1) === "CONSTRAINTS") e += 2;
+    if (up(m + 1) === "TABLE" && up(e) === "PURGE") e++;
+    if (e < t.length && !r.isOp(e, ";")) continue;
+    out += sql.slice(last, t[m][2]) + NO_OP;
+    last = t[e - 1][3];
+    m = e - 1;
+  }
+  return out + sql.slice(last);
 }
 
 // ── Sous-requêtes scalaires : ORA-01427 ──────────────────────────────────────
