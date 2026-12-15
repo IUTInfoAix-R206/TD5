@@ -1365,12 +1365,16 @@ export class Session {
       remove(this.views, existing);
     }
 
-    const simple = this.simpleSelect(p.sub(start, end));
-    let source = body;
+    // Parenthèses superflues autour de la requête (AS (SELECT …)) : la vue s'analyse comme
+    // sans elles (colonnes d'origine, vue modifiable) ; son texte reste celui écrit.
+    let [a, b] = [start, end];
+    while (p.isOp(a, "(") && p.matchParen(a, b) === b - 1) { a++; b--; }
+    const simple = this.simpleSelect(p.sub(a, b));
+    let source = p.text(a, b);
     if (simple?.star) {
       // Oracle fige la liste des colonnes d'un SELECT * à la création de la vue.
       const listed = simple.table.cols.map((c) => quote(c.name)).join(", ");
-      source = `SELECT ${listed} ${p.text(simple.from, end)}`;
+      source = `SELECT ${listed} ${p.text(simple.from, b)}`;
     }
     const listing = aliases.length ? ` (${aliases.map(quote).join(", ")})` : "";
     this.sql(`CREATE VIEW ${quote(name)}${listing} AS ${translateOracle(source)}`);
@@ -1392,7 +1396,7 @@ export class Session {
     }
 
     const bases = simple && simple.cols.length === names.length ? simple.cols : null;
-    const origins = this.selectOrigins(p.sub(start, end), names.length);
+    const origins = this.selectOrigins(p.sub(a, b), names.length);
     const cols = names.map((colName, i) => {
       const value = rows.length ? rows[0][i] : null;
       const origin = bases ? [simple.table, bases[i]] : origins[i];

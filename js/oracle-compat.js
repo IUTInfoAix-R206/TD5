@@ -127,6 +127,16 @@ export class Rewriter {
     return this.src.slice(this.t[a][3], this.t[b][2]);
   }
 
+  // Parenthèse ouvrante qui correspond à la fermante k.
+  openOf(k) {
+    let depth = 0;
+    for (let m = k; m >= 0; m--) {
+      if (this.isOp(m, ")")) depth++;
+      else if (this.isOp(m, "(") && --depth === 0) return m;
+    }
+    return null;
+  }
+
   matchParen(k, j) {
     let depth = 0;
     for (let m = k; m < j; m++) {
@@ -1155,11 +1165,14 @@ export function rewriteHierarchical(sql) {
   return sql;
 }
 
-// ── Requêtes entre parenthèses autour d'une opération ensembliste ────────────
+// ── Requêtes entre parenthèses (membres ensemblistes, EXISTS, INSERT, CREATE … AS) ──
 // Oracle accepte un membre entre parenthèses (SELECT a FROM t UNION ALL (SELECT a FROM u),
-// (SELECT …) MINUS (SELECT …)) et une instruction entière entre parenthèses ; SQLite les
-// refuse. Passe préalable, avant les quantificateurs et la hiérarchie qui doivent voir des
-// membres normaux : les parenthèses sont retirées quand le membre est un SELECT simple ;
+// (SELECT …) MINUS (SELECT …)), une instruction entière entre parenthèses et une requête
+// entre parenthèses superflues là où il en attend une : EXISTS ((SELECT …)), WITH w AS
+// ((SELECT …)), INSERT INTO t
+// [(colonnes)] (SELECT …), CREATE VIEW v [(colonnes)] AS (SELECT …), de même CREATE TABLE ;
+// SQLite les refuse. Passe préalable, avant les quantificateurs et la hiérarchie qui doivent
+// voir des membres normaux : les parenthèses sont retirées quand le membre est un SELECT simple ;
 // s'il porte un ORDER BY, un FETCH, une opération ensembliste ou un WITH, il devient
 // SELECT * FROM (…), ce qui garde son regroupement (t MINUS (u MINUS v)) et sa limite ; un
 // membre hiérarchique (CONNECT BY) aussi : sans parenthèses, la traduction en WITH RECURSIVE
@@ -1171,8 +1184,24 @@ class QueryMembers extends Rewriter {
     return this.isOp(k, "(") && this.startsQuery(k + 1);
   }
 
+  // Source d'un INSERT INTO t [(colonnes)] ou d'un CREATE VIEW|TABLE v [(colonnes)] AS,
+  // en k. Une définition de WITH (w AS (SELECT …)) n'en est pas une.
+  isSource(k) {
+    const as = k > 0 && this.isWord(k - 1, "AS");
+    let p = as ? k - 1 : k;
+    if (p > 0 && this.isOp(p - 1, ")")) p = this.openOf(p - 1) ?? 0;
+    let n = p - 1;
+    if (n < 0 || !["id", "qid"].includes(this.t[n][0])) return false;
+    if (n > 1 && this.isOp(n - 1, ".")) n -= 2;
+    if (n < 1) return false;
+    return as ? this.isWord(n - 1, "VIEW", "TABLE")
+      : this.isWord(n - 1, "INTO") && n > 1 && this.isWord(n - 2, "INSERT");
+  }
+
   // « ( » en k ouvrant un membre : après UNION [ALL], INTERSECT, MINUS, EXCEPT ; avant l'un
-  // d'eux en tête d'instruction ou juste après « ( » ; ou instruction entière. Une
+  // d'eux en tête d'instruction ou juste après « ( » ; instruction entière ; parenthèses
+  // superflues sous EXISTS, dans une définition de WITH, ou autour de la source d'un INSERT
+  // ou d'un CREATE … AS. Une
   // sous-requête (IN (SELECT …) UNION …, IN ((SELECT …), 2)) n'en est pas un.
   // Renvoie [a, b, m, simple] : contenu [a, b) sans parenthèses superflues, « ) » en m.
   member(k, j) {
@@ -1183,7 +1212,11 @@ class QueryMembers extends Rewriter {
     const afterSetOp = k > 0 && (this.isWord(k - 1, ...SET_OPS) ||
       (k > 1 && this.isWord(k - 1, "ALL") && this.isWord(k - 2, "UNION")));
     const beforeSetOp = (statement || this.isOp(k - 1, "(")) && this.isWord(m + 1, ...SET_OPS);
-    if (!(statement || afterSetOp || beforeSetOp)) return null;
+    // EXISTS ((SELECT …)) ; WITH w AS ((SELECT …)) : AS ( n'ouvre qu'une définition de WITH,
+    // la source d'un CREATE … AS ((…)) étant déjà traitée comme membre.
+    const doubled = k > 1 && this.isOp(k - 1, "(") && this.isWord(k - 2, "EXISTS", "AS") &&
+      this.isOp(m + 1, ")");
+    if (!(statement || afterSetOp || beforeSetOp || doubled || this.isSource(k))) return null;
     let a = k + 1, b = m;
     while (this.isOp(a, "(") && this.matchParen(a, b) === b - 1) { a++; b--; }
     let simple = this.isWord(a, "SELECT"), depth = 0;
@@ -1312,16 +1345,6 @@ class Scalar extends Rewriter {
                !this.isWord(this.matchParen(m + 1, from) + 1, "OVER")) return true;
     }
     return false;
-  }
-
-  // Parenthèse ouvrante qui correspond à la fermante k.
-  openOf(k) {
-    let depth = 0;
-    for (let m = k; m >= 0; m--) {
-      if (this.isOp(m, ")")) depth++;
-      else if (this.isOp(m, "(") && --depth === 0) return m;
-    }
-    return null;
   }
 
   // (a, b) : liste de valeurs entre parenthèses (virgule au premier niveau), ni appel de fonction,
