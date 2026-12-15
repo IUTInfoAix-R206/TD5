@@ -152,6 +152,12 @@ a:hover { color: var(--accent-dark); }
   overflow-wrap: break-word;
   word-break: normal;
   tab-size: 4;
+  /* Pas de ligatures : avec une police qui en a (Cascadia Code, Fira Code, choisies sous
+     Windows), « (*) » ou « <> » formeraient une ligature dans le textarea mais pas dans le
+     calque colorié, découpé en <span> : un caractère pouvait y devenir invisible.
+     Déclaré ici car le style par défaut du textarea (raccourci font) n'hérite pas. */
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
   /* Réserve la gouttière d'ascenseur des deux côtés pour que la largeur de texte
      reste identique que la barre de défilement soit affichée ou non (sinon le
      retour à la ligne du calque colorié diverge de celui du textarea). */
