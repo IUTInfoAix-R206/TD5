@@ -717,6 +717,26 @@ function caretCoords(textarea, position) {
 // Touches qui déplacent le curseur sans écrire : la liste se ferme (Haut/Bas la parcourent).
 const MOVE_KEYS = new Set(["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
 
+// Ce que fait une touche pour la complétion, testable sans DOM :
+//   "open" (Ctrl/Cmd+Espace, liste fermée : ouvrir, la touche est prise) ;
+//   "next" / "prev" (parcourir la liste) ; "accept" (insérer la proposition active, sauf si la
+//   liste est périmée : la touche garde alors son effet) ; "dismiss" (Échap : fermer, la touche
+//   est prise) ; "close" (fermer, la touche garde son effet : déplacement, Ctrl+Entrée, Maj+Tab…) ;
+//   null (rien : la liste suit la frappe par l'événement « input »).
+export function completionKey(key, { open = false, ctrl = false, meta = false, shift = false, alt = false, code = "" } = {}) {
+  if (!open) return (ctrl || meta) && (key === " " || code === "Space") ? "open" : null;
+  if (MOVE_KEYS.has(key)) return "close";
+  switch (key) {
+    case "ArrowDown": return "next";
+    case "ArrowUp": return "prev";
+    case "Enter": return ctrl || meta ? "close" : "accept"; // Ctrl+Entrée : exécuter
+    // Maj+Tab sort du champ, Ctrl/Alt+Tab change d'onglet ou de fenêtre : pas d'acceptation.
+    case "Tab": return shift || ctrl || meta || alt ? "close" : "accept";
+    case "Escape": return "dismiss";
+    default: return null;
+  }
+}
+
 // attachAutocomplete(textarea, { getMode, getSchema, apply })
 //   apply({ start, end, text }) : l'éditeur remplace [start, end) par text (en gardant Ctrl+Z) ;
 //   la complétion lit la zone de saisie mais n'y écrit jamais.
@@ -802,27 +822,19 @@ export function attachAutocomplete(textarea, opts) {
     return true;
   }
 
+  // Vrai si la complétion a pris la touche (l'éditeur ne doit plus rien en faire).
   function handleKeydown(e) {
-    if (!isOpen()) {
-      if ((e.ctrlKey || e.metaKey) && (e.key === " " || e.code === "Space")) {
-        e.preventDefault(); update(true); return true;
-      }
-      return false;
-    }
-    if (MOVE_KEYS.has(e.key)) { close(); return false; }
-    switch (e.key) {
-      case "ArrowDown": e.preventDefault(); active = (active + 1) % items.length; render(); return true;
-      case "ArrowUp": e.preventDefault(); active = (active - 1 + items.length) % items.length; render(); return true;
-      case "Enter":
-        if (e.ctrlKey || e.metaKey) { close(); return false; } // Ctrl+Entrée : exécuter
-        if (!accept(active)) return false; // liste périmée : Entrée passe à la ligne
+    const action = completionKey(e.key, { open: isOpen(), ctrl: e.ctrlKey, meta: e.metaKey,
+      shift: e.shiftKey, alt: e.altKey, code: e.code });
+    switch (action) {
+      case "open": e.preventDefault(); update(true); return true;
+      case "next": e.preventDefault(); active = (active + 1) % items.length; render(); return true;
+      case "prev": e.preventDefault(); active = (active - 1 + items.length) % items.length; render(); return true;
+      case "accept":
+        if (!accept(active)) return false; // liste périmée : Entrée passe à la ligne, Tab indente
         e.preventDefault(); return true;
-      case "Tab":
-        // Maj+Tab sort du champ, Ctrl/Alt+Tab change d'onglet ou de fenêtre : pas d'acceptation.
-        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) { close(); return false; }
-        if (!accept(active)) return false; // liste périmée : Tab indente
-        e.preventDefault(); return true;
-      case "Escape": e.preventDefault(); close(); return true;
+      case "dismiss": e.preventDefault(); close(); return true;
+      case "close": close(); return false;
       default: return false;
     }
   }
