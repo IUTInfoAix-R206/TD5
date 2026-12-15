@@ -745,27 +745,75 @@ class Checker extends Rewriter {
     return null;
   }
 
-  quotedAliases() {
-    const defs = new Set();
-    this.t.forEach(([kind, text], m) => {
-      if (kind === "qid" && text.startsWith('"') && m > 0 && (this.isWord(m - 1, "AS") ||
-          ((["qid", "num", "str"].includes(this.t[m - 1][0]) || this.isOp(m - 1, ")") ||
-            (this.t[m - 1][0] === "id" && !KEYWORDS.has(this.t[m - 1][1].toUpperCase()))) &&
-           (this.isOp(m + 1, ",") || this.isWord(m + 1, "FROM") || m + 1 === this.t.length)))) {
-        defs.add(text);
+  // Rôle de chaque nom entre guillemets : « rel » (relation : sous-requête du WITH, table ou
+  // alias de table) ou « col » (colonne ou alias de colonne). Un nom suivi d'un point qualifie
+  // une colonne ; dans une clause FROM, il nomme une relation ; ailleurs, une colonne.
+  // defs : noms que la requête définit elle-même, valides avec leur casse exacte dans ce rôle.
+  quotedNames() {
+    const n = this.t.length;
+    const quoted = (m) => m < n && this.t[m][0] === "qid" && this.t[m][1].startsWith('"');
+    // Fin d'une expression ou d'une table : un nom qui la suit directement en est l'alias.
+    const operandEnd = (m) => ["qid", "num", "str"].includes(this.t[m][0]) || this.isOp(m, ")") ||
+      this.isWord(m, "END") || (this.t[m][0] === "id" && !KEYWORDS.has(this.t[m][1].toUpperCase()));
+    // Ce qui peut suivre un alias : séparateur, fin de bloc ou mot-clé (FROM, WHERE, JOIN, ORDER…).
+    const afterAlias = (m) => m >= n || this.isOp(m, ",") || this.isOp(m, ")") ||
+      this.isOp(m, ";") || (this.t[m][0] === "id" && KEYWORDS.has(this.t[m][1].toUpperCase()));
+    const role = new Array(n).fill("col");
+    const defs = { rel: new Set(), col: new Set() };
+    // Clause courante à chaque niveau de parenthèses : FROM/JOIN ouvrent une liste de relations,
+    // que reprend une virgule après la condition d'une jointure (ON, USING). Les arguments
+    // d'une fonction (FROM de EXTRACT, TRIM) n'ouvrent jamais de clause.
+    const clause = ["other"];
+    const top = () => clause[clause.length - 1];
+    const set = (c) => { if (top() !== "call") clause[clause.length - 1] = c; };
+    for (let m = 0; m < n; m++) {
+      if (this.isOp(m, "(")) {
+        const call = m > 0 && this.t[m - 1][0] === "id" && !KEYWORDS.has(this.t[m - 1][1].toUpperCase());
+        clause.push(call ? "call" : "other");
+        continue;
       }
-    });
-    return defs;
+      if (this.isOp(m, ")")) { if (clause.length > 1) clause.pop(); continue; }
+      if (this.isWord(m, "FROM", "JOIN")) { set("from"); continue; }
+      if (this.isWord(m, "ON", "USING")) { set("join"); continue; }
+      if (this.isOp(m, ",") && top() === "join") { set("from"); continue; }
+      if (this.isWord(m, "SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT",
+        "START", "UNION", "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "SET", "VALUES")) {
+        set("other");
+        continue;
+      }
+      if (!quoted(m)) continue;
+      const inFrom = top() === "from";
+      if (this.isOp(m + 1, ".") || inFrom) role[m] = "rel";
+      if (m > 0 && (this.isWord(m - 1, "AS") || (operandEnd(m - 1) && afterAlias(m + 1)))) {
+        defs[inFrom ? "rel" : "col"].add(this.t[m][1]);
+      }
+    }
+    // WITH nom [("col", …)] AS ( … ) ; les sous-requêtes suivantes après une virgule.
+    for (let m = 1; m < n; m++) {
+      if (!(this.isWord(m - 1, "WITH") || this.isOp(m - 1, ",")) ||
+          !["id", "qid"].includes(this.t[m][0])) continue;
+      let k = m + 1;
+      const cols = [];
+      if (this.isOp(k, "(")) {
+        for (k++; k < n && !this.isOp(k, ")"); k++) if (quoted(k)) cols.push(k);
+        k++;
+      }
+      if (!(this.isWord(k, "AS") && this.isOp(k + 1, "("))) continue;
+      if (quoted(m)) { role[m] = "rel"; defs.rel.add(this.t[m][1]); }
+      cols.forEach((c) => { role[c] = "col"; defs.col.add(this.t[c][1]); });
+    }
+    return { role, defs };
   }
 
   runChecks() {
-    let defs = null;
-    for (const [kind, text] of this.t) {
+    let names = null;
+    for (let m = 0; m < this.t.length; m++) {
+      const [kind, text] = this.t[m];
       if (kind === "qid" && text.startsWith('"') && text.length >= 2) {
         const inner = text.slice(1, -1);
         if (inner !== inner.toUpperCase()) {
-          if (defs === null) defs = this.quotedAliases();
-          if (!defs.has(text)) {
+          if (names === null) names = this.quotedNames();
+          if (!names.defs[names.role[m]].has(text)) {
             return `ORA-00904: ${text}: invalid identifier - entre guillemets doubles, un identifiant ` +
               "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
           }
