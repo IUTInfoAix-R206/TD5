@@ -4,7 +4,8 @@
 // et des mots-clés SQL / opérateurs d'algèbre. Contextuelle :
 //   - SQL : seule compte l'instruction du curseur (entre deux « ; ») ; à son début ->
 //           SELECT puis les démarreurs du LDD/LMD (INSERT, UPDATE, CREATE…) ; après FROM/JOIN
-//           -> tables ; « alias. » ou « table. » -> colonnes de cette table ;
+//           -> tables ; « alias. » ou « table. » -> colonnes de cette table ; une fois une
+//           clause remplie -> aussi la suivante (FROM, GROUP/ORDER BY, HAVING, MINUS, FETCH) ;
 //           ailleurs -> colonnes puis tables puis mots-clés.
 //   - Algèbre : après « := » ou « = » d'affectation -> opérateurs ; opérandes (avant « / »)
 //               -> relations ; après « / » -> attributs de l'opérande, à chaque élément d'une
@@ -29,7 +30,7 @@ const SQL_FUNCTIONS = ["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESCE",
 // ici pour enchaîner). Évite de noyer la liste des tables sous tous les mots-clés.
 const SQL_TABLE_EXPECTING = ["FROM", "JOIN", ","];
 const SQL_AFTER_TABLE = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS",
-  "NATURAL", "ON", "WHERE", "GROUP", "ORDER", "HAVING"];
+  "NATURAL", "ON", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "MINUS"];
 // Mots-clés utiles en POSITION D'EXPRESSION (SELECT, WHERE...) : modificateurs et
 // opérateurs, mais PAS les démarreurs de clause (SELECT/FROM/WHERE/GROUP...).
 const SQL_EXPR_KW = ["DISTINCT", "AS", "AND", "OR", "NOT", "IN", "EXISTS", "IS", "NULL",
@@ -44,6 +45,18 @@ const SQL_FUNCS_SET = new Set(SQL_FUNCTIONS);
 const SQL_STATEMENT_START = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP",
   "ALTER", "COMMIT", "ROLLBACK"];
 const SQL_SET_OPS = ["UNION", "INTERSECT", "EXCEPT", "MINUS", "ALL"]; // ALL : UNION ALL
+// Clause suivante, proposée APRÈS les candidats du contexte (colonnes d'abord) : une fois la
+// liste du SELECT, une condition complète ou une liste GROUP BY / ORDER BY écrite.
+// Opérateurs ensemblistes d'Oracle : MINUS (pas EXCEPT, refusé par les versions du cours).
+const SQL_SET_KW = ["UNION", "INTERSECT", "MINUS"];
+const SQL_NEXT_CLAUSE = {
+  SELECT: ["FROM"],
+  WHERE: ["GROUP", "ORDER", ...SQL_SET_KW],
+  ON: ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "WHERE", "GROUP", "ORDER", ...SQL_SET_KW],
+  HAVING: ["ORDER", ...SQL_SET_KW],
+  "GROUP BY": ["HAVING", "ORDER", ...SQL_SET_KW],
+  "ORDER BY": ["FETCH"],
+};
 // Mot suivant imposé par la TÊTE de l'instruction (LDD/LMD), espaces normalisés. Seulement en
 // tête : « ON DELETE » d'une contrainte ou « ALTER TABLE T DROP » n'attendent pas FROM / TABLE.
 const SQL_NEXT_KW = { INSERT: ["INTO"], DELETE: ["FROM"], CREATE: ["TABLE", "VIEW", "OR"],
@@ -245,6 +258,8 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
   if (new RegExp("^\\s*CREATE\\s+(?:OR\\s+REPLACE\\s+)?VIEW\\s+" + IDENT + "\\s+AS\\s+$", "i").test(beforeCur)) {
     return kws(["SELECT"]);
   }
+  // GROUP / ORDER : BY suit forcément.
+  if (pt === "GROUP" || pt === "ORDER") return kws(["BY"]);
   if (ctx === "FROM" || ctx === "JOIN") {
     // Après FROM/JOIN/virgule -> une table ; après un nom de table -> mots-clés de jointure.
     if (SQL_TABLE_EXPECTING.includes(pt) || pt === "(") return [...upTables(schema), ...subquery];
@@ -262,7 +277,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
     // Après une valeur, ou une parenthèse fermante non-fonction (fin de IN(...) / sous-requête
     // / sous-condition) -> connecteurs logiques AND/OR.
     if (pt === "'" || pt === "NULL" || /^[0-9]/.test(pt) || pt === ")") {
-      return SQL_CONNECTORS.map((x) => ({ label: x, kind: "kw" }));
+      return kws([...SQL_CONNECTORS, ...SQL_NEXT_CLAUSE[ctx]]); // AND/OR ou clause suivante
     }
     // Sinon (début, après opérateur/AND/OR...) -> opérande : colonnes + fonctions.
     return [...scopedCols(), ...SQL_FUNCTIONS.map((x) => ({ label: x, kind: "kw" })), ...subquery];
@@ -270,12 +285,19 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
 
   // GROUP BY / ORDER BY : colonnes + fonctions + ASC/DESC (pas DISTINCT/AS/connecteurs).
   if (ctx === "BY") {
-    const kw = [...SQL_FUNCTIONS, "ASC", "DESC"].map((x) => ({ label: x, kind: "kw" }));
+    const by = /\b(GROUP|ORDER)\s+BY\b(?![\s\S]*\b(?:GROUP|ORDER)\s+BY\b)/i.exec(scopeText(beforeCur, beforeCur.length));
+    const next = by ? SQL_NEXT_CLAUSE[by[1].toUpperCase() + " BY"] : [];
+    const kw = [...SQL_FUNCTIONS, "ASC", "DESC", ...next].map((x) => ({ label: x, kind: "kw" }));
     return [...scopedCols(), ...kw];
   }
 
-  // SELECT et autres positions d'expression : colonnes + fonctions + mots-clés d'expression.
-  const kw = [...SQL_FUNCTIONS, ...SQL_EXPR_KW].map((x) => ({ label: x, kind: "kw" }));
+  // SELECT et autres positions d'expression : colonnes + fonctions + mots-clés d'expression
+  // (+ FROM dans la liste du SELECT).
+  // FROM seulement une fois la liste commencée (pas juste après SELECT, DISTINCT, AS ou « , »).
+  const listStarted = pt === "*" || pt === ")" || pt === "'"
+    || (/^[A-Z0-9_]/.test(pt) && !["SELECT", "DISTINCT", "ALL", "AS"].includes(pt));
+  const kw = [...SQL_FUNCTIONS, ...SQL_EXPR_KW, ...(ctx === "SELECT" && listStarted ? SQL_NEXT_CLAUSE.SELECT : [])]
+    .map((x) => ({ label: x, kind: "kw" }));
   return [...scopedCols(), ...kw, ...subquery];
 }
 
