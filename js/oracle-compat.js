@@ -797,7 +797,11 @@ class Checker extends Rewriter {
     // Blocs : 0 = la requête entière ; une parenthèse suivie de SELECT ou WITH en ouvre un, de
     // même qu'une parenthèse autour d'une opération ensembliste dont la 1re branche est
     // entre parenthèses (« IN ((SELECT …) UNION (SELECT …)) »). Seule la 1re branche d'une
-    // opération ensembliste nomme les colonnes (afterSet : une branche suivante a commencé).
+    // opération ensembliste nomme les colonnes (afterSet : une branche suivante a commencé ;
+    // remis à zéro par le « ; » qui termine une instruction).
+    // Une « branche » expose ses colonnes au bloc parent : 1re branche entre parenthèses d'une
+    // opération ensembliste, instruction entière entre parenthèses (« (SELECT …) ORDER BY … »),
+    // ou seul contenu d'une autre parenthèse (« ((SELECT …)) »).
     const newBlock = (parent, kind) =>
       ({ parent, kind, col: new Set(), rel: new Set(), exported: new Set(), afterSet: false });
     const blocks = [newBlock(-1, "top")];
@@ -813,8 +817,9 @@ class Checker extends Rewriter {
       if (this.isOp(m, "(")) {
         if (this.isWord(m + 1, "SELECT", "WITH") || (this.isOp(m + 1, "(") && this.isWord(m + 2, "SELECT"))) {
           const close = match[m];
-          const kind = cteBody.has(m) ? "cte" : top().clause === "from" ? "derived"
-            : (!setOpBefore(m) && close >= 0 && this.isWord(close + 1, ...SET_OPS)) ? "branch" : "sub";
+          const branch = !setOpBefore(m) && (m === 0 || this.isOp(m - 1, ";") ||
+            (close >= 0 && (this.isWord(close + 1, ...SET_OPS) || (this.isOp(m - 1, "(") && this.isOp(close + 1, ")")))));
+          const kind = cteBody.has(m) ? "cte" : top().clause === "from" ? "derived" : branch ? "branch" : "sub";
           blocks.push(newBlock(top().block, kind));
           frames.push({ clause: "other", block: blocks.length - 1 });
         } else {
@@ -824,6 +829,7 @@ class Checker extends Rewriter {
         continue;
       }
       if (this.isOp(m, ")")) { if (frames.length > 1) frames.pop(); continue; }
+      if (this.isOp(m, ";") && frames.length === 1) { blocks[0].afterSet = false; continue; }
       if (this.isWord(m, "FROM", "JOIN")) { set("from"); continue; }
       if (this.isWord(m, "ON", "USING")) { set("join"); continue; }
       if (this.isOp(m, ",") && top().clause === "join") { set("from"); continue; }
