@@ -689,7 +689,17 @@ export class Session {
   invalidView(message, text) {
     const m = /no such table: (?:main\.|temp\.)?(\S+)/.exec(message);
     if (!m) return null;
-    const named = (name, where) => new RegExp(`(^|[^A-Za-z0-9_$#])${name.replace(/[$]/g, "\\$&")}([^A-Za-z0-9_$#]|$)`, "i").test(where);
+    // Noms lus parmi les identifiants (jetons id, qid) : jamais dans une chaîne ou un commentaire.
+    const ids = new Map();
+    const idsOf = (where) => {
+      if (!ids.has(where)) {
+        ids.set(where, new Set(new Rewriter(where).t
+          .filter(([kind]) => kind === "id" || kind === "qid")
+          .map(([kind, tok]) => (kind === "qid" ? tok.slice(1, -1).replace(/""/g, '"') : tok).toUpperCase())));
+      }
+      return ids.get(where);
+    };
+    const named = (name, where) => idsOf(where).has(name.replace(/^\[|\]$/g, "").toUpperCase());
     if (named(m[1], text)) return null;
     const reads = (view, seen = new Set()) => {
       if (seen.has(view)) return false;
@@ -720,7 +730,10 @@ export class Session {
         if (kind === "view") {
           // Une vue peut être sans fin (récursive) ou très longue, et COUNT(*) ne produit qu'une
           // ligne : il échapperait aux garde-fous d'execute.js. On lit au plus limit + 1 lignes ;
-          // count vaut null quand il y en a davantage (total inconnu).
+          // count vaut null quand il y en a davantage (total inconnu). LIMIT ne protège que les
+          // vues qui ne trient ni n'agrègent : sous un ORDER BY, un GROUP BY ou un agrégat, SQLite
+          // lit tout avant la première ligne, et une vue sans fin n'est arrêtée qu'avec
+          // l'exécutant (interruptible.js), comme toute requête qui ne rend pas la main.
           const rows = this.rows(`SELECT * FROM ${quote(obj.name)} LIMIT ${Number(limit) + 1}`);
           return rows.length > limit ? { ...info, count: null, rows: rows.slice(0, limit) } : { ...info, count: rows.length, rows };
         }
