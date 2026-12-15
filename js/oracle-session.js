@@ -35,6 +35,7 @@ import {
   ORACLE_SETUP_SQL, Rewriter, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
 } from "./oracle-compat.js";
 import { canonCell } from "./canon.js";
+import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 
 const NOT_SIMULATED = "non simulé : ";
 
@@ -384,6 +385,7 @@ export class Session {
   // Exécute une instruction : { sql, cols, rows } ou { sql, error }.
   execute(statement) {
     const out = { sql: statement };
+    this.statement = statement;   // pour explain, appelé aussi par les LDD
     try {
       const result = this.dispatch(statement);
       if (result) [out.cols, out.rows] = result;
@@ -557,7 +559,7 @@ export class Session {
 
   query(statement) {
     const error = checkOracle(statement);
-    if (error) fail(error);
+    if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
     const tokens = new Rewriter(statement);
     let depth = 0;
     for (let m = 0; m < tokens.t.length; m++) {
@@ -576,13 +578,13 @@ export class Session {
     try {
       return this.sql(translateOracle(sql));
     } catch (e) {
-      return fail(this.explain(e.message));
+      return fail(this.explain(e.message, statement));
     }
   }
 
   dml(statement) {
     const error = checkOracle(statement);
-    if (error) fail(error);
+    if (error) fail(explainStrict(statement, error, () => schemaOf(this.db)));
     const p = new Parser(statement);
     const verb = p.t[0][1].toUpperCase();
     let sql = statement;
@@ -604,35 +606,37 @@ export class Session {
       fail("ORA-01031: insufficient privileges - le dictionnaire ne se modifie pas");
     }
     if (!find(this.tables, target) && !find(this.views, target)) {
-      fail(`ORA-00942: table or view "${target.toUpperCase()}" does not exist`);
+      fail(this.noTable(target));
     }
     this.begin();
     try {
       this.sql(translateOracle(sql));
     } catch (e) {
-      fail(this.explain(e.message, verb, target, p));
+      fail(this.explain(e.message, statement, verb, target, p));
     }
     return null;
   }
 
-  // Message SQLite → erreur Oracle.
-  explain(message, verb = null, target = null, p = null) {
+  // Message SQLite → erreur Oracle, avec une explication en français (error-explain.js pour
+  // tout ce qui ne dépend pas du catalogue de la session). statement : instruction d'origine.
+  explain(message, statement = null, verb = null, target = null, p = null) {
     if (/^(ORA|SP2|PLS)-/.test(message)) return message;
+    const table = target ? find(this.tables, target) : null;
     let m = /^UNIQUE constraint failed: (.+)$/.exec(message);
     if (m) {
       const parts = m[1].split(",").map((x) => x.trim().split("."));
-      const table = find(this.tables, parts[0][0]);
-      const keys = sortedKey(parts.map((x) => x[x.length - 1].toUpperCase()));
-      for (const c of table ? table.cons : []) {
-        if ((c.type === "P" || c.type === "U") && sortedKey(c.cols) === keys) {
-          return `ORA-00001: unique constraint (${c.key}) violated`;
-        }
-      }
-      return "ORA-00001: unique constraint violated";
+      const owner = find(this.tables, parts[0][0]);
+      const cols = parts.map((x) => x[x.length - 1].toUpperCase());
+      const keys = sortedKey(cols);
+      const constraint = (owner ? owner.cons : [])
+        .find((c) => (c.type === "P" || c.type === "U") && sortedKey(c.cols) === keys);
+      const what = constraint?.type === "U" ? "UNIQUE" : "de clé primaire";
+      return `ORA-00001: unique constraint${constraint ? ` (${constraint.key})` : ""} violated - ` +
+        `une ligne de ${owner ? owner.key : parts[0][0].toUpperCase()} a déjà cette valeur de ` +
+        `(${cols.join(", ")}) : une contrainte ${what} n'admet pas de doublon.`;
     }
     if (message.includes("FOREIGN KEY constraint failed")) {
       let parent = verb === "DELETE";
-      const table = target ? find(this.tables, target) : null;
       if (verb === "UPDATE" && table) {
         const referenced = this.referencing(table).flatMap(([, c]) => c.refcols);
         const list = p.t.slice(p.k).map(([, text]) => text.toUpperCase());
@@ -640,28 +644,48 @@ export class Session {
         const changed = where >= 0 ? list.slice(0, where) : list;
         parent = referenced.some((k) => changed.includes(k));
       }
-      return parent
-        ? "ORA-02292: integrity constraint violated - child record found"
-        : "ORA-02291: integrity constraint violated - parent key not found";
+      if (parent) {
+        const children = table ? this.referencing(table).map(([t, c]) => `${t.key} (${c.cols.join(", ")})`) : [];
+        return "ORA-02292: integrity constraint violated - child record found - " +
+          (children.length ? `des lignes de ${[...new Set(children)].join(" ou de ")} référencent` : "des lignes référencent") +
+          " encore cette ligne : supprimez-les ou modifiez-les d'abord (ou déclarez la clé étrangère ON DELETE CASCADE).";
+      }
+      const keys = table ? table.cons.filter((c) => c.type === "R").map((c) => `${c.cols.join(", ")} → ${c.ref}`) : [];
+      return "ORA-02291: integrity constraint violated - parent key not found - " +
+        (keys.length === 1 ? `la valeur de la clé étrangère ${keys[0]} ne correspond à aucune ligne de ` +
+          `${table.cons.find((c) => c.type === "R").ref}`
+          : keys.length ? `l'une des clés étrangères (${keys.join(" ; ")}) désigne une ligne absente`
+            : "la clé étrangère désigne une ligne absente") +
+        " : insérez d'abord la ligne référencée.";
     }
-    m = /no such table: (?:main\.|temp\.)?(\S+)/.exec(message);
-    if (m) return `ORA-00942: table or view "${m[1].toUpperCase()}" does not exist`;
-    m = /no such column: (\S+)/.exec(message) || /has no column named (\S+)/.exec(message);
-    if (m) return `ORA-00904: "${m[1].replace(/^[[\]]+|[[\]]+$/g, "").toUpperCase()}": invalid identifier`;
-    if (message.includes("ambiguous column name")) return "ORA-00918: column ambiguously defined";
     m = /has ([0-9]+) columns but ([0-9]+) values/.exec(message) ||
       /^([0-9]+) values for ([0-9]+) columns/.exec(message);
     if (m) {
       const [first, second] = [Number(m[1]), Number(m[2])];
       const [values, cols] = message.includes("values for") ? [first, second] : [second, first];
-      return values > cols ? "ORA-00913: too many values" : "ORA-00947: not enough values";
+      const head = values > cols ? "ORA-00913: too many values" : "ORA-00947: not enough values";
+      if (message.includes("values for")) {
+        return `${head} - la liste de colonnes en nomme ${cols} et VALUES fournit ${values} valeur(s) : ` +
+          "il en faut autant, dans le même ordre.";
+      }
+      const names = table ? table.cols.map((c) => c.key) : [];
+      const what = `${head} - ${table ? table.key : "la table"} a ${cols} colonnes` +
+        (names.length ? ` (${names.join(", ")})` : "") + ` et VALUES fournit ${values} valeur(s) : `;
+      if (values > cols) return `${what}une valeur par colonne, pas davantage.`;
+      return `${what}donnez une valeur par colonne, dans l'ordre, ou nommez les colonnes remplies, ` +
+        `INSERT INTO ${table ? table.key : "T"} (${names.slice(0, values || 1).join(", ") || "…"}) VALUES (…).`;
     }
     if (message.includes("because it is a view")) {
       const view = target ? find(this.views, target) : null;
       if (verb === "INSERT" && view?.virtual) return "ORA-01733: virtual column not allowed here";
       return "ORA-01732: data manipulation operation not legal on this view";
     }
-    return message;
+    return explainError(statement ?? this.statement ?? null, message, () => schemaOf(this.db));
+  }
+
+  // ORA-00942, avec le nom le plus proche parmi les tables et vues de la session.
+  noTable(name) {
+    return explainError(null, `no such table: ${name}`, () => schemaOf(this.db));
   }
 
   // ── LDD : validation implicite, atomicité ──────────────────────────────────
@@ -692,7 +716,7 @@ export class Session {
   }
 
   table(name) {
-    return find(this.tables, name) ?? fail(`ORA-00942: table or view "${name.toUpperCase()}" does not exist`);
+    return find(this.tables, name) ?? fail(this.noTable(name));
   }
 
   checkFreeName(name) {
@@ -904,18 +928,22 @@ export class Session {
         const kind = col.type;
         const value = `NEW.${c}`;
         if (family(col) === "number") {
-          body.push(`${raise("ORA-01722: invalid number")} WHERE typeof(${value}) = 'text'`);
+          body.push(`${raise(`ORA-01722: invalid number - la colonne ${col.key} est numérique : ` +
+            "la valeur doit être un nombre, pas un texte")} WHERE typeof(${value}) = 'text'`);
           if (kind === "NUMBER" && col.scale !== null) {
             const rounded = `ORA_ROUND(${c}, ${col.scale})`;
             body.push(`UPDATE ${name} SET ${c} = ${rounded} WHERE ${self} AND ${c} <> ${rounded}`);
           }
           if (kind === "NUMBER" && col.precision !== null) {
-            const message = raise("ORA-01438: value larger than specified precision allowed for this column");
+            const message = raise("ORA-01438: value larger than specified precision allowed for this column - " +
+              `la colonne ${col.key} est ${kind}(${col.precision}${col.scale ? `, ${col.scale}` : ""}) : ` +
+              `au plus ${col.precision - col.scale} chiffre(s) avant la virgule`);
             body.push(`${message} WHERE EXISTS (SELECT 1 FROM ${name} WHERE ${self}` +
               ` AND abs(${c}) >= 1e${col.precision - col.scale})`);
           }
         } else if (family(col) === "date") {
-          body.push(`${raise("ORA-01861: literal does not match format string")} WHERE ${value} IS NOT NULL AND NOT` +
+          body.push(`${raise(`ORA-01861: literal does not match format string - la colonne ${col.key} est ` +
+            "de type DATE : écrivez TO_DATE('texte', 'format') ou DATE 'AAAA-MM-JJ'")} WHERE ${value} IS NOT NULL AND NOT` +
             ` (${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')`);
         } else if (col.size !== null) {
           const length = kind.startsWith("N") ? `length(${value})` : `length(CAST(${value} AS BLOB))`;
@@ -935,19 +963,23 @@ export class Session {
       for (const key of required) {
         const where = `("${table.key}"."${key}")`;
         const message = event === "INSERT"
-          ? `ORA-01400: cannot insert NULL into ${where}`
-          : `ORA-01407: cannot update ${where} to NULL`;
+          ? `ORA-01400: cannot insert NULL into ${where} - la colonne ${key} est obligatoire ` +
+            "(NOT NULL ou clé primaire) : donnez-lui une valeur, ou nommez les colonnes de l'INSERT"
+          : `ORA-01407: cannot update ${where} to NULL - la colonne ${key} est obligatoire ` +
+            "(NOT NULL ou clé primaire)";
         body.push(`${raise(message)} WHERE NEW.${quote(key)} IS NULL`);
       }
       for (const c of table.cons) {
         if (c.type === "C" && !c.notnull) {
-          body.push(`${raise(`ORA-02290: check constraint (${c.key}) violated`)} WHERE EXISTS` +
+          body.push(`${raise(`ORA-02290: check constraint (${c.key}) violated - la ligne ne vérifie ` +
+            `pas la condition CHECK (${c.cond})`)} WHERE EXISTS` +
             ` (SELECT 1 FROM ${name} WHERE ${self} AND NOT (${translateOracle(c.cond)}))`);
         } else if (c.type === "U" && c.cols.length > 1) {
           // Oracle : (A, NULL) deux fois viole l'unicité ; SQLite l'accepte.
           const same = c.cols.map((k) => `${quote(k)} IS NEW.${quote(k)}`).join(" AND ");
           const some = c.cols.map((k) => `NEW.${quote(k)} IS NOT NULL`).join(" OR ");
-          body.push(`${raise(`ORA-00001: unique constraint (${c.key}) violated`)} WHERE (${some}) AND EXISTS` +
+          body.push(`${raise(`ORA-00001: unique constraint (${c.key}) violated - une ligne de ${table.key} ` +
+            `a déjà ces valeurs de (${c.cols.join(", ")}) : une contrainte UNIQUE n'admet pas de doublon`)} WHERE (${some}) AND EXISTS` +
             ` (SELECT 1 FROM ${name} WHERE rowid <> NEW.rowid AND ${same})`);
         }
       }
@@ -1440,7 +1472,7 @@ export class Session {
     const view = find(this.views, name);
     if (!view) {
       if (ifExists) return;
-      fail(`ORA-00942: table or view "${name.toUpperCase()}" does not exist`);
+      fail(this.noTable(name));
     }
     this.sql(`DROP VIEW ${quote(view.name)}`);
     remove(this.views, view);

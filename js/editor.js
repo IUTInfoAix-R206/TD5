@@ -68,7 +68,14 @@ export function createEditor({ mode = "sql", text = "", placeholder = "", rows =
   return {
     node: el("div", { class: "q-editor" }, [pre, gutter.node, textarea]),
     textarea,
-    setText(value) { textarea.value = value; changed(); textarea.focus(); },
+    // Remplace tout le texte (ouverture d'un fichier) en une étape que Ctrl+Z annule :
+    // réécrire textarea.value perdrait le texte précédent sans retour possible.
+    setText(value) {
+      insertText(textarea, value, 0, textarea.value.length); // « input » → changed()
+      // Secours : un navigateur qui n'insère pas une chaîne vide par execCommand.
+      if (textarea.value !== value) { textarea.value = value; changed(); }
+      if (completion) completion.close(); // un fichier fini en plein mot n'ouvre pas la liste
+    },
     focus() { textarea.focus(); },
   };
 }

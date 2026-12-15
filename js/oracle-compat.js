@@ -25,7 +25,6 @@
 // setupOracle(db) : fonctions, table DUAL, LIKE sensible à la casse. Les dates sont
 // stockées en texte ISO 'YYYY-MM-DD' (ou 'YYYY-MM-DD HH:MM:SS') ; le calendrier est
 // calculé en arithmétique entière.
-// oracleHint(sql) : explication pour les constructions Oracle non simulées.
 
 import { rewriteQuantifiers } from "./sql-quantifiers.js";
 
@@ -1767,41 +1766,4 @@ export function registerOracleFunctions(db) {
 export function setupOracle(db) {
   registerOracleFunctions(db);
   db.run(ORACLE_SETUP_SQL);
-}
-
-// ── Explication des constructions Oracle non simulées ────────────────────────
-
-const HINTS = [
-  [/\bROWNUM\b/i, "ROWNUM n'est pas simulé : utilisez FETCH FIRST n ROWS ONLY (après ORDER BY)."],
-  [/\(\s*\+\s*\)/, "La jointure externe (+) n'est pas simulée : utilisez LEFT JOIN … ON …."],
-  [/\b(CONNECT\s+BY|START\s+WITH|PRIOR)\b/i,
-    "Cette forme de requête hiérarchique n'est pas simulée (simulée : une seule table dans le FROM, " +
-    "PRIOR dans CONNECT BY, sans ORDER SIBLINGS BY) : sinon, utilisez une requête récursive WITH."],
-  [/\b(USER|ALL|DBA)_(TABLES|TAB_COLUMNS|CONSTRAINTS|CONS_COLUMNS|OBJECTS|VIEWS|INDEXES)\b/i,
-    "Les vues du dictionnaire de données Oracle ne sont pas simulées : exécutez cette requête sous Oracle."],
-];
-
-// Explication complémentaire à afficher avec une erreur SQL (message SQLite facultatif),
-// ou null.
-export function oracleHint(sql, message = "") {
-  if (/FOREIGN KEY constraint failed/i.test(message)) {
-    return "ORA-02291 / ORA-02292 : contrainte d'intégrité référentielle violée (clé étrangère " +
-      "vers une ligne absente, ou suppression d'une ligne encore référencée).";
-  }
-  const fn = /no such function: (\w+)/i.exec(message);
-  if (fn) {
-    const name = fn[1].toUpperCase();
-    if (name in FUNCTIONS || ["DECODE", "GREATEST", "LEAST", "EXTRACT"].includes(name)) {
-      return `ORA-00909: invalid number of arguments - nombre ou forme d'arguments incorrect pour ${name}.`;
-    }
-  }
-  const col = /no such column: (\S+)/i.exec(message);
-  if (col && sql.includes(`"${col[1]}"`)) {
-    return `Les chaînes s'écrivent entre apostrophes ('${col[1]}') : entre guillemets doubles, ` +
-      `"${col[1]}" désigne une colonne.`;
-  }
-  // Ignore le contenu des chaînes et des commentaires.
-  const code = sql.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
-  for (const [re, msg] of HINTS) if (re.test(code)) return msg;
-  return null;
 }

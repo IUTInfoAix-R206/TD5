@@ -11,8 +11,9 @@
 // `initSqlJs` (vendor/sqljs/sql-wasm.js) en global.
 
 import {
-  translateOracle, checkOracle, registerOracleFunctions, ORACLE_SETUP_SQL, oracleHint, hourOnly,
+  translateOracle, checkOracle, registerOracleFunctions, ORACLE_SETUP_SQL, hourOnly,
 } from "./oracle-compat.js";
+import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { runSessionAnswer } from "./session-grade.js";
 
 let SQL = null;
@@ -74,7 +75,14 @@ export function runQuery(sql, mode = "sql") {
   const oracle = mode !== "algebra";
   // Contrôles stricts : refuse ce qu'Oracle refuserait (GROUP BY, alias AS, guillemets…).
   const strict = oracle ? checkOracle(sql) : null;
-  if (strict) return { error: strict };
+  if (strict) {
+    const db = new SQL.Database(snapshot);
+    try {
+      return { error: explainStrict(sql, strict, () => schemaOf(db)) };
+    } finally {
+      db.close();
+    }
+  }
   const original = sql;
   const db = new SQL.Database(snapshot);
   registerFunctions(db);
@@ -105,10 +113,9 @@ export function runQuery(sql, mode = "sql") {
     if (!sawStatement) return { cols: [], rows: [], empty: true };
     return { cols, rows };
   } catch (e) {
-    // Construction Oracle non simulée : ajoute une explication au message SQLite.
+    // Message d'Oracle et explication en français (error-explain.js).
     const message = String(e.message || e);
-    const hint = oracle ? oracleHint(original, message) : null;
-    return { error: message + (hint ? " - " + hint : "") };
+    return { error: oracle ? explainError(original, message, () => schemaOf(db)) : message };
   } finally {
     db.close();
   }
