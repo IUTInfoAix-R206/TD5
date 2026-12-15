@@ -129,7 +129,21 @@ export function makeEvaluator({ engine, mode = "sql", catalog = null }) {
     return { result: await engine.runQuery(sql, mode) };
   }
 
-  return { evaluate, execute };
+  // Terrain d'essai : exécute un texte quelconque, sans question ni note, sur une base neuve
+  // (comme une réponse). L'algèbre est compilée ici, dans l'exécutant, comme pour une réponse.
+  // → { result, sql } : result = { cols, rows } | { error } ; sql = SQL compilé (algèbre) ou null.
+  async function tryRun(text) {
+    if (mode !== "algebra") return { result: await engine.runQuery(text, "sql"), sql: null };
+    let sql;
+    try {
+      sql = compileAlgebra(text, catalog).sql;
+    } catch (e) {
+      return { result: { error: String(e && e.message || e) }, sql: null };
+    }
+    return { result: await engine.runQuery(sql, "algebra"), sql };
+  }
+
+  return { evaluate, execute, tryRun };
 }
 
 // Verdict d'une réponse qui n'a pas pu s'exécuter (moteur en chargement, exécutant arrêté) :

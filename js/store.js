@@ -10,6 +10,8 @@ const SCHEMA_VERSION = "v1";
 
 export function makeStore(tdId) {
   const key = `webtd:${tdId}:${SCHEMA_VERSION}`;
+  // Brouillon du terrain d'essai : texte seul, hors de la feuille enregistrée (export).
+  const draftKey = `webtd:${tdId}:playground`;
 
   function load() {
     try {
@@ -34,11 +36,20 @@ export function makeStore(tdId) {
     }
   }
 
+  // « Tout effacer » : les réponses et le brouillon du terrain d'essai.
   function clear() {
-    try { localStorage.removeItem(key); } catch { /* ignore */ }
+    try { localStorage.removeItem(key); localStorage.removeItem(draftKey); } catch { /* ignore */ }
   }
 
-  return { key, load, save, clear };
+  function loadDraft() {
+    try { return localStorage.getItem(draftKey) || ""; } catch { return ""; }
+  }
+
+  function saveDraft(text) {
+    try { localStorage.setItem(draftKey, text); } catch { /* ignore */ }
+  }
+
+  return { key, load, save, clear, loadDraft, saveDraft };
 }
 
 // Remplace les caractères typographiques non tapables au clavier par leur

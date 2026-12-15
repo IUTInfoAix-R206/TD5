@@ -1,17 +1,15 @@
 // app.js - interface du TP SQL en ligne.
 
-import { initEngine, runQuery, getSchema, evaluate, execute } from "./engine-client.js";
+import { initEngine, getSchema, evaluate, execute, tryRun } from "./engine-client.js";
 import { makeSheet } from "./sheet.js";
 import { natureOf } from "./nature.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
-import { compileAlgebra, AlgebraError } from "./algebra.js";
 import { createEditor } from "./editor.js";
 import { el, debounce, renderTable, renderSteps, zoomButtons, barTitle, statementNode } from "./ui.js";
 
 let questions = null;
 let store = null;
 let mode = "sql";       // "sql" | "algebra"
-let catalog = null;     // schéma des tables (mode algèbre)
 // Option enseignant (masquée aux étudiants) : ?sql dans l'URL affiche, en mode
 // algèbre, le SQL compilé depuis la saisie de l'étudiant (jamais la correction).
 let showSql = false;
@@ -86,8 +84,7 @@ function renderHeader(root, page) {
   const resetBtn = el("button", { class: "btn btn-danger", text: "Tout effacer" });
   resetBtn.addEventListener("click", () => {
     if (!confirm("Effacer toutes vos réponses enregistrées dans ce navigateur ?")) return;
-    store.clear();
-    try { localStorage.removeItem(`webtd:${questions.tdId}:playground`); } catch { /* ignore */ }
+    store.clear(); // réponses et brouillon du terrain d'essai
     state = { answers: {}, name: "" };
     location.reload();
   });
@@ -211,37 +208,42 @@ function renderHowItWorks(root) {
     ? "Testez n'importe quelle expression : le résultat s'affiche, sans jugement de correction."
     : "Testez n'importe quelle requête : le résultat s'affiche, sans jugement de correction." }));
 
-  const pgKey = `webtd:${questions.tdId}:playground`;
-  const savePg = debounce((text) => { try { localStorage.setItem(pgKey, text); } catch { /* ignore */ } }, 400);
-  let saved = "";
-  try { saved = localStorage.getItem(pgKey) || ""; } catch { /* ignore */ }
+  // Brouillon gardé par store.js (effacé par « Tout effacer », absent de la feuille enregistrée).
+  const savePg = debounce((text) => store.saveDraft(text), 400);
   const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   const pg = createEditor({
-    mode, text: saved, rows: 5, getSchema, onChange: savePg, onRun: () => runPg(), runButton: runBtn,
+    mode, text: store.loadDraft(), rows: 5, getSchema, onChange: savePg, onRun: () => runPg(), runButton: runBtn,
     placeholder: isAlg ? "Écrivez une expression algébrique à tester…" : "Écrivez une requête SQL à tester…",
   });
   const resultEl = el("div", { class: "q-result" });
+  // Encart enseignant « SQL généré » (?sql en mode algèbre), comme sur une question.
+  const sqlPre = showSql ? el("pre", { class: "sql-generated-pre" }) : null;
 
+  // Exécuté dans l'exécutant, sans note, sur une base neuve ; l'algèbre y est compilée
+  // (evaluator.tryRun), comme une réponse.
   let pgRunning = false;
   async function runPg() {
     if (pgRunning) return;
     const input = pg.selection() || pg.text().trim();
+    // L'encart ne montre que le SQL de l'exécution en cours (rien en cas d'erreur,
+    // de chargement ou d'interruption : le résultat le dit).
+    if (sqlPre) sqlPre.textContent = "";
     if (!input) { resultEl.replaceChildren(); return; }
-    let sql = input;
-    if (isAlg) {
-      try { sql = compileAlgebra(input, catalog).sql; }
-      catch (e) { resultEl.replaceChildren(el("div", { class: "sql-error", text: String(e && e.message || e) })); return; }
-    }
     pgRunning = true;
-    try { resultEl.replaceChildren(renderTable(await waiting(resultEl, runQuery(sql, mode)))); }
-    catch (e) { resultEl.replaceChildren(el("div", { class: "sql-error", text: String(e && e.message || e) })); }
-    finally { pgRunning = false; }
+    try {
+      const { result, sql } = await waiting(resultEl, tryRun(input));
+      resultEl.replaceChildren(renderTable(result));
+      if (sqlPre) sqlPre.textContent = sql ?? "";
+    } catch (e) {
+      resultEl.replaceChildren(el("div", { class: "sql-error", text: String(e && e.message || e) }));
+    } finally { pgRunning = false; }
   }
 
   runBtn.addEventListener("click", runPg);
   body.appendChild(pg.node);
   body.appendChild(el("div", { class: "q-actions" }, [runBtn, el("span", { class: "run-hint", text: "Ctrl/Cmd + Entrée" })]));
   body.appendChild(resultEl);
+  if (sqlPre) body.appendChild(el("details", { class: "sql-generated" }, [el("summary", { text: "SQL généré (enseignant)" }), sqlPre]));
 
   details.appendChild(body);
   root.appendChild(details);
@@ -513,7 +515,6 @@ async function main() {
   }
   mode = questions.mode || "sql";
   document.title = [questions.tdLabel, questions.title].filter(Boolean).join(" - ") || document.title;
-  catalog = (questions.database && questions.database.catalog) || null;
   showSql = mode === "algebra" && new URLSearchParams(location.search).has("sql");
   store = makeStore(questions.tdId);
   state = store.load();

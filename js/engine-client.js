@@ -1,6 +1,6 @@
 // engine-client.js - côté page : mêmes fonctions que engine.js, mais asynchrones et exécutées
 // à part (interruptible.js). Une requête trop longue renvoie { error, interrupted: true }.
-// evaluate / execute : l'évaluateur (evaluator.js), exécuté et noté dans l'exécutant.
+// evaluate / execute / tryRun : l'évaluateur (evaluator.js), exécuté (et noté) dans l'exécutant.
 
 import { interruptible, interruptedMessage } from "./interruptible.js";
 import { failedRun, failedPart } from "./evaluator.js";
@@ -46,6 +46,13 @@ export async function execute(question, part, prereqs) {
   if (!reply) return failedPart(question, interruptedMessage(limit), true);
   if (reply.error) throw new Error(reply.error);
   return reply.result;
+}
+// Terrain d'essai : exécute un texte sans le noter (algèbre compilée dans l'exécutant).
+// → { result, sql } (voir evaluator.js).
+export async function tryRun(text) {
+  if (!schema) return { result: LOADING, sql: null };
+  const reply = await runner.call({ type: "try", args: [text] });
+  return reply ? reply.result : { result: { error: interruptedMessage(limit), interrupted: true }, sql: null };
 }
 export const runSession = (...args) => ask("session", args);
 export const getSchema = () => schema ?? NO_SCHEMA;

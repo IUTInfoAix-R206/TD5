@@ -11,6 +11,7 @@ export function serve(SQL) {
     if (type === "query") return { result: runQuery(...args) };
     if (type === "session") return { result: runSession(...args) };
     if (type === "evaluate") return { result: await evaluator.evaluate(...args) };
+    if (type === "try") return { result: await evaluator.tryRun(...args) };
     if (type === "execute") {
       try {
         return { result: await evaluator.execute(...args) };
