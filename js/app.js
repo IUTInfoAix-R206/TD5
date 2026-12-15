@@ -2,6 +2,7 @@
 
 import { initEngine, runQuery, getSchema, evaluate, execute } from "./engine-client.js";
 import { makeSheet } from "./sheet.js";
+import { natureOf } from "./nature.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { highlightSQL, highlightAlgebra } from "./highlight.js";
 import { compileAlgebra, AlgebraError } from "./algebra.js";
@@ -363,11 +364,11 @@ function renderQuestion(container, question) {
 
   card.appendChild(statementNode(question.statement));
   if (question.expectedLabel) {
-    const what = question.session ? "Pour vérifier : " : "Attendu : ";
+    const what = natureOf(question) === "session" ? "Pour vérifier : " : "Attendu : ";
     card.appendChild(el("p", { class: "q-expected", text: what + question.expectedLabel }));
   }
   let lockEl = null;
-  if (question.session) {
+  if (natureOf(question) === "session") {
     const requires = question.session.requires;
     card.appendChild(el("p", { class: "q-start", text: requires.length
       ? `Part de l'état de la base obtenu après ${requires.length > 1 ? "vos réponses" : "votre réponse"} à ${questionList(requires)}.`
@@ -575,7 +576,7 @@ async function main() {
   store = makeStore(questions.tdId);
   state = store.load();
   const graded = questions.sections.flatMap((s) => s.items)
-    .filter((i) => i.type === "question" && !(i.expectedCols === null && !i.session));
+    .filter((i) => i.type === "question" && natureOf(i) !== "cours");
   sheet = makeSheet({ questions: graded, answers: state.answers, evaluate,
     execute, save: () => store.save(state) });
 
@@ -594,7 +595,7 @@ async function main() {
       if (item.type === "instruction") main.appendChild(el("p", { class: "instruction", text: item.text }));
       else if (item.type === "text") main.appendChild(el("p", { class: "free-text", text: item.text }));
       else if (item.type === "question") {
-        if (item.expectedCols === null && !item.session) { renderTheory(main, item); }   // question de cours
+        if (natureOf(item) === "cours") renderTheory(main, item);
         else renderQuestion(main, item);
       }
     }

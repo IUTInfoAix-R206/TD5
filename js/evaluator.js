@@ -18,6 +18,7 @@
 import { compileAlgebra } from "./algebra.js";
 import { hashResult } from "./canon.js";
 import { gradeSession, lastResult } from "./session-grade.js";
+import { natureOf } from "./nature.js";
 
 // Permutations de 0..n-1, sauf l'identité.
 function permutations(n) {
@@ -103,7 +104,7 @@ export function makeEvaluator({ engine, mode = "sql", catalog = null }) {
   }
 
   async function evaluate(question, input, prereqs = []) {
-    if (question.session) return evaluateSession(question, input, prereqs);
+    if (natureOf(question) === "session") return evaluateSession(question, input, prereqs);
     let sql = input;
     if (mode === "algebra") {
       try {
@@ -119,7 +120,7 @@ export function makeEvaluator({ engine, mode = "sql", catalog = null }) {
   }
 
   async function execute(question, part, prereqs = []) {
-    if (question.session) {
+    if (natureOf(question) === "session") {
       const r = await engine.runSession(prereqs, part, [], "result");
       if (r.error) throw new Error(r.error);
       return { steps: r.steps };
@@ -135,13 +136,13 @@ export function makeEvaluator({ engine, mode = "sql", catalog = null }) {
 // même forme qu'un échec rapporté par le moteur.
 export function failedRun(question, message, interrupted = false) {
   const state = interrupted ? "interrompue" : "erreur";
-  if (question.session) return { state, detail: { compileError: message } };
+  if (natureOf(question) === "session") return { state, detail: { compileError: message } };
   const result = interrupted ? { error: message, interrupted: true } : { error: message };
   return { state, detail: { result, g: { kind: "error", message }, sql: null } };
 }
 
 // Même chose pour une sélection exécutée seule.
 export function failedPart(question, message, interrupted = false) {
-  if (question.session) throw new Error(message);
+  if (natureOf(question) === "session") throw new Error(message);
   return { result: interrupted ? { error: message, interrupted: true } : { error: message } };
 }

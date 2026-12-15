@@ -15,6 +15,8 @@
 // "erreur", "interrompue", "verrouillée". Abonnement : (id, verdict, cause), cause parmi
 // "exécution" (demandée), "réévaluation" (chargement, prérequis modifié), "verrou".
 
+import { natureOf } from "./nature.js";
+
 export function makeSheet({ questions, answers = {}, evaluate, execute, save = () => {}, saveDelay = 400 }) {
   const byId = new Map(questions.map((q) => [q.id, q]));
   const verdicts = new Map();      // id -> verdict ; absent = sans verdict
@@ -32,7 +34,7 @@ export function makeSheet({ questions, answers = {}, evaluate, execute, save = (
     return done;
   }
 
-  const requires = (q) => q.session?.requires ?? [];
+  const requires = (q) => (natureOf(q) === "session" ? q.session.requires : []);
   const prereqAnswers = (q) => requires(q).map((id) => answers[id] || "");
   const text = (id) => (answers[id] || "").trim();
 

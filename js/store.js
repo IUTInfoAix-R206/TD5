@@ -4,6 +4,8 @@
 // serveur. La clé inclut l'identifiant du TD et une version de schéma (v1) : ne la
 // changer que si le sens des identifiants de questions change.
 
+import { natureOf } from "./nature.js";
+
 const SCHEMA_VERSION = "v1";
 
 export function makeStore(tdId) {
@@ -72,9 +74,7 @@ export function buildExport(questions, state) {
       const stmt = keyboardSafe((item.statement || "").replace(/\s+/g, " ").trim());
       lines.push(`-- Q${item.num} - ${stmt}`);
       const answer = (state.answers[item.id] || "").trim();
-      // Question de cours : aucun résultat attendu et pas de notation sur l'état de la base
-      // (une question LDD/LMD a aussi expectedCols null, mais une session : on garde sa réponse).
-      if (item.expectedCols === null && !item.session) {
+      if (natureOf(item) === "cours") {
         lines.push(THEORY);
       } else if (answer) {
         // Le « ; » termine une instruction SQL ; il n'existe pas dans la notation algébrique.
