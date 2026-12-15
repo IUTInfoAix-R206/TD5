@@ -19,6 +19,9 @@
 //     MAX / MIN scalaires ; EXTRACT(YEAR FROM d) → ORA_EXTRACT('YEAR', d) ;
 //   - opérande comparé à une date → ORA_AS_DATE, à un nombre → ORA_AS_NUM ;
 //   - SYSDATE → ORA_SYSDATE() ; littéral DATE '…' → '…' ; '' → NULL (Oracle) ;
+//   - requête entre parenthèses en tête d'instruction ou autour d'une opération ensembliste
+//     ((SELECT …) UNION (SELECT …)) : parenthèses retirées, ou SELECT * FROM (…) si le membre
+//     a son propre ORDER BY / FETCH, une opération ensembliste ou un WITH ;
 //   - MINUS → EXCEPT ; OFFSET n ROWS / FETCH FIRST n ROWS ONLY → LIMIT / OFFSET ;
 //   - ORDER BY : NULL en dernier en ordre croissant, en premier en décroissant (Oracle) ;
 //   - START WITH / CONNECT BY → WITH RECURSIVE (classe Hierarchy).
@@ -55,6 +58,7 @@ export const KEYWORDS = new Set(`
 const HOUR_LITERAL = /^'\s*[0-9]{1,2}\s*(?:[:hH]\s*[0-9]{0,2}(?::[0-9]{0,2})?)?\s*'$/;
 const COMPARISONS = ["=", "<>", "!=", "<", "<=", ">", ">="];
 const LEVELS = [["||"], ["*", "/", "%"], ["+", "-"]];
+const SET_OPS = ["UNION", "INTERSECT", "EXCEPT", "MINUS"];
 const WRAP = { "+": "ORA_ADD", "-": "ORA_SUB", "/": "ORA_DIV", "||": "ORA_CONCAT" };
 
 // Fonctions Oracle : nom → [cible, nb min d'arguments, nb max, valeurs des arguments omis].
@@ -848,8 +852,6 @@ export function checkOracle(sql) {
 //   SELECT <liste, LEVEL → LEVEL_> FROM _hN a [WHERE …] [ORDER BY …]
 // Le WHERE d'origine s'applique après la construction de la hiérarchie, comme sous Oracle.
 
-const SET_OPS = ["UNION", "INTERSECT", "EXCEPT", "MINUS"];
-
 class Hierarchy extends Checker {
   isHierarchical(k, end) {
     const pos = this.clauses(k, end);
@@ -987,12 +989,84 @@ export function rewriteHierarchical(sql) {
   return sql;
 }
 
+// ── Requêtes entre parenthèses autour d'une opération ensembliste ────────────
+// Oracle accepte un membre entre parenthèses (SELECT a FROM t UNION ALL (SELECT a FROM u),
+// (SELECT …) MINUS (SELECT …)) et une instruction entière entre parenthèses ; SQLite les
+// refuse. Passe préalable, avant les quantificateurs et la hiérarchie qui doivent voir des
+// membres normaux : les parenthèses sont retirées quand le membre est un SELECT simple ;
+// s'il porte un ORDER BY, un FETCH, une opération ensembliste ou un WITH, il devient
+// SELECT * FROM (…), ce qui garde son regroupement (t MINUS (u MINUS v)) et sa limite ; un
+// membre hiérarchique (CONNECT BY) aussi : sans parenthèses, la traduction en WITH RECURSIVE
+// prendrait l'ORDER BY et le FETCH de toute l'opération pour les siens.
+
+class QueryMembers extends Rewriter {
+  startsQuery(k) {
+    if (this.isWord(k, "SELECT", "WITH")) return true;
+    return this.isOp(k, "(") && this.startsQuery(k + 1);
+  }
+
+  // « ( » en k ouvrant un membre : après UNION [ALL], INTERSECT, MINUS, EXCEPT ; avant l'un
+  // d'eux en tête d'instruction ou juste après « ( » ; ou instruction entière. Une
+  // sous-requête (IN (SELECT …) UNION …, IN ((SELECT …), 2)) n'en est pas un.
+  // Renvoie [a, b, m, simple] : contenu [a, b) sans parenthèses superflues, « ) » en m.
+  member(k, j) {
+    if (!this.isOp(k, "(") || !this.startsQuery(k + 1)) return null;
+    const m = this.matchParen(k, j);
+    if (m === null) return null;
+    const statement = k === 0 || this.isOp(k - 1, ";");
+    const afterSetOp = k > 0 && (this.isWord(k - 1, ...SET_OPS) ||
+      (k > 1 && this.isWord(k - 1, "ALL") && this.isWord(k - 2, "UNION")));
+    const beforeSetOp = (statement || this.isOp(k - 1, "(")) && this.isWord(m + 1, ...SET_OPS);
+    if (!(statement || afterSetOp || beforeSetOp)) return null;
+    let a = k + 1, b = m;
+    while (this.isOp(a, "(") && this.matchParen(a, b) === b - 1) { a++; b--; }
+    let simple = this.isWord(a, "SELECT"), depth = 0;
+    for (let p = a; p < b && simple; p++) {
+      if (this.isOp(p, "(")) depth++;
+      else if (this.isOp(p, ")")) depth--;
+      else if (depth === 0 && (this.isWord(p, ...SET_OPS, "FETCH", "OFFSET", "LIMIT") ||
+          (this.isWord(p, "ORDER", "CONNECT") && this.isWord(p + 1, "BY")) ||
+          (this.isWord(p, "START") && this.isWord(p + 1, "WITH")))) simple = false;
+    }
+    return [a, b, m, simple];
+  }
+
+  normalize(i, j) {
+    let out = "", k = i;
+    while (k < j) {
+      if (k > i) out += this.gap(k - 1, k);
+      const span = this.member(k, j);
+      if (span === null) {
+        out += this.t[k][1];
+        k++;
+      } else {
+        const [a, b, m, simple] = span;
+        const body = this.normalize(a, b);
+        out += simple ? body : `SELECT * FROM (${body})`;
+        k = m + 1;
+      }
+    }
+    return out;
+  }
+
+  run() {
+    if (this.t.length === 0) return this.src;
+    return this.src.slice(0, this.t[0][2]) + this.normalize(0, this.t.length) +
+      this.src.slice(this.t[this.t.length - 1][3]);
+  }
+}
+
+export function rewriteQueryMembers(sql) {
+  return new QueryMembers(sql).run();
+}
+
 export function rewriteOracleSyntax(sql) {
   return new Rewriter(sql).run();
 }
 
 export function translateOracle(sql) {
-  return rewriteOracleSyntax(rewriteHierarchical(rewriteQuantifiers(rewriteScalarSubqueries(sql))));
+  return rewriteOracleSyntax(rewriteHierarchical(rewriteQuantifiers(rewriteScalarSubqueries(
+    rewriteQueryMembers(sql)))));
 }
 
 // ── Sous-requêtes scalaires : ORA-01427 ──────────────────────────────────────
@@ -1031,6 +1105,27 @@ class Scalar extends Rewriter {
   // (SELECT MAX(x) …, SELECT CASE WHEN COUNT(*) = 0 … END … : checkOracle refuse déjà une colonne
   // non agrégée à côté d'un agrégat).
   singleRow(a, b) {
+    // WITH … AS (…)[, …] SELECT … : on juge le SELECT final (comparaison quantifiée réécrite
+    // par sql-quantifiers.js en WITH q_(q_) AS (…) SELECT CASE … MAX(q_) … FROM q_).
+    if (this.word(a) === "WITH") {
+      let m = a + 1;
+      if (this.word(m) === "RECURSIVE") m++;
+      for (;;) {
+        m++;                                              // nom
+        if (this.isOp(m, "(")) {                          // liste de colonnes
+          m = this.matchParen(m, b);
+          if (m === null) return false;
+          m++;
+        }
+        if (this.word(m) !== "AS" || !this.isOp(m + 1, "(")) return false;
+        m = this.matchParen(m + 1, b);
+        if (m === null) return false;
+        m++;
+        if (!this.isOp(m, ",")) break;
+        m++;
+      }
+      a = m;
+    }
     if (this.word(a) !== "SELECT") return false;
     let depth = 0, from = b;
     for (let m = a + 1; m < b; m++) {

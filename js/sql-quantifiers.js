@@ -85,31 +85,56 @@ function aliasProjection(subq) {
   return subq.slice(0, m[0].length) + proj + " AS q_ " + body.slice(f);
 }
 
-function build(op, kw, subq) {
-  subq = rewriteQuantifiers(subq); // quantificateurs imbriqués
+// Projection `*` ou `t.*` : pas d'alias possible.
+function isStar(subq) {
+  const m = /^\s*SELECT\s+(DISTINCT\s+)?/i.exec(subq);
+  if (!m) return false;
+  const body = subq.slice(m[0].length);
+  const f = firstTopLevelFrom(body);
+  return f >= 0 && /^(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?\*$/.test(body.slice(0, f).trim());
+}
+
+function build(op, kw, subq, cte) {
+  subq = rewriteQuantifiers(subq, cte); // quantificateurs imbriqués
   if (op === "=" && (kw === "ANY" || kw === "SOME")) return `IN (${subq})`;
   if ((op === "<>" || op === "!=") && kw === "ALL") return `NOT IN (${subq})`;
   if (op === "<" || op === "<=" || op === ">" || op === ">=") {
     let agg;
     if (kw === "ALL") agg = (op === ">" || op === ">=") ? "MAX" : "MIN";
     else agg = (op === ">" || op === ">=") ? "MIN" : "MAX";
-    let name = projColname(subq);
-    if (!name) {
-      subq = aliasProjection(subq);
-      name = subq ? projColname(subq) : null;
+    let name = projColname(subq), head = "", from;
+    if (!name && isStar(subq)) {
+      // SELECT * FROM (…) (membre entre parenthèses enveloppé par oracle-compat.js) : la
+      // colonne unique est nommée par la liste de colonnes d'une CTE.
+      name = cte;
+      head = `WITH ${cte}(${cte}) AS (${subq}) `;
+      from = cte;
+    } else {
+      if (!name) {
+        subq = aliasProjection(subq);
+        name = subq ? projColname(subq) : null;
+      }
+      if (!name) return null;
+      from = `(${subq})`;
     }
-    if (!name) return null;
     if (kw === "ALL") {
       const bound = (op === ">" || op === ">=") ? "-9e999" : "x'FF'";
-      return `${op} (SELECT CASE WHEN COUNT(*) = 0 THEN ${bound} ` +
-        `WHEN COUNT(${name}) < COUNT(*) THEN NULL ELSE ${agg}(${name}) END FROM (${subq}))`;
+      return `${op} (${head}SELECT CASE WHEN COUNT(*) = 0 THEN ${bound} ` +
+        `WHEN COUNT(${name}) < COUNT(*) THEN NULL ELSE ${agg}(${name}) END FROM ${from})`;
     }
-    return `${op} (SELECT ${agg}(${name}) FROM (${subq}))`;
+    return `${op} (${head}SELECT ${agg}(${name}) FROM ${from})`;
   }
   return null;
 }
 
-export function rewriteQuantifiers(sql) {
+// Nom de CTE absent de l'instruction (SQLite ignore la casse) : q_, q_1, q_2…
+function freshName(sql) {
+  let name = "q_";
+  for (let n = 1; new RegExp(`(?<![A-Za-z0-9_$#])${name}(?![A-Za-z0-9_$#])`, "i").test(sql); n++) name = `q_${n}`;
+  return name;
+}
+
+export function rewriteQuantifiers(sql, cte = freshName(sql)) {
   let out = "", i = 0, m;
   // Expression régulière locale : build() rappelle rewriteQuantifiers (récursion), qui
   // ne doit pas déplacer le lastIndex de l'appel en cours.
@@ -130,7 +155,7 @@ export function rewriteQuantifiers(sql) {
     if (k >= sql.length || sql[k] !== "(") continue;
     const close = findBalanced(sql, k);
     if (close < 0) continue;
-    const repl = build(op, kw, sql.slice(k + 1, close));
+    const repl = build(op, kw, sql.slice(k + 1, close), cte);
     if (repl === null) continue;
     out += sql.slice(i, opStart) + repl;
     i = close + 1;
