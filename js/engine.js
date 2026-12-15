@@ -12,6 +12,7 @@
 
 import {
   translateOracle, checkOracle, registerOracleFunctions, ORACLE_SETUP_SQL, hourOnly,
+  scalarHeader,
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { runSessionAnswer } from "./session-grade.js";
@@ -98,7 +99,7 @@ export function runQuery(sql, mode = "sql") {
     let rows = [];
     let sawStatement = false;
     for (const stmt of db.iterateStatements(sql)) {
-      cols = stmt.getColumnNames();
+      cols = stmt.getColumnNames().map(scalarHeader);
       rows = [];
       while (stmt.step()) {
         rows.push(stmt.get().map(hourOnly));

@@ -33,6 +33,7 @@
 
 import {
   ORACLE_SETUP_SQL, Rewriter, TOKEN_RE, checkOracle, registerOracleFunctions, translateOracle,
+  scalarHeader,
 } from "./oracle-compat.js";
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
@@ -358,7 +359,7 @@ export class Session {
             "(requête récursive sans fin ou produit cartésien trop grand ?)");
         }
       }
-      return [stmt.getColumnNames(), rows];
+      return [stmt.getColumnNames().map(scalarHeader), rows];
     } catch (e) {
       if (e instanceof SessionError) throw e;
       throw new SessionError(String(e.message ?? e));

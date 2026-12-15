@@ -705,7 +705,7 @@ function explain(sql, message, schema) {
     return `ORA-00913: too many values - la sous-requête renvoie ${m[1]} colonnes alors qu'il n'en faut ` +
       "qu'une ici : gardez une seule colonne dans son SELECT, ou comparez une liste, (a, b) IN (SELECT a, b …).";
   }
-  if (/row value misused/i.test(message)) {
+  if (/row value misused/i.test(message) || /table ora-01427_* #\d+ has \d+ values for 1 columns/i.test(message)) {
     return "ORA-00913: too many values - une sous-requête comparée par =, <, > … doit renvoyer une seule " +
       "colonne : gardez-en une dans son SELECT, ou comparez une liste, (a, b) IN (SELECT a, b …).";
   }

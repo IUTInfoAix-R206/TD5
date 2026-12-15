@@ -944,7 +944,173 @@ export function rewriteOracleSyntax(sql) {
 }
 
 export function translateOracle(sql) {
-  return rewriteOracleSyntax(rewriteHierarchical(rewriteQuantifiers(sql)));
+  return rewriteOracleSyntax(rewriteHierarchical(rewriteQuantifiers(rewriteScalarSubqueries(sql))));
+}
+
+// ── Sous-requêtes scalaires : ORA-01427 ──────────────────────────────────────
+// Oracle refuse une sous-requête qui renvoie plusieurs lignes là où une seule valeur est
+// attendue (comparaison, opérande, élément du SELECT, argument de fonction, SET, VALUES) ;
+// SQLite garde la première ligne. Chacune devient
+//   (WITH [ora-01427 #N]([ora-01427]) AS (<sous-requête>)
+//    SELECT [ora-01427] FROM [ora-01427 #N] WHERE ORA_SINGLE((SELECT COUNT(*) FROM [ora-01427 #N])))
+// ORA_SINGLE lève ORA-01427 au-delà d'une ligne ; sans ligne, la valeur est NULL, comme sous Oracle.
+// La valeur reste la colonne elle-même : son affinité est conservée (une fonction la perdrait, et
+// « texte = nombre » changerait de résultat). La liste de colonnes du CTE évite de toucher au
+// SELECT de l'étudiant (alias, UNION, WITH) ; si la requête contient déjà « ora-01427 # » (casse
+// ignorée), le nom prend un suffixe (ora-01427_ #N…) pour ne masquer aucun CTE de l'étudiant.
+// Une sous-requête de plusieurs colonnes, ou comparée à une liste (a, b) (virgule au premier
+// niveau, pas un appel de fonction), n'est pas enveloppée : SET (a, b) = (SELECT a, b …).
+// Une sous-requête qui ne renvoie qu'une ligne par construction (un seul agrégat, sans
+// GROUP BY ni opérateur ensembliste) n'est pas enveloppée.
+
+const SCALAR_OPS = ["=", "<>", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "||", "%"];
+// Mots qui précèdent une valeur (BETWEEN … AND …, CASE (…) WHEN, ORDER BY (…)) ou la suivent.
+const SCALAR_BEFORE = ["SELECT", "DISTINCT", "THEN", "ELSE", "WHEN", "CASE", "BETWEEN", "AND", "OR", "NOT", "BY", "HAVING", "WHERE", "ON"];
+const SCALAR_AFTER = ["IS", "BETWEEN", "IN", "NOT", "LIKE", "WHEN", "THEN", "ELSE", "END", "AND", "OR"];
+const CTE = "[ora-01427";
+const NOT_SCALAR = ["IN", "EXISTS", "ANY", "ALL", "SOME", "FROM", "JOIN", "AS", "UNION", "INTERSECT",
+  "MINUS", "EXCEPT", "INTO", "TABLE", "VIEW", "LATERAL", "USING"];
+export const SINGLE_ROW_ERROR = "ORA-01427: single-row subquery returns more than one row - la sous-requête " +
+  "doit renvoyer au plus une ligne ici (comparaison par =, <, >…, ou valeur d'une colonne) : pour comparer à " +
+  "plusieurs valeurs, utilisez IN (ou = ANY, > ALL…) ; sinon, restreignez-la (condition plus précise, agrégat)";
+
+class Scalar extends Rewriter {
+  word(k) {
+    return k >= 0 && k < this.t.length && this.t[k][0] === "id" ? this.t[k][1].toUpperCase() : null;
+  }
+
+  // Une seule ligne par construction : requête d'agrégat sans GROUP BY ni opérateur ensembliste
+  // (SELECT MAX(x) …, SELECT CASE WHEN COUNT(*) = 0 … END … : checkOracle refuse déjà une colonne
+  // non agrégée à côté d'un agrégat).
+  singleRow(a, b) {
+    if (this.word(a) !== "SELECT") return false;
+    let depth = 0, from = b;
+    for (let m = a + 1; m < b; m++) {
+      if (this.isOp(m, "(")) depth++;
+      else if (this.isOp(m, ")")) depth--;
+      else if (depth === 0) {
+        const w = this.word(m);
+        if (["GROUP", "UNION", "INTERSECT", "MINUS", "EXCEPT", "CONNECT"].includes(w)) return false;
+        if (w === "FROM" && from === b) from = m;
+      }
+    }
+    // Un agrégat dans la liste du SELECT, hors sous-requête.
+    const nested = [];
+    for (let m = a + 1; m < from; m++) {
+      if (this.isOp(m, "(")) nested.push(["SELECT", "WITH"].includes(this.word(m + 1)));
+      else if (this.isOp(m, ")")) nested.pop();
+      else if (!nested.includes(true) && AGGREGATES.has(this.word(m) ?? "") && this.isOp(m + 1, "(") &&
+               !this.isWord(this.matchParen(m + 1, from) + 1, "OVER")) return true;
+    }
+    return false;
+  }
+
+  // Parenthèse ouvrante qui correspond à la fermante k.
+  openOf(k) {
+    let depth = 0;
+    for (let m = k; m >= 0; m--) {
+      if (this.isOp(m, ")")) depth++;
+      else if (this.isOp(m, "(") && --depth === 0) return m;
+    }
+    return null;
+  }
+
+  // (a, b) : liste de valeurs entre parenthèses (virgule au premier niveau), ni appel de fonction,
+  // ni sous-requête (FROM t, u ; ORDER BY a, b).
+  tuple(open, close) {
+    if (open === null || close === null || ["SELECT", "WITH"].includes(this.word(open + 1))) return false;
+    const before = open > 0 ? this.t[open - 1] : null;
+    if (before !== null && before[0] === "id" && !KEYWORDS.has(before[1].toUpperCase())) return false;
+    let depth = 0;
+    for (let m = open + 1; m < close; m++) {
+      if (this.isOp(m, "(")) depth++;
+      else if (this.isOp(m, ")")) depth--;
+      else if (depth === 0 && this.isOp(m, ",")) return true;
+    }
+    return false;
+  }
+
+  // Nombre de colonnes du SELECT d'une sous-requête simple (a .. b), 1 si inconnu.
+  columns(a, b) {
+    if (this.word(a) !== "SELECT") return 1;
+    let depth = 0, n = 1;
+    for (let m = a + 1; m < b; m++) {
+      if (this.isOp(m, "(")) depth++;
+      else if (this.isOp(m, ")")) depth--;
+      else if (depth === 0 && this.word(m) === "FROM") break;
+      else if (depth === 0 && this.isOp(m, ",")) n++;
+    }
+    return n;
+  }
+
+  rewrite() {
+    const t = this.t;
+    const inserts = [];
+    // Nom des CTE générés : absent du texte de l'étudiant (SQLite ignore la casse des noms).
+    const lower = this.src.toLowerCase();
+    let tag = "ora-01427";
+    while (lower.includes(`${tag} #`)) tag += "_";
+    const stack = [{ clause: null, call: false }];
+    let n = 0;
+    for (let k = 0; k < t.length; k++) {
+      const top = stack[stack.length - 1];
+      const w = this.word(k);
+      if (["SELECT", "SET", "VALUES", "WHERE", "HAVING", "ON", "FROM", "ORDER", "GROUP"].includes(w)) top.clause = w;
+      if (this.isOp(k, ")")) {
+        if (stack.length > 1) stack.pop();
+        continue;
+      }
+      if (!this.isOp(k, "(")) continue;
+      const prev = k > 0 ? t[k - 1] : null;
+      const prevWord = this.word(k - 1);
+      const call = prev !== null && prev[0] === "id" && !KEYWORDS.has(prevWord) && !NOT_SCALAR.includes(prevWord);
+      stack.push({ clause: top.clause, call });
+      if (!["SELECT", "WITH"].includes(this.word(k + 1))) continue;
+      if (this.word(k + 1) === "WITH" && (t[k + 2]?.[1] ?? "").startsWith(CTE)) continue;   // déjà enveloppée
+      const close = this.matchParen(k, t.length);
+      if (close === null || prev === null) continue;
+      // SELECT ALL (…) est un élément du SELECT ; UNION ALL (…), > ALL (…) ne le sont pas.
+      const selectAll = prevWord === "ALL" && this.word(k - 2) === "SELECT";
+      if (NOT_SCALAR.includes(prevWord) && !selectAll) continue;
+      // (a, b) = (SELECT a, b …) : plusieurs colonnes, laissé tel quel.
+      if (this.columns(k + 1, close) > 1) continue;
+      if (this.isOp(k - 1, "=", "<>", "!=") && this.isOp(k - 2, ")") && this.tuple(this.openOf(k - 2), k - 2)) continue;
+      if (this.isOp(close + 1, "=", "<>", "!=") && this.isOp(close + 2, "(") &&
+          this.tuple(close + 2, this.matchParen(close + 2, t.length))) continue;
+      const next = close + 1 < t.length ? t[close + 1] : null;
+      const opBefore = prev[0] === "op" && SCALAR_OPS.includes(prev[1]);
+      const opAfter = next !== null && ((next[0] === "op" && SCALAR_OPS.includes(next[1])) ||
+        SCALAR_AFTER.includes(this.word(close + 1)));
+      const inList = SCALAR_BEFORE.includes(prevWord) || selectAll ||
+        (this.isOp(k - 1, ",", "(") && (top.call || ["SELECT", "SET", "VALUES", "ORDER"].includes(top.clause)));
+      if (!(opBefore || opAfter || inList)) continue;
+      if (this.singleRow(k + 1, close)) continue;
+      n++;
+      const cte = `[${tag} #${n}]`;
+      inserts.push([t[k][3], `WITH ${cte}([ora-01427]) AS (`]);
+      inserts.push([t[close][2], `) SELECT [ora-01427] FROM ${cte} WHERE ORA_SINGLE((SELECT COUNT(*) FROM ${cte}))`]);
+    }
+    let out = this.src;
+    for (const [pos, text] of inserts.sort((x, y) => y[0] - x[0])) out = out.slice(0, pos) + text + out.slice(pos);
+    return out;
+  }
+}
+
+export function rewriteScalarSubqueries(sql) {
+  return /\(/.test(sql) && /\b(SELECT|WITH)\b/i.test(sql) ? new Scalar(sql).rewrite() : sql;
+}
+
+// En-tête d'une colonne calculée : SQLite le tire du texte exécuté ; on y retire l'enveloppe
+// pour montrer la sous-requête écrite par l'étudiant.
+const SCALAR_HEAD = /WITH \[ora-01427_* #\d+\]\(\[ora-01427\]\) AS \(|\) SELECT \[ora-01427\] FROM \[ora-01427_* #\d+\] WHERE ORA_SINGLE\(\(SELECT COUNT\(\*\) FROM \[ora-01427_* #\d+\]\)\)/g;
+export function scalarHeader(name) {
+  return name.includes(CTE) ? name.replace(SCALAR_HEAD, "") : name;
+}
+
+// ORA_SINGLE(n) : 1 si la sous-requête a au plus une ligne, ORA-01427 sinon.
+export function oraSingle(n) {
+  if (n > 1) throw SINGLE_ROW_ERROR;
+  return 1;
 }
 
 // ── Fonctions à sémantique Oracle ────────────────────────────────────────────
@@ -1752,7 +1918,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
   ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
-  ORA_REGEXP_LIKE: oraRegexpLike,
+  ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.
