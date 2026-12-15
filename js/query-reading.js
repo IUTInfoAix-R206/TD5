@@ -38,7 +38,7 @@ const JOIN_END = new Set([...AFTER_ON, ...OTHER_CLAUSES]);
 // - selects : une requête SELECT par mot SELECT, dans l'ordre du texte : { k (le mot SELECT),
 //   end (« ) », « ; » ou opération ensembliste qui la termine, ou fin du texte), clauses
 //   (mot → position de sa 1re occurrence au premier niveau : FROM WHERE GROUP HAVING ORDER FETCH
-//   OFFSET LIMIT WINDOW CONNECT START ; GROUP et ORDER suivis de BY), first (1re clause ou end),
+//   OFFSET LIMIT WINDOW CONNECT START ; GROUP et ORDER suivis de BY, ORDER aussi de SIBLINGS BY), first (1re clause ou end),
 //   region(nom, saut = 1) ([début, fin[ d'une clause, null si absente), items ([début, fin,
 //   alias] des éléments du SELECT, alias en majuscules ou null, hors de [début, fin[),
 //   from ([{ start, schema, table, open, after, alias }] : relations du FROM au premier
@@ -271,7 +271,8 @@ function readSelect(rw, k) {
     else if (rw.isOp(m, ")")) depth--;
     else if (depth === 0 && t[m][0] === "id") {
       const up = t[m][1].toUpperCase();
-      if (SELECT_CLAUSES.includes(up) && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY"))) {
+      if (SELECT_CLAUSES.includes(up) && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY") ||
+          (up === "ORDER" && rw.isWord(m + 1, "SIBLINGS") && rw.isWord(m + 2, "BY")))) {
         clauses[up] = m;
       }
     }

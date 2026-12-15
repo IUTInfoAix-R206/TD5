@@ -104,6 +104,11 @@ export const FUNCTIONS = {
   FIRST_VALUE: win(1, 1, "FIRST_VALUE(valeur) OVER (ORDER BY …)", ["FIRST_VALUE(5) OVER (ORDER BY 1)", 5]),
   LAST_VALUE: win(1, 1, "LAST_VALUE(valeur) OVER (ORDER BY …)", ["LAST_VALUE(5) OVER (ORDER BY 1)", 5]),
   NTH_VALUE: win(2, 2, "NTH_VALUE(valeur, n) OVER (ORDER BY …)", ["NTH_VALUE(5, 1) OVER (ORDER BY 1)", 5]),
+  // Requêtes hiérarchiques (bloc avec CONNECT BY)
+  SYS_CONNECT_BY_PATH: f(2, 2, "SYS_CONNECT_BY_PATH(colonne, séparateur)",
+    ["(SELECT MAX(SYS_CONNECT_BY_PATH(dummy, '/')) FROM DUAL CONNECT BY LEVEL <= 2)", "/X/X"]),
+  CONNECT_BY_ROOT: f(1, 1, "CONNECT_BY_ROOT colonne",
+    ["(SELECT MIN(CONNECT_BY_ROOT dummy) FROM DUAL CONNECT BY LEVEL <= 2)", "X"]),
   // Fonctions d'Oracle que la page ne simule pas
   STDDEV: absent(1, 1, "STDDEV(expression)", { kind: "agrégat" }),
   STDDEV_POP: absent(1, 1, "STDDEV_POP(expression)", { kind: "agrégat" }),
@@ -144,8 +149,6 @@ export const FUNCTIONS = {
   ROWIDTOCHAR: absent(1, 1, "ROWIDTOCHAR(rowid)"),
   NEW_TIME: absent(3, 3, "NEW_TIME(date, fuseau1, fuseau2)"),
   FROM_TZ: absent(2, 2, "FROM_TZ(horodatage, fuseau)"),
-  SYS_CONNECT_BY_PATH: absent(2, 2, "SYS_CONNECT_BY_PATH(colonne, séparateur)"),
-  CONNECT_BY_ROOT: absent(1, 1, "CONNECT_BY_ROOT colonne"),
   JSON_VALUE: absent(2, 2, "JSON_VALUE(document, chemin)"),
   JSON_QUERY: absent(2, 2, "JSON_QUERY(document, chemin)"),
   JSON_OBJECT: absent(0, Infinity, "JSON_OBJECT(clé VALUE valeur, …)"),

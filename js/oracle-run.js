@@ -14,8 +14,10 @@
 // La base est prête : setupOracle (fonctions ORA_*, table DUAL) déjà appelé sur elle, ou sur
 // la base dont elle est la copie (registerOracleFunctions suffit alors).
 
-import { checkOracle, translateOracle, oracleHeaders, sqliteColumns, scalarMessage } from "./oracle-compat.js";
-import { explainError, explainStrict, schemaOf } from "./error-explain.js";
+import {
+  checkOracle, translateOracle, oracleHeaders, sqliteColumns, scalarMessage, untranslatedHierarchy,
+} from "./oracle-compat.js";
+import { explainError, explainStrict, schemaOf, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
@@ -45,6 +47,12 @@ export function runOracle(db, statement, {
   } catch (e) {
     if (e.interrupted) return { error: e.message, interrupted: true };
     const message = scalarMessage(String(e.message ?? e), statement);
+    // Requête hiérarchique de forme non simulée : laissée telle quelle par la traduction, ou
+    // sur une vue (sans rowid) ; l'erreur de SQLite n'en dit rien d'utile.
+    if (translated !== null && (untranslatedHierarchy(translated) ||
+        (/no such column: \S+\.rowid$/.test(message) && /\b_h\d+\b/.test(translated)))) {
+      return { error: HIERARCHY_NOT_SIMULATED };
+    }
     // Schéma relu : les instructions exécutées avant l'erreur ont pu le changer.
     return { error: explain ? explain(message) : explainError(statement, message, () => schemaOf(db)) };
   }

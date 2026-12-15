@@ -212,21 +212,6 @@ class Query extends Rewriter {
     }
     return out;
   }
-
-  // Texte qui précède le jeton k, comme Oracle le cite (« '...Pilote WHERE ' »).
-  before(k) {
-    const text = this.src.slice(0, k < this.t.length ? this.t[k][2] : this.src.length);
-    return text.length > 30 ? `...${text.slice(-27)}` : text;
-  }
-
-  // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03047/03048/03049).
-  notValid(k) {
-    const [kind, text] = this.t[k];
-    const what = kind === "num" ? `ORA-03047: number '${text}'`
-      : kind === "id" && !KEYWORDS.has(up(text)) ? `ORA-03049: SQL keyword '${up(text)}'`
-        : `ORA-03048: SQL reserved word '${kind === "id" ? up(text) : text}'`;
-    return `${what} is not syntactically valid following '${this.before(k)}'`;
-  }
 }
 
 // Tables du schéma : nom exact (casse d'origine) d'une table, ou null.
@@ -259,12 +244,15 @@ function hasColumn(cols, col) {
 
 // ── Constructions Oracle non simulées ────────────────────────────────────────
 
+// Requête hiérarchique laissée non traduite (oracle-run.js en décide d'après le texte traduit).
+export const HIERARCHY_NOT_SIMULATED = "Cette forme de requête hiérarchique n'est pas simulée (simulée : " +
+  "une table, ou des tables reliées par JOIN, dans le FROM, sans sous-requête dans CONNECT BY ni " +
+  "CONNECT_BY_ISCYCLE) : sinon, utilisez une requête récursive WITH.";
+
+
 const NOT_SIMULATED = [
   [/\bROWNUM\b/i, "ROWNUM n'est pas simulé : utilisez FETCH FIRST n ROWS ONLY (après ORDER BY)."],
   [/\(\s*\+\s*\)/, "La jointure externe (+) n'est pas simulée : utilisez LEFT JOIN … ON …."],
-  [/\b(CONNECT\s+BY|START\s+WITH|PRIOR)\b/i,
-    "Cette forme de requête hiérarchique n'est pas simulée (simulée : une seule table dans le FROM, " +
-    "PRIOR dans CONNECT BY, sans ORDER SIBLINGS BY) : sinon, utilisez une requête récursive WITH."],
   [/\b(USER|ALL|DBA)_(TABLES|TAB_COLUMNS|CONSTRAINTS|CONS_COLUMNS|OBJECTS|VIEWS|INDEXES)\b/i,
     "Les vues du dictionnaire de données Oracle ne sont pas simulées : exécutez cette requête sous Oracle."],
 ];

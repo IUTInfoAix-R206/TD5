@@ -178,6 +178,26 @@ export class Rewriter {
     return k < this.t.length && this.t[k][0] === "id" && words.includes(this.t[k][1].toUpperCase());
   }
 
+  // Texte qui précède le jeton k, comme Oracle le cite dans ses erreurs de syntaxe : ses 30
+  // derniers caractères après « ... », sans le nom coupé en tête ni les blancs qui le suivent
+  // (« '...Pilote WHERE ' », « '..., COUNT(*) FROM Vol GROUPE ' »).
+  before(k) {
+    const text = this.src.slice(0, k < this.t.length ? this.t[k][2] : this.src.length);
+    if (text.length <= 30) return text;
+    const tail = text.slice(-30);
+    return `...${/[\w$#]/.test(text[text.length - 31]) ? tail.replace(/^[\w$#]*\s*/, "") : tail}`;
+  }
+
+  // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03047/03048/03049).
+  notValid(k) {
+    const [kind, text] = this.t[k];
+    const word = text.toUpperCase();
+    const what = kind === "num" ? `ORA-03047: number '${text}'`
+      : kind === "id" && !KEYWORDS.has(word) ? `ORA-03049: SQL keyword '${word}'`
+        : `ORA-03048: SQL reserved word '${kind === "id" ? word : text}'`;
+    return `${what} is not syntactically valid following '${this.before(k)}'`;
+  }
+
   gap(a, b) {
     return this.src.slice(this.t[a][3], this.t[b][2]);
   }
@@ -637,6 +657,8 @@ const CONSTANTS = new Set(`
   NULL TRUE FALSE SYSDATE SYSTIMESTAMP CURRENT_DATE CURRENT_TIMESTAMP USER LEVEL ROWNUM
   LEADING TRAILING BOTH INTERVAL
 `.split(/\s+/).filter(Boolean));
+// Opérateurs et pseudo-colonnes propres aux requêtes hiérarchiques, avec LEVEL (isLevel).
+const HIER_OPS = ["PRIOR", "CONNECT_BY_ROOT", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "SYS_CONNECT_BY_PATH"];
 const ORA_00979 = (name, where) => `ORA-00979: "${name}": must appear in the GROUP BY clause or be used in an ` +
   `aggregate function - ${where}`;
 
@@ -645,6 +667,84 @@ class Checker extends Rewriter {
     let s = "";
     for (let m = a; m < b; m++) s += this.t[m][0] === "str" ? this.t[m][1] : this.t[m][1].toUpperCase();
     return s;
+  }
+
+  // Pseudo-colonne LEVEL (ni appel de fonction, ni nom qualifié).
+  isLevel(m) {
+    return this.isWord(m, "LEVEL") && !this.isOp(m + 1, "(") && !(m > 0 && this.isOp(m - 1, "."));
+  }
+
+  // Requête hiérarchique incomplète : LEVEL, PRIOR, CONNECT_BY_… ou START WITH dans un bloc
+  // SELECT sans CONNECT BY (ORA-01788) ; PRIOR dans START WITH (ORA-00976) ;
+  // CONNECT_BY_ISCYCLE sans NOCYCLE (ORA-30930).
+  hierarchyClauses() {
+    const reading = this.reading();
+    for (const sel of reading.selects) {
+      const order = this.hierarchyOrder(sel);
+      if (order) return order;
+      const connect = "CONNECT" in sel.clauses, start = sel.region("START", 2);
+      for (let m = sel.k + 1; m < sel.end; m++) {
+        if (reading.selectOf(m) !== sel) continue;
+        const word = this.isLevel(m) || this.isWord(m, ...HIER_OPS) ? this.t[m][1].toUpperCase() : null;
+        if (connect) {
+          if (word === "PRIOR" && start && start[0] <= m && m < start[1]) {
+            return "ORA-00976: Specified pseudocolumn or operator not allowed here. - PRIOR désigne la " +
+              "ligne parent : il s'emploie dans CONNECT BY (ou la liste du SELECT), pas dans START WITH, " +
+              "qui choisit les racines.";
+          }
+          if (word === "CONNECT_BY_ISCYCLE" && !this.isWord(sel.clauses.CONNECT + 2, "NOCYCLE")) {
+            return "ORA-30930: NOCYCLE keyword is required with CONNECT_BY_ISCYCLE pseudocolumn. - écrivez " +
+              "CONNECT BY NOCYCLE … : sans NOCYCLE, une boucle arrête la requête (ORA-01436).";
+          }
+        } else if (word || (this.isWord(m, "START") && this.isWord(m + 1, "WITH"))) {
+          return "ORA-01788: CONNECT BY clause required in this query block - " + (word
+            ? `${word} n'existe que dans une requête hiérarchique : ajoutez CONNECT BY à ce bloc SELECT.`
+            : "START WITH choisit les racines d'une requête hiérarchique : ajoutez CONNECT BY PRIOR … = …, " +
+              "qui relie chaque ligne à son parent.");
+        }
+      }
+    }
+    return null;
+  }
+
+  // Place de la clause hiérarchique (messages d'Oracle 23ai) : après WHERE, avant ORDER BY et
+  // FETCH ; GROUP BY et HAVING peuvent la précéder ou la suivre. START WITH … WHERE … CONNECT BY
+  // est lu comme un START WITH seul (ORA-01788). Un WHERE qui suit START WITH et CONNECT BY est
+  // cité après le premier mot de ce qui suit le FROM (« '...START' »), sinon comme d'ordinaire.
+  hierarchyOrder(sel) {
+    const c = { ...sel.clauses };
+    if (!("CONNECT" in c) || !this.isWord(c.CONNECT + 1, "BY")) return null;
+    // Clauses répétées au premier niveau du bloc (la Lecture ne garde que la première) : un
+    // second START WITH est refusé (ORA-01787) ; le dernier WHERE est celui que juge l'ordre.
+    const reading = this.reading();
+    const own = (word) => {
+      const at = [];
+      for (let m = sel.k + 1; m < sel.end; m++) if (this.isWord(m, word) && reading.selectOf(m) === sel) at.push(m);
+      return at;
+    };
+    if (own("START").filter((m) => this.isWord(m + 1, "WITH")).length > 1) {
+      return "ORA-01787: only one clause allowed per query block - START WITH figure deux fois : " +
+        "réunissez les conditions des racines dans un seul START WITH (… OR …).";
+    }
+    if ("WHERE" in c) c.WHERE = own("WHERE").at(-1);
+    const hint = " - ordre des clauses d'une requête hiérarchique : SELECT … FROM … WHERE … " +
+      "START WITH … CONNECT BY … GROUP BY … HAVING … ORDER BY …";
+    const first = Math.min(c.CONNECT, c.START ?? Infinity), last = Math.max(c.CONNECT, c.START ?? -1);
+    if (c.WHERE > first) {
+      if ("START" in c && c.START < c.WHERE && c.WHERE < c.CONNECT) {
+        return "ORA-01788: CONNECT BY clause required in this query block - WHERE sépare START WITH de " +
+          "CONNECT BY : placez-le avant START WITH (SELECT … FROM … WHERE … START WITH … CONNECT BY …).";
+      }
+      if (c.WHERE > last && "START" in c) {
+        const lead = Math.min(...["START", "CONNECT", "GROUP", "HAVING"].filter((x) => c[x] < c.WHERE).map((x) => c[x]));
+        return "ORA-03048: SQL reserved word 'WHERE' is not syntactically valid following " +
+          `'...${this.t[lead][1].toUpperCase()}'${hint}`;
+      }
+      return `${this.notValid(c.WHERE)}${hint}`;
+    }
+    const tail = Math.min(...["ORDER", "FETCH", "OFFSET"].filter((x) => x in c).map((x) => c[x]));
+    if (tail < last) return `${this.notValid([c.CONNECT, c.START].filter((p) => p > tail).sort((a, b) => a - b)[0])}${hint}`;
+    return null;
   }
 
   isSubquery(m) {
@@ -1264,6 +1364,8 @@ class Checker extends Rewriter {
     }
     const call = this.functionCalls();
     if (call) return call;
+    const hierarchy = this.hierarchyClauses();
+    if (hierarchy) return hierarchy;
     if (this.schema) {
       const err = this.aliasMisuse(this.schema());
       if (err) return err;
@@ -1306,16 +1408,28 @@ export function checkOracle(sql, known = null, schema = null) {
 }
 
 // ── Requêtes hiérarchiques : START WITH / CONNECT BY → WITH RECURSIVE ────────
-// Un bloc SELECT hiérarchique (table unique) devient une requête récursive :
-//   WITH RECURSIVE _hN AS (
-//       SELECT a.*, 1 AS LEVEL_, <chemin> AS _path FROM T a WHERE <START WITH>
+// Un bloc SELECT hiérarchique devient une requête récursive sur les lignes de son FROM (une
+// table, ou des tables reliées par JOIN), chacune désignée par les rowid de ses tables :
+//   WITH RECURSIVE _hN(_r1…, LEVEL_, _path, _up, <valeurs portées>) AS (
+//       SELECT X.rowid…, 1, <segment>, NULL, … FROM <FROM> WHERE <START WITH>
 //       UNION ALL
-//       SELECT _c.*, _p.LEVEL_ + 1, _p._path || '/' || <segment> FROM T _c JOIN _hN _p
-//           ON <CONNECT BY : PRIOR col → _p.col, col → _c.col>
+//       SELECT X.rowid…, _p.LEVEL_ + 1, _p._path || '/' || <segment>, _p._path, …
+//           FROM <FROM> JOIN _hN _p ON <CONNECT BY : PRIOR e → _p._qK, LEVEL → _p.LEVEL_ + 1>
 //           WHERE <valeurs PRIOR absentes du chemin : arrêt sur boucle>
 //       ORDER BY _path)                       -- file : parcours en profondeur (Oracle)
-//   SELECT <liste, LEVEL → LEVEL_> FROM _hN a [WHERE …] [ORDER BY …]
-// Le WHERE d'origine s'applique après la construction de la hiérarchie, comme sous Oracle.
+//   SELECT <liste> FROM _hN CROSS JOIN <FROM> WHERE X.rowid = _hN._r1 … [AND (<WHERE>)] <suite>
+// La requête finale retrouve chaque ligne par ses rowid (CROSS JOIN : dans l'ordre du parcours) :
+// colonnes, alias et sous-requêtes corrélées de l'étudiant y gardent leur sens. Le WHERE
+// s'applique après la construction de la hiérarchie, comme sous Oracle ; GROUP BY, HAVING,
+// ORDER BY et FETCH suivent. Valeurs portées par la récursion : PRIOR e (_qK sur la ligne, _aK
+// sur son parent), CONNECT_BY_ROOT e (_rootK), SYS_CONNECT_BY_PATH(e, s) (_sysK) ;
+// CONNECT_BY_ISLEAF : aucune ligne de la hiérarchie n'a celle-ci pour parent (_up).
+// ORDER SIBLINGS BY : rang de chaque ligne parmi ses frères (_kN), puis chemin des rangs depuis
+// la racine (_wN), clé du tri.
+// Non simulé, laissé tel quel (message « non simulée » d'oracle-run.js) : table dérivée, CTE,
+// vue ou virgule dans le FROM, sous-requête dans CONNECT BY, CONNECT_BY_ISCYCLE.
+
+class NotSimulated extends Error {}
 
 class Hierarchy extends Checker {
   isHierarchical(sel) {
@@ -1326,114 +1440,208 @@ class Hierarchy extends Checker {
     return b > a ? this.src.slice(this.t[a][2], this.t[b - 1][3]) : "";
   }
 
-  // Texte de [a, b) où LEVEL (pseudo-colonne) devient LEVEL_.
-  withLevel(a, b) {
+  // Texte de [a, b) où f(m, b) remplace les jetons qu'il reconnaît : [suivant, texte], ou null.
+  replace(a, b, f) {
     let out = "";
-    for (let m = a; m < b; m++) {
+    for (let m = a; m < b;) {
       if (m > a) out += this.gap(m - 1, m);
-      const bare = this.isWord(m, "LEVEL") && !this.isOp(m + 1, "(") && !(m > a && this.isOp(m - 1, "."));
-      out += bare ? "LEVEL_" : this.t[m][1];
+      const r = f(m, b);
+      if (r) [m, out] = [r[0], out + r[1]];
+      else out += this.t[m++][1];
     }
     return out;
   }
 
-  // Référence de colonne en m : [suivant, nom] ; qualifiée par la table ou son alias.
-  column(m, b, names) {
-    if (this.t[m][0] === "qid") return [m + 1, this.t[m][1]];
-    if (this.t[m][0] !== "id") return null;
+  // Référence de colonne en m, qualifiée ou non (opérande de PRIOR, CONNECT_BY_ROOT) : suivant.
+  reference(m, b) {
+    const name = (x) => x < b && ["id", "qid"].includes(this.t[x][0]);
+    if (!name(m)) throw new NotSimulated();
+    if (this.isOp(m + 1, ".") && name(m + 2)) return m + 3;
     const up = this.t[m][1].toUpperCase();
-    if (this.isOp(m + 1, ".") && m + 2 < b && ["id", "qid"].includes(this.t[m + 2][0])) {
-      return names.has(up) ? [m + 3, this.t[m + 2][1]] : null;
+    if (this.t[m][0] === "id" && (KEYWORDS.has(up) || CONSTANTS.has(up) || this.isOp(m + 1, "("))) {
+      throw new NotSimulated();
     }
-    if (KEYWORDS.has(up) || CONSTANTS.has(up) || up === "CASE" || this.isOp(m + 1, "(")) return null;
-    return [m + 1, this.t[m][1]];
+    return m + 1;
   }
 
-  // Condition de CONNECT BY traduite ; this.prior reçoit les colonnes lues par PRIOR.
-  connectCondition(a, b, names) {
-    let out = "", m = a;
-    this.prior = [];
-    while (m < b) {
-      if (m > a) out += this.gap(m - 1, m);
-      if (this.isOp(m, "(") && this.isSubquery(m)) return null;
-      if (this.isWord(m, "PRIOR")) {
-        const ref = this.column(m + 1, b, names);
-        if (ref === null) return null;
-        out += `_p.${ref[1]}`;
-        if (!this.prior.some((c) => c.toUpperCase() === ref[1].toUpperCase())) this.prior.push(ref[1]);
-        m = ref[0];
-        continue;
-      }
-      if (this.isWord(m, "LEVEL") && !this.isOp(m + 1, "(")) {
-        out += "(_p.LEVEL_ + 1)";
-        m++;
-        continue;
-      }
-      const ref = this.column(m, b, names);
-      if (ref !== null) {
-        out += `_c.${ref[1]}`;
-        m = ref[0];
-        continue;
-      }
-      out += this.t[m][1];
-      m++;
+  // Nom qui désigne chaque table du FROM (alias, sinon nom), pour son rowid : tables nommées,
+  // reliées par JOIN (Oracle applique avant CONNECT BY une jointure écrite dans le WHERE).
+  sources(sel) {
+    const ctes = new Set(this.reading().ctes.map((c) => this.norm(c.name, c.name + 1)));
+    return sel.from.map((r, i) => {
+      if (r.table === null || r.schema !== null || ctes.has(this.norm(r.table, r.table + 1)) ||
+          (i > 0 && !this.isWord(r.start - 1, "JOIN"))) throw new NotSimulated();
+      return this.t[r.alias ?? r.table][1];
+    });
+  }
+
+  // Sans opérateur hiérarchique ni LEVEL (FROM, START WITH, argument de SYS_CONNECT_BY_PATH).
+  plain(a, b) {
+    for (let m = a; m < b; m++) {
+      if (this.isWord(m, ...HIER_OPS) || this.isLevel(m)) throw new NotSimulated();
     }
-    return out;
   }
 
   translateBlock(sel, n) {
-    const { k, end, clauses: pos, region: part } = sel;
-    if (!("FROM" in pos) || "GROUP" in pos || "HAVING" in pos) return null;
-    if ("START" in pos && !this.isWord(pos.START + 1, "WITH")) return null;
-    const [fa, fb] = part("FROM", 1);
-    let table, alias;
-    if (fb - fa === 1 && this.t[fa][0] === "id") {
-      table = alias = this.t[fa][1];
-    } else if (fb - fa === 2 && this.t[fa][0] === "id" && this.t[fa + 1][0] === "id" &&
-        !KEYWORDS.has(this.t[fa + 1][1].toUpperCase())) {
-      table = this.t[fa][1]; alias = this.t[fa + 1][1];
-    } else {
-      return null;                                   // jointure : non simulé
+    const { k } = sel;
+    let { end } = sel;
+    const pos = { ...sel.clauses };
+    // Dernier membre d'une opération ensembliste : son ORDER BY, FETCH, OFFSET de fin portent
+    // sur l'ensemble et restent après la requête traduite.
+    const member = k > 0 && (this.isWord(k - 1, ...SET_OPS) || (this.isWord(k - 1, "ALL") && this.isWord(k - 2, "UNION")));
+    const outerAt = !member ? Infinity : Math.min(...["ORDER", "FETCH", "OFFSET"]
+      .filter((c) => c in pos && !(c === "ORDER" && this.isWord(pos.ORDER + 1, "SIBLINGS"))).map((c) => pos[c]));
+    let rest = "";
+    if (outerAt < end) {
+      rest = this.gap(outerAt - 1, outerAt) + this.src.slice(this.t[outerAt][2], this.t[end - 1][3]);
+      end = outerAt;
+      for (const c of Object.keys(pos)) if (pos[c] >= end) delete pos[c];
     }
-    let [ca, cb] = part("CONNECT", 2);
-    if (this.isWord(ca, "NOCYCLE")) ca++;
-    for (let m = k; m < end; m++) if (this.isWord(m, "PRIOR") && !(ca <= m && m < cb)) return null;
-    if ("ORDER" in pos && this.isWord(pos.ORDER + 1, "SIBLINGS")) return null;
-    const cond = this.connectCondition(ca, cb, new Set([table.toUpperCase(), alias.toUpperCase()]));
-    if (cond === null) return null;
-    const start = part("START", 2), where = part("WHERE", 1), order = part("ORDER", 2);
-    // Chemin : un segment par ancêtre, rowid (ordre du parcours) puis valeurs des colonnes
-    // lues par PRIOR. Comme Oracle, il y a boucle quand ces valeurs sont celles d'un ancêtre ;
+    if (!("FROM" in pos) || ("START" in pos && !this.isWord(pos.START + 1, "WITH"))) {
+      throw new NotSimulated();
+    }
+    // Ordre d'Oracle : WHERE, START WITH et CONNECT BY (l'un ou l'autre d'abord), puis le reste ;
+    // GROUP BY et HAVING peuvent aussi précéder START WITH et CONNECT BY (hierarchyOrder refuse
+    // les autres ordres). Le reste est recopié clause par clause, dans l'ordre du texte.
+    const TAIL = ["GROUP", "HAVING", "ORDER", "FETCH", "OFFSET", "LIMIT", "WINDOW"];
+    if (pos.WHERE > Math.min(pos.CONNECT, pos.START ?? end)) throw new NotSimulated();
+    const names = this.sources(sel);
+    // [début, fin[ d'une clause, jusqu'à la clause suivante ou la fin du bloc (sans ce qui en
+    // revient à l'opération ensembliste).
+    const region = (name, skip) => !(name in pos) ? null
+      : [pos[name] + skip, Math.min(end, ...Object.values(pos).filter((p) => p > pos[name]))];
+    const from = region("FROM", 1), start = region("START", 2), where = region("WHERE", 1);
+    this.plain(...from);
+    if (start) this.plain(...start);
+    const h = `_h${n}`;
+    // Valeurs portées : [clé, texte de l'expression(, séparateur)], numérotées à partir de 1.
+    const prior = [], roots = [], paths = [];
+    const carry = (list, a, b, more = null) => {
+      const key = this.norm(a, b) + (more === null ? "" : `\x1f${more}`);
+      const i = list.findIndex(([x]) => x === key);
+      return i >= 0 ? i + 1 : list.push([key, this.text(a, b), more]);
+    };
+    let [ca, cb] = region("CONNECT", 2);
+    const nocycle = this.isWord(ca, "NOCYCLE");
+    if (nocycle) ca++;
+    const cond = this.replace(ca, cb, (m, b) => {
+      if (this.isOp(m, "(") && this.isSubquery(m)) throw new NotSimulated();
+      if (this.isWord(m, "PRIOR")) {
+        const next = this.reference(m + 1, b);
+        return [next, `_p._q${carry(prior, m + 1, next)}`];
+      }
+      if (this.isLevel(m)) return [m + 1, "(_p.LEVEL_ + 1)"];
+      if (this.isWord(m, ...HIER_OPS)) throw new NotSimulated();
+      return null;
+    });
+    const cycle = prior.length;                    // valeurs de CONNECT BY : celles d'une boucle
+    const outer = (m, b) => {
+      if (this.isWord(m, "PRIOR", "CONNECT_BY_ROOT")) {
+        const next = this.reference(m + 1, b);
+        return this.isWord(m, "PRIOR")
+          ? [next, `${h}._a${carry(prior, m + 1, next)}`]
+          : [next, `${h}._root${carry(roots, m + 1, next)}`];
+      }
+      if (this.isWord(m, "SYS_CONNECT_BY_PATH") && this.isOp(m + 1, "(")) {
+        const close = this.matchParen(m + 1, b);
+        const args = close === null ? [] : this.splitTop(m + 2, close);
+        if (args.length !== 2 || args.some(([x, y]) => x >= y)) throw new NotSimulated();
+        this.plain(m + 2, close);
+        for (let x = m + 2; x < close; x++) if (this.isWord(x, "SELECT")) throw new NotSimulated();
+        return [close + 1, `${h}._sys${carry(paths, ...args[0], this.text(...args[1]))}`];
+      }
+      if (this.isWord(m, "CONNECT_BY_ISLEAF")) {
+        return [m + 1, `(CASE WHEN EXISTS (SELECT 1 FROM ${h} _l${n} WHERE _l${n}._up = ${h}._path) THEN 0 ELSE 1 END)`];
+      }
+      if (this.isWord(m, ...HIER_OPS)) throw new NotSimulated();
+      return this.isLevel(m) ? [m + 1, `${h}.LEVEL_`] : null;
+    };
+    // * de la liste : les colonnes de la table seule (celles de la hiérarchie sont internes).
+    const list = this.replace(k + 1, pos.FROM, (m, b) => {
+      if (!this.isOp(m, "*") || !(this.isOp(m - 1, ",") || this.isWord(m - 1, "SELECT", "DISTINCT", "UNIQUE", "ALL"))) {
+        return outer(m, b);
+      }
+      if (names.length > 1) throw new NotSimulated();
+      return [m + 1, `${names[0]}.*`];
+    });
+    const filter = where ? ` AND (${this.replace(...where, outer)})` : "";
+    const tailRegions = TAIL.filter((c) => c in pos).sort((a, b) => pos[a] - pos[b])
+      .map((c) => [pos[c], region(c, 0)[1]]);
+    let tail = "", siblings = null;
+    if ("ORDER" in pos && this.isWord(pos.ORDER + 1, "SIBLINGS")) {
+      if ("GROUP" in pos || "HAVING" in pos || !this.isWord(pos.ORDER + 2, "BY")) throw new NotSimulated();
+      const [oa, ob] = region("ORDER", 3);
+      // Position ou alias du SELECT : son expression (la fenêtre de SQLite ne les connaît pas).
+      siblings = this.splitTop(oa, ob).map(([x, y]) => {
+        const alone = x + 1 === y || this.isWord(x + 1, "ASC", "DESC", "NULLS");
+        const item = !alone ? null : this.t[x][0] === "num" ? sel.items[Number(this.t[x][1]) - 1]
+          : this.t[x][0] === "id" ? sel.items.find(([, , alias]) => alias === this.t[x][1].toUpperCase()) : null;
+        if (alone && this.t[x][0] === "num" && !item) throw new NotSimulated();
+        return item ? `(${this.replace(item[0], item[1], outer)})` +
+            (x + 1 < y ? this.gap(x, x + 1) + this.replace(x + 1, y, outer) : "")
+          : this.replace(x, y, outer);
+      }).join(", ");
+      tail = ` ORDER BY _w${n}._op` +
+        (ob < end ? ` ${this.replace(ob, end, outer)}` : "");
+    } else {
+      tail = tailRegions.map(([a, b]) => ` ${this.replace(a, b, outer)}`).join("");
+    }
+    // Chemin : un segment par ancêtre, rowid (ordre du parcours) puis valeurs lues par PRIOR
+    // dans CONNECT BY. Comme Oracle, il y a boucle quand ces valeurs sont celles d'un ancêtre ;
     // sans PRIOR (CONNECT BY LEVEL <= 4), aucune boucle n'est cherchée. Un NUMBER d'Oracle
     // n'a qu'une écriture : un réel entier (1.0, -0.0), gardé par une colonne sans affinité
     // (CREATE TABLE … AS SELECT), est écrit comme l'entier égal, sinon quote() les distingue.
     // CASE imbriqués : ROUND (traduit en ORA_ROUND, qui lève une erreur sur un infini) n'est
     // évalué que sur un réel fini, à l'intérieur des entiers de SQLite (2^63 ≈ 9,22e18).
-    const name = `_h${n}`;
     const value = (v) => `CASE WHEN typeof(${v}) = 'real' AND ABS(${v}) < 9.2e18 ` +
       `THEN CASE WHEN ${v} = ROUND(${v}) THEN printf('%d', ${v}) ELSE quote(${v}) END ` +
       `ELSE quote(${v}) END`;
-    const key = (a) => this.prior.map((c) => `char(31) || ${value(`${a}.${c}`)}`).join(" || ");
-    const segment = (a) => `printf('%010d', ${a}.rowid)` + (this.prior.length ? ` || ${key(a)}` : "");
-    const base = `SELECT ${alias}.*, 1 AS LEVEL_, ${segment(alias)} AS _path FROM ${table} ${alias}` +
-      (start ? ` WHERE ${this.text(...start)}` : "");
-    const step = `SELECT _c.*, _p.LEVEL_ + 1, _p._path || '/' || ${segment("_c")} ` +
-      `FROM ${table} _c JOIN ${name} _p ON ${cond}` +
-      (this.prior.length ? ` WHERE instr(_p._path || '/', ${key("_c")} || '/') = 0` : "");
-    const cte = `WITH RECURSIVE ${name} AS (${base} UNION ALL ${step} ORDER BY _path)`;
-    const final = `SELECT ${this.withLevel(k + 1, pos.FROM)} FROM ${name} ${alias}` +
-      (where ? ` WHERE ${this.withLevel(...where)}` : "") +
-      (order ? ` ORDER BY ${this.withLevel(...order)}` : "");
+    const key = prior.slice(0, cycle).map(([, e]) => `char(31) || ${value(`(${e})`)}`).join(" || ");
+    const segment = names.map((x) => `printf('%010d', ${x}.rowid)`).join(" || ") + (cycle ? ` || ${key}` : "");
+    const number = (list, prefix) => list.map((_, i) => `${prefix}${i + 1}`);
+    // Boucle sans NOCYCLE : la ligne qui la ferme est gardée (_cy = 1), sans descendants, et
+    // la requête lève ORA-01436 comme Oracle ; avec NOCYCLE, elle est écartée.
+    const loop = cycle > 0 && !nocycle;
+    const looped = `CASE WHEN instr(_p._path || '/', ${key} || '/') = 0 THEN 0 ELSE 1 END`;
+    const columns = [...number(names, "_r"), "LEVEL_", "_path", "_up", "_cy", ...number(prior, "_q"),
+      ...number(prior, "_a"), ...number(roots, "_root"), ...number(paths, "_sys")];
+    const rowids = names.map((x) => `${x}.rowid`);
+    const own = prior.map(([, e]) => `(${e})`);
+    const fromText = this.text(...from);
+    const base = [...rowids, "1", segment, "NULL", "0", ...own, ...prior.map(() => "NULL"),
+      ...roots.map(([, e]) => `(${e})`), ...paths.map(([, e, s]) => `(${s}) || (${e})`)];
+    const step = [...rowids, "_p.LEVEL_ + 1", `_p._path || '/' || ${segment}`, "_p._path", loop ? looped : "0", ...own,
+      ...number(prior, "_p._q"), ...number(roots, "_p._root"),
+      ...paths.map(([, e, s], i) => `_p._sys${i + 1} || (${s}) || (${e})`)];
+    const target = names.length === 1 ? fromText : `(${fromText})`;
+    // IS : une table absente d'une jointure externe (LEFT, RIGHT, FULL) a un rowid NULL.
+    const links = names.map((x, i) => `${x}.rowid IS ${h}._r${i + 1}`).join(" AND ") +
+      (loop ? ` AND ${h}._cy = 0 AND ORA_LOOP((SELECT MAX(_cy) FROM ${h}))` : "");
+    // Colonnes nommées dans le SELECT de départ : l'ORDER BY de la récursion lit ces noms.
+    let ctes = `${h}(${columns.join(", ")}) AS (SELECT ${base.map((e, i) => `${e} AS ${columns[i]}`).join(", ")} ` +
+      `FROM ${fromText}` +
+      (start ? ` WHERE ${this.text(...start)}` : "") +
+      ` UNION ALL SELECT ${step.join(", ")} FROM ${fromText} JOIN ${h} _p ON ${cond}` +
+      (loop ? " WHERE _p._cy = 0" : cycle ? ` WHERE instr(_p._path || '/', ${key} || '/') = 0` : "") +
+      " ORDER BY _path)";
+    if (siblings !== null) {
+      ctes += `, _k${n}(_path, _up, _rk) AS (SELECT ${h}._path, ${h}._up, ROW_NUMBER() OVER ` +
+        `(PARTITION BY ${h}._up ORDER BY ${siblings}, ${h}._path) FROM ${h} CROSS JOIN ${target} WHERE ${links})` +
+        `, _w${n}(_path, _op) AS (SELECT _path, printf('%06d', _rk) FROM _k${n} WHERE _up IS NULL ` +
+        `UNION ALL SELECT _k${n}._path, _w${n}._op || '.' || printf('%06d', _k${n}._rk) ` +
+        `FROM _k${n} JOIN _w${n} ON _k${n}._up = _w${n}._path)`;
+    }
+    const order = siblings === null ? "" : ` JOIN _w${n} ON _w${n}._path = ${h}._path`;
+    const final = `SELECT ${list} FROM ${h} CROSS JOIN ${target}${order} WHERE ${links}${filter}${tail}`;
     // WITH doit ouvrir l'instruction : bloc pris dans une opération ensembliste, ou
     // précédé d'un WITH de premier niveau → encapsulé dans une sous-requête.
     const compound = this.isWord(end, ...SET_OPS) || (k > 0 && this.isWord(k - 1, ...SET_OPS)) ||
       (k > 1 && this.isWord(k - 1, "ALL") && this.isWord(k - 2, "UNION"));
-    const q = this.reading();
-    const stmt = q.statements[q.statementOf(k)].start;
-    let depth = 0;
+    let depth = 0, stmt = k;
+    while (stmt > 0 && !this.isOp(stmt - 1, ";")) stmt--;
     for (let m = stmt; m < k; m++) depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
-    if (compound || (depth === 0 && this.isWord(stmt, "WITH"))) return `SELECT * FROM (${cte} ${final})`;
-    return `${cte} ${final}`;
+    const query = `WITH RECURSIVE ${ctes} ${final}`;
+    return (compound || (depth === 0 && this.isWord(stmt, "WITH")) ? `SELECT * FROM (${query})` : query) + rest;
   }
 
   rewriteOne(n) {
@@ -1441,15 +1649,19 @@ class Hierarchy extends Checker {
     for (const sel of blocks) {
       const { k, end } = sel;
       if (blocks.some((b) => k < b.k && b.k < end)) continue;   // du plus imbriqué vers l'extérieur
-      const text = this.translateBlock(sel, n);
-      if (text !== null) return this.src.slice(0, this.t[k][2]) + text + this.src.slice(this.t[end - 1][3]);
+      try {
+        const text = this.translateBlock(sel, n);
+        return this.src.slice(0, this.t[k][2]) + text + this.src.slice(this.t[end - 1][3]);
+      } catch (e) {
+        if (!(e instanceof NotSimulated)) throw e;
+      }
     }
     return null;
   }
 }
 
-// START WITH / CONNECT BY → WITH RECURSIVE. Les formes non prises en charge (jointure dans
-// le FROM, ORDER SIBLINGS BY, PRIOR hors CONNECT BY…) sont laissées telles quelles.
+// START WITH / CONNECT BY → WITH RECURSIVE. Les formes non prises en charge (voir Hierarchy)
+// sont laissées telles quelles.
 export function rewriteHierarchical(sql) {
   for (let n = 1; n < 50; n++) {
     const rewritten = new Hierarchy(sql).rewriteOne(n);
@@ -1457,6 +1669,12 @@ export function rewriteHierarchical(sql) {
     sql = rewritten;
   }
   return sql;
+}
+
+// Reste-t-il une requête hiérarchique non traduite (forme non simulée) dans ce texte traduit ?
+export function untranslatedHierarchy(sql) {
+  const r = new Rewriter(sql);
+  return r.t.some((_, m) => (r.isWord(m, "CONNECT") && r.isWord(m + 1, "BY")) || r.isWord(m, ...HIER_OPS));
 }
 
 // ── Requêtes entre parenthèses (membres ensemblistes, EXISTS, INSERT, CREATE … AS) ──
@@ -2028,6 +2246,15 @@ export function sqliteColumns(db, { quoted = true } = {}) {
     return names.map((n, i) => (kept.has(n) ? n : upper[i]));
   };
   return (name) => columnsOf(name);
+}
+
+// ORA_LOOP(n) : 1, ou ORA-01436 si une requête hiérarchique sans NOCYCLE a rencontré une boucle.
+export function oraLoop(n) {
+  if (n > 0) {
+    throw "ORA-01436: CONNECT BY loop in user data - une ligne est l'ancêtre d'elle-même : vérifiez de quel côté " +
+      "est PRIOR dans CONNECT BY, ou ajoutez NOCYCLE pour arrêter le parcours à la boucle.";
+  }
+  return 1;
 }
 
 // ORA_SINGLE(n) : 1 si la sous-requête a au plus une ligne, ORA-01427 sinon.
@@ -2854,7 +3081,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_TRIM: oraTrim, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
   ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
-  ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle,
+  ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle, ORA_LOOP: oraLoop,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.
