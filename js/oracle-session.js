@@ -33,7 +33,7 @@
 
 import {
   Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
-  scalarHeader, scalarMessage, schemaPrefixError,
+  scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN,
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
 import { canonCell } from "./canon.js";
@@ -256,7 +256,7 @@ export class Parser extends Rewriter {
 }
 
 function parseType(p) {
-  if (p.done() || p.t[p.k][0] !== "id") fail("ORA-02263: need to specify the datatype for this column");
+  if (p.done() || p.t[p.k][0] !== "id") fail(UNTYPED_COLUMN);
   const name = p.t[p.k][1].toUpperCase();
   p.k++;
   const args = [];
@@ -998,6 +998,33 @@ export class Session {
     return nullable;
   }
 
+  // Colonnes sans type d'une liste de CREATE TABLE ou d'ALTER TABLE … ADD, lue de gauche à
+  // droite comme Oracle : une erreur de syntaxe d'une colonne précédente (nom, ORA-00906…)
+  // passe avant ORA-02263, qui passe avant un type inconnu (ORA-00902, laissé à element). Une colonne qu'Oracle admet sans type, en lui donnant celui de la colonne
+  // référencée (clé étrangère) ou de son expression (virtuelle), est refusée explicitement.
+  typedColumns(parts) {
+    const kinds = parts.length ? parts[0].columnKinds(parts.map((q) => [q.k, q.end])) : [];
+    let inherited = false;
+    for (const [i, q] of parts.entries()) {
+      if (kinds[i] === "constraint") continue;
+      if (kinds[i] === "empty") break;
+      const probe = q.sub(q.k, q.end);
+      try {
+        probe.name();
+        if (kinds[i] === "typed") parseType(probe);
+      } catch (e) {
+        // Erreur de syntaxe : la première qu'Oracle signale (une colonne « inherited » qui
+        // précède est valide sous Oracle) ; un type inconnu (ORA-00902) passe après ORA-02263.
+        if (!(e instanceof SessionError) || !e.message.startsWith("ORA-00902")) throw e;
+      }
+      if (kinds[i] === "untyped") fail(UNTYPED_COLUMN);
+      if (kinds[i] === "inherited") inherited = true;
+    }
+    if (inherited) {
+      fail(`${NOT_SIMULATED}colonne sans type (clé étrangère ou colonne virtuelle) : déclarez son type`);
+    }
+  }
+
   // Élément de CREATE TABLE ou de ALTER TABLE … ADD.
   element(p, cols, constraints) {
     if (p.done()) fail("ORA-00904: invalid identifier");
@@ -1242,6 +1269,7 @@ export class Session {
     p.finish();
     const cols = [];
     const constraints = [];
+    this.typedColumns(p.splitTop(a, b).map(([x, y]) => p.sub(x, y)));
     for (const [x, y] of p.splitTop(a, b)) this.element(p.sub(x, y), cols, constraints);
     if (!cols.length) fail("ORA-00904: invalid identifier - aucune colonne");
     const table = { key: name.toUpperCase(), name, cols: [], cons: [], created: false };
@@ -1275,7 +1303,9 @@ export class Session {
     const added = [];
     if (p.accept("ADD")) {
       const cols = [];
-      for (const part of this.items(p)) this.element(part, cols, added);
+      const parts = this.items(p);
+      this.typedColumns(parts);
+      for (const part of parts) this.element(part, cols, added);
       this.addColumns(table, cols);
       this.addConstraints(table, added);
     } else if (p.accept("MODIFY")) {
