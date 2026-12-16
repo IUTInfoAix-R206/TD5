@@ -431,16 +431,9 @@ function misusedAggregate(q, fn) {
   const calls = q.calls(fn);
   const nested = calls.find(({ k }) => q.info[k].agg > 0) ??
     [...AGGREGATES].flatMap((a) => q.calls(a)).find(({ k }) => q.info[k].agg > 0);
-  if (nested) {
-    const k = nested.k;
-    const outer = [...AGGREGATES].flatMap((a) => q.calls(a))
-      .find((c) => q.info[c.k].agg === 0 && c.k < k && c.close > nested.close);
-    const text = outer ? q.src.slice(q.t[outer.k][2], q.t[outer.close][3]) : `${fn}(…)`;
-    if (q.groupBlocks.has(q.info[k].block)) {
-      return `Agrégats imbriqués (${text}) : Oracle les accepte avec GROUP BY, mais la version web ` +
-        "ne les simule pas. Passez par une sous-requête dans le FROM : " +
-        "SELECT MAX(nb) FROM (SELECT COUNT(*) AS nb FROM … GROUP BY …) T.";
-    }
+  // Avec GROUP BY, un agrégat imbriqué est traduit (Nested, oracle-compat.js) : seul reste ici
+  // celui d'un bloc sans GROUP BY, que checkOracle refuse d'ordinaire avant.
+  if (nested && !q.groupBlocks.has(q.info[nested.k].block)) {
     return "ORA-00978: nested group function without GROUP BY - un agrégat d'agrégat (MAX(COUNT(*))) " +
       "porte sur les valeurs de chaque groupe : il faut un GROUP BY qui définit ces groupes.";
   }

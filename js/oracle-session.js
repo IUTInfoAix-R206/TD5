@@ -37,7 +37,8 @@ import {
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
 import { canonCell } from "./canon.js";
-import { explainError, schemaOf } from "./error-explain.js";
+import { explainError, explainStrict, schemaOf } from "./error-explain.js";
+import { readDml } from "./oracle-dml.js";
 import { collect } from "./execute.js";
 import { RESERVED } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
@@ -53,7 +54,7 @@ const FLOAT_TYPES = ["FLOAT", "REAL", "BINARY_FLOAT", "BINARY_DOUBLE"];
 const TEXT_TYPES = ["VARCHAR2", "VARCHAR", "NVARCHAR2", "CHAR", "NCHAR"];
 
 // Commandes SQL*Plus : elles se terminent à la fin de la ligne.
-const COMMAND = "(?:PROMPT|REM|REMARK|EXIT|QUIT|DESC|DESCRIBE|SHOW|COLUMN|SPOOL)(?=[ \\t;\\r\\n]|$)[^\\n]*" +
+const COMMAND = "(?:PROMPT|REM|REMARK|EXIT|QUIT|DESC|DESCRIBE|SHOW|COLUMN|SPOOL|START)(?=[ \\t;\\r\\n]|$)[^\\n]*" +
   "|SET[ \\t]+(?!TRANSACTION\\b|CONSTRAINTS?\\b)[^\\n]*";
 const COMMAND_AT = new RegExp(COMMAND, "iy");
 const COMMAND_START = new RegExp(`^(?:${COMMAND})`, "i");
@@ -412,6 +413,15 @@ export class Session {
       const m = /^DESC(?:RIBE)?\s+(\S+?)\s*;?$/i.exec(statement);
       if (m) return this.describe(unquote(m[1]));
       if (/^DESC/i.test(statement)) fail("SP2-0565: Illegal identifier.");
+      // START fichier : lance un fichier de commandes, absent de la page (START TRANSACTION
+      // n'existe pas sous Oracle : une transaction commence avec le premier LMD).
+      const start = /^START(?:\s+(\S+?))?\s*;?\s*$/i.exec(statement);
+      if (start) {
+        if (!start[1]) fail("SP2-1506: START, @ or @@ command has no arguments");
+        fail(`SP2-0310: unable to open file "${start[1]}${/\.[^./\\]*$/.test(start[1]) ? "" : ".sql"}" - ` +
+          "START lance un fichier de commandes SQL*Plus ; une transaction commence d'elle-même avec le " +
+          "premier INSERT, UPDATE ou DELETE et se termine par COMMIT ou ROLLBACK.");
+      }
       return null;
     }
     const p = new Parser(statement);
@@ -617,11 +627,17 @@ export class Session {
   }
 
   dml(statement) {
+    const form = readDml(statement, (name) => find(this.tables, name)?.cols.map((c) => c.key) ?? null);
+    if (form.error) {
+      if (form.table && !find(this.tables, form.table) && !find(this.views, form.table)) fail(this.noTable(form.table));
+      fail(form.error);
+    }
+    if (form.multi) return this.multiInsert(statement, form.multi);
     let verb = null, target = null, p = null;
     const prepare = () => {
-      p = new Parser(statement);
+      p = new Parser(form.sql);
       verb = p.t[0][1].toUpperCase();
-      let sql = statement;
+      let sql = form.sql;
       p.k = 1;
       if (verb === "INSERT") {
         if (!p.accept("INTO")) fail("ORA-00925: missing INTO keyword");
@@ -646,6 +662,64 @@ export class Session {
       return sql;
     };
     this.asOracle(statement, prepare, (message) => this.explain(message, statement, verb, target, p));
+    return null;
+  }
+
+  // INSERT ALL | FIRST (plan de readDml) : la requête source est lue une fois, dans une table
+  // temporaire, puis chaque INTO devient INSERT INTO … SELECT <VALUES> FROM la source, filtré
+  // par sa condition (FIRST : première condition vraie ; ELSE : aucune). Tout ou rien.
+  multiInsert(statement, { first, branches, source }) {
+    const schema = () => schemaOf(this.db);
+    const strict = checkOracle(statement, this.quoted, schema);
+    if (strict) fail(explainStrict(statement, strict, schema));
+    for (const { intos } of branches) {
+      for (const { table } of intos) {
+        const name = unquote(table.replace(/^.*\./, ""));
+        if (DICTIONARY_KEYS.includes(name.toUpperCase())) {
+          fail("ORA-01031: insufficient privileges - le dictionnaire ne se modifie pas");
+        }
+        if (!find(this.tables, name) && !find(this.views, name)) fail(this.noTable(name));
+      }
+    }
+    const conditions = branches.filter((b) => b.when !== null && b.when !== "ELSE").map((b) => b.when);
+    const chosen = () => `CASE ${conditions.map((c, j) => `WHEN ${c} THEN ${first ? j + 1 : 1}`).join(" ")} ELSE 0 END`;
+    const run = (sql, target) => {
+      try {
+        this.sql(sql);
+      } catch (e) {
+        if (!(e instanceof SessionError) || e.interrupted) throw e;
+        fail(this.explain(scalarMessage(e.message, statement), statement, "INSERT", target));
+      }
+    };
+    this.begin();
+    this.sql("SAVEPOINT ora__multi");
+    try {
+      run(`CREATE TEMP TABLE ora__src AS ${translateOracle(source)}`, null);
+      let index = 0;
+      for (const { when, intos } of branches) {
+        let where = "";
+        if (when === "ELSE") where = ` WHERE ${chosen()} = 0`;
+        else if (when !== null) where = first ? ` WHERE ${chosen()} = ${++index}` : ` WHERE ${when}`;
+        for (const { table, columns, values } of intos) {
+          const select = translateOracle(`SELECT ${values ?? "*"} FROM ora__src${where}`);
+          run(`INSERT INTO ${table}${columns === null ? "" : ` (${columns})`} ${select}`, table);
+        }
+      }
+      this.sql("DROP TABLE temp.ora__src");
+    } catch (e) {
+      if (this.inTransaction) {
+        try {
+          this.sql("ROLLBACK TO ora__multi");
+          this.sql("RELEASE ora__multi");
+          this.refreshViews();
+        } catch {
+          this.rollback();
+        }
+      }
+      throw e;
+    }
+    this.sql("RELEASE ora__multi");
+    this.revalidate(statement);
     return null;
   }
 
