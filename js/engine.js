@@ -12,7 +12,7 @@
 
 import { registerOracleFunctions, setupOracle, hourOnly, scalarHeader } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
-import { runSessionAnswer } from "./session-grade.js";
+import { runSessionAnswer, hasDdl, runDdlScript } from "./session-grade.js";
 import { executeAll } from "./execute.js";
 
 let SQL = null;
@@ -32,10 +32,12 @@ export async function initEngine(schemaUrl, insertUrl, loaded = null) {
   if (insert.trim()) db.run(insert);
   snapshot = db.export();
   schemaCache = null;
+  oracleScript = null; // initSession le donne, s'il y en a un, pour cette base-ci
   db.close();
 }
 
-// Questions LDD/LMD : script Oracle des données (point de départ de chaque session).
+// Script Oracle des données : point de départ de chaque session (questions LDD/LMD, et LDD
+// saisi dans une requête, voir runQueryTranslated).
 export async function initSession(oracleUrl) {
   oracleScript = await fetch(oracleUrl).then((r) => r.text());
 }
@@ -66,6 +68,11 @@ export function runQueryTranslated(sql, mode = "sql") {
   if (!SQL || !snapshot) {
     return { error: "Le moteur SQL est encore en cours de chargement : réessayez dans un instant." };
   }
+  // LDD (CREATE, ALTER, DROP…) : la session simulée, partie des données d'origine, le lit
+  // comme Oracle (types, contraintes, dictionnaire), comme dans les bacs à sable.
+  if (mode !== "algebra" && oracleScript !== null && hasDdl(sql)) {
+    return { ...runDdlScript(SQL, oracleScript, sql, hourOnly), translated: null };
+  }
   const db = new SQL.Database(snapshot);
   // Fonctions ORA_* : elles ne sont pas dans l'instantané, seulement la table DUAL.
   registerOracleFunctions(db);
@@ -86,6 +93,12 @@ export function runQueryTranslated(sql, mode = "sql") {
   } finally {
     db.close();
   }
+}
+
+// Garde de déterminisme du générateur (webtd-run.mjs) pour un script passé par la session
+// (translated: null) : le même script, lignes non ordonnées produites dans l'ordre inverse.
+export function runDdlReversed(sql) {
+  return runDdlScript(SQL, oracleScript, sql, hourOnly, { reverse: true });
 }
 
 // Schéma de la base, pour l'autocomplétion : { tables:[...], columns:{table:[...]},

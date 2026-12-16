@@ -528,6 +528,9 @@ export class Session {
     // Noms écrits entre guillemets avec des minuscules ("Tq", "Col") dans un CREATE ou un ALTER
     // réussi : la session les connaît ensuite avec cette casse (checkOracle, known).
     this.quoted = new Set();
+    // Compteur des garde-fous (execute.js) partagé par les instructions d'un script, s'il est
+    // fixé (runDdlScript) ; sinon chaque instruction a le sien.
+    this.spent = undefined;
     this.inTransaction = false;
     for (const [name, cols] of DICTIONARY) {
       this.sql(`CREATE TEMP TABLE ${name} (${cols.map(quote).join(", ")})`);
@@ -541,7 +544,7 @@ export class Session {
     let stmt = null;
     try {
       stmt = this.db.prepare(text);
-      const rows = collect(stmt);
+      const rows = collect(stmt, this.spent);
       return [stmt.getColumnNames().map(scalarHeader), rows];
     } catch (e) {
       if (e instanceof SessionError) throw e;
@@ -771,6 +774,7 @@ export class Session {
       // La session écrit tout nom entre crochets : en-têtes toujours en majuscules.
       columns: sqliteColumns(this.db, { quoted: false }),
       explain,
+      spent: this.spent,
     });
     if (r.error) fail(r.error, r.interrupted);
     this.revalidate(statement);

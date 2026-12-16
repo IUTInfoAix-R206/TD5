@@ -569,7 +569,7 @@ export class Rewriter {
     return hours ? `ORA_NOT_DATE(${text}, ${this.t[m + 2][1]})` : null;
   }
 
-  transform(i, j, top = false) {
+  transform(i, j) {
     const out = [];
     let k = i;
     let prev = null;        // début de l'expression précédente
@@ -577,26 +577,6 @@ export class Rewriter {
     let assigning = false;  // dans UPDATE … SET : « = » affecte, il ne compare pas
     while (k < j) {
       if (k > i) out.push(this.gap(k - 1, k));
-      const statementStart = top && (k === 0 || this.isOp(k - 1, ";"));
-      if (statementStart && this.isWord(k, "CREATE", "ALTER") && this.isWord(k + 1, "TABLE")) {
-        let m = k, depth = 0, as = -1;
-        while (m < j - 1 && !(depth === 0 && this.isOp(m, ";"))) {
-          if (depth === 0 && as < 0 && this.isWord(m, "AS")) as = m;
-          depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
-          m++;
-        }
-        if (as < 0 || !this.isWord(k, "CREATE")) {
-          out.push(this.src.slice(this.t[k][2], this.t[m][3]));
-          k = m + 1;
-          continue;
-        }
-        // CREATE TABLE … AS requête : la définition reste intacte, la requête est traduite.
-        const end = this.isOp(m, ";") ? m : m + 1;
-        out.push(this.src.slice(this.t[k][2], this.t[as][3]) + this.gap(as, as + 1));
-        out.push(this.transform(as + 1, end));
-        k = end;
-        continue;
-      }
       if (this.isWord(k, "ORDER") && this.isWord(k + 1, "BY")) {
         const res = this.orderBy(k, j);
         if (res !== null) {
@@ -650,7 +630,7 @@ export class Rewriter {
 
   run() {
     if (this.t.length === 0) return this.src;
-    const body = this.transform(0, this.t.length, true);
+    const body = this.transform(0, this.t.length);
     return this.src.slice(0, this.t[0][2]) + body + this.src.slice(this.t[this.t.length - 1][3]);
   }
 }
@@ -1383,55 +1363,6 @@ class Checker extends Rewriter {
     return null;
   }
 
-  // CREATE TABLE (sauf … AS requête) et ALTER TABLE … ADD : une colonne sans type est refusée
-  // par Oracle (ORA-02263) ; SQLite, lui, la crée sans affinité.
-  untypedColumn() {
-    for (let s = 0; s < this.t.length; s++) {
-      if (s > 0 && !this.isOp(s - 1, ";")) continue;
-      let end = s;
-      while (end < this.t.length && !this.isOp(end, ";")) end++;
-      let items = null;
-      if (this.isWord(s, "CREATE") && this.isWord(s + 1, "TABLE", "GLOBAL", "PRIVATE")) {
-        // Liste de colonnes : la parenthèse qui suit le nom [schéma.]table ; avec un AS de
-        // premier niveau après elle, c'est CREATE TABLE t (a, b) [clauses] AS requête.
-        let k = s + 1;
-        while (k < end && !this.isWord(k, "TABLE")) k++;
-        k += this.isWord(k + 1, "IF") && this.isWord(k + 2, "NOT") && this.isWord(k + 3, "EXISTS") ? 4 : 1;
-        k += this.isOp(k + 1, ".") ? 3 : 1;
-        const close = this.isOp(k, "(") ? this.matchParen(k, end) : null;
-        let query = false;
-        for (let m = (close ?? end) + 1, depth = 0; m < end && !query; m++) {
-          depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
-          query = depth === 0 && this.isWord(m, "AS");
-        }
-        if (close !== null && !query) items = this.splitTop(k + 1, close);
-      } else if (this.isWord(s, "ALTER") && this.isWord(s + 1, "TABLE")) {
-        let k = s + 2;
-        while (k < end && !this.isWord(k, "ADD")) k++;
-        if (k + 1 < end && this.isOp(k + 1, "(")) {
-          const close = this.matchParen(k + 1, end);
-          if (close !== null) items = this.splitTop(k + 2, close);
-        } else if (k + 1 < end) {
-          items = [[k + 1, end]];
-        }
-      }
-      if (!items) continue;
-      // Comme Oracle, de gauche à droite : un élément vide ou un VARCHAR2 sans taille (erreurs
-      // de syntaxe, ORA-00906…) avant la colonne sans type passent devant ORA-02263, de même
-      // un nom réservé (CREATE TABLE t (SELECT) : ORA-03050) ; ces erreurs restent aux autres.
-      const kinds = this.columnKinds(items);
-      const at = kinds.findIndex((kind, i) => kind === "empty" || kind === "untyped" ||
-        (kind === "typed" && this.isWord(items[i][0] + 1, "VARCHAR2", "VARCHAR", "NVARCHAR2") &&
-          !this.isOp(items[i][0] + 2, "(")));
-      if (at < 0 || kinds[at] !== "untyped") continue;
-      const name = this.t[items[at][0]][1];
-      if (this.t[items[at][0]][0] === "id" && RESERVED.has(name.toUpperCase())) continue;
-      return `${UNTYPED_COLUMN} - la colonne ${name} n'a pas de type : précisez-le ` +
-        `(${name} NUMBER, ${name} VARCHAR2(30), ${name} DATE…)`;
-    }
-    return null;
-  }
-
   // Opérateurs d'autres langages, refusés par Oracle avant toute autre analyse : % (lu comme un
   // caractère invalide, ORA-00911, selon ce qui le précède) et == ou === (ORA-00936 ; SQLite
   // accepte ==). Hors des chaînes : LIKE '%A%' reste permis.
@@ -1498,7 +1429,7 @@ class Checker extends Rewriter {
   runChecks() {
     const foreign = this.foreignOperators() ?? checkClauses(this) ?? checkRecursive(this);
     if (foreign) return foreign;
-    const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames() ?? this.untypedColumn();
+    const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames();
     if (prefixed) return prefixed;
     // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
     // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).

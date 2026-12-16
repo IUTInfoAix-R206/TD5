@@ -42,8 +42,8 @@ export function collect(stmt, spent = budget(), map = null) {
 
 // Exécute toutes les instructions de sql : { cols, rows } de la dernière, ou null s'il n'y en a
 // aucune (texte vide, commentaires seuls). Lève Interrupted ou l'erreur de SQLite.
-export function executeAll(db, sql, map = null) {
-  const spent = budget();
+// spent : compteur d'un script plus large (runDdlScript), sinon un compteur neuf.
+export function executeAll(db, sql, map = null, spent = budget()) {
   let last = null;
   for (const stmt of db.iterateStatements(sql)) {
     try {

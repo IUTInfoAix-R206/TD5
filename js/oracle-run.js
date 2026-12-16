@@ -26,12 +26,13 @@ import { executeAll } from "./execute.js";
 //            l'appelant, déjà rédigé) ;
 //   columns  colonnes d'une table ou d'une vue pour développer les * (sqliteColumns) ;
 //   explain  (message SQLite, sans nom interne) → message d'Oracle expliqué ; défaut : explainError ;
-//   map      transformation de chaque cellule (heures seules de la page : hourOnly).
+//   map      transformation de chaque cellule (heures seules de la page : hourOnly) ;
+//   spent    compteur des garde-fous (execute.js budget()) partagé avec d'autres instructions.
 // Rend { cols, rows, translated } (empty: true si le texte n'a aucune instruction), ou
 // { error } ; une interruption par les garde-fous rend { error, interrupted: true }, son
 // message tel quel.
 export function runOracle(db, statement, {
-  known = null, prepare = null, columns = null, explain = null, map = null,
+  known = null, prepare = null, columns = null, explain = null, map = null, spent = undefined,
 } = {}) {
   let tables = null;
   const schema = () => (tables ??= schemaOf(db));
@@ -41,7 +42,7 @@ export function runOracle(db, statement, {
   let translated = null;
   try {
     translated = translateOracle(prepared);
-    const last = executeAll(db, translated, map);
+    const last = executeAll(db, translated, map, spent);
     if (!last) return { cols: [], rows: [], empty: true, translated };
     return { cols: oracleHeaders(statement, last.cols, columns ?? sqliteColumns(db)), rows: last.rows, translated };
   } catch (e) {

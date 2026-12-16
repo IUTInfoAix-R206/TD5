@@ -10,6 +10,7 @@
 
 import { Session, splitScript } from "./oracle-session.js";
 import { sha256Hex } from "./canon.js";
+import { budget } from "./execute.js";
 
 // Mêmes expressions que RE_QUERY et RE_VIEW_DDL de scripts/session-expect.mjs.
 const RE_QUERY = /^\s*\(*\s*(?:SELECT|WITH)\b/i;
@@ -22,6 +23,38 @@ export function viewStatements(script) {
 // Dernier résultat d'une requête d'interrogation (pas d'un DESCRIBE).
 export function lastResult(steps) {
   return steps.filter((s) => s.rows && RE_QUERY.test(s.sql)).pop() ?? null;
+}
+
+// LDD saisi dans une page de requêtes : un script dont une instruction commence par l'un de ces
+// mots passe par la session (runDdlScript), comme dans les bacs à sable.
+const RE_DDL = /^\s*(?:CREATE|ALTER|DROP|TRUNCATE|RENAME|COMMENT)\b/i;
+
+export function hasDdl(script) {
+  return splitScript(script).some((s) => RE_DDL.test(s));
+}
+
+// Exécute un script de page qui contient du LDD dans une session neuve, partie des données
+// d'origine (dataScript : data/oracle.sql). Rendu comme runQuery : { error, interrupted? } de la
+// première instruction refusée, qui arrête le script, sinon { cols, rows } de la dernière
+// instruction si c'est une requête (rien après du LDD ou du LMD), chaque cellule passée par map.
+// Les garde-fous d'execute.js valent pour tout le script, comme sur le chemin des requêtes :
+// un seul compteur (session.spent), MAX_ROWS lignes et MAX_MS millisecondes au total.
+export function runDdlScript(SQL, dataScript, script, map = (v) => v, { reverse = false } = {}) {
+  const session = startSession(SQL, dataScript, []);
+  try {
+    // Garde de déterminisme du générateur (webtd-run.mjs) : lignes non ordonnées à l'envers.
+    if (reverse) session.sql("PRAGMA reverse_unordered_selects = ON");
+    session.spent = budget();
+    let last = null;
+    for (const statement of splitScript(script)) {
+      last = session.execute(statement);
+      if (last.error) return { error: last.error, ...(last.interrupted && { interrupted: true }) };
+    }
+    if (!last?.rows || !RE_QUERY.test(last.sql)) return { cols: [], rows: [] };
+    return { cols: last.cols, rows: last.rows.map((row) => row.map(map)) };
+  } finally {
+    session.close();
+  }
 }
 
 // Prérequis pas encore réussis : la question reste bloquée tant que la liste n'est pas vide.

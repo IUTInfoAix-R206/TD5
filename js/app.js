@@ -196,7 +196,7 @@ function renderHowItWorks(root) {
        <strong>Enregistrer ma feuille</strong> les télécharge dans un fichier .${isAlg ? "algebre" : "sql"}, et
        <strong>Reprendre une feuille</strong> les recharge, par exemple sur un autre poste.</p>
     ${isAlg ? "<p>La notation de référence est imposée (voir le rappel de syntaxe) ; toute erreur est signalée précisément avec le numéro de ligne.</p>" : ""}
-    ${questions.database.oracleFile ? `<p>Les questions qui <strong>modifient le schéma ou les données</strong> (ALTER, CREATE,
+    ${questions.sections.some((s) => s.items.some((item) => item.session)) ? `<p>Les questions qui <strong>modifient le schéma ou les données</strong> (ALTER, CREATE,
        UPDATE…) acceptent plusieurs instructions, comme SQL*Plus. Elles sont notées sur
        <strong>l'état de la base</strong> obtenu, pas sur le texte de la réponse. Chacune part des données
        d'origine, ou de l'état obtenu après vos réponses aux questions indiquées : elle reste
