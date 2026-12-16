@@ -36,6 +36,7 @@ import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functio
 import { readQuery } from "./query-reading.js";
 import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
 import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
+import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -1494,7 +1495,7 @@ class Checker extends Rewriter {
   }
 
   runChecks() {
-    const foreign = this.foreignOperators() ?? checkClauses(this);
+    const foreign = this.foreignOperators() ?? checkClauses(this) ?? checkRecursive(this);
     if (foreign) return foreign;
     const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames() ?? this.untypedColumn();
     if (prefixed) return prefixed;
@@ -2014,7 +2015,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteClauseOrder(sql)))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteClauseOrder(sql))))))))));
 }
 
 // DROP TABLE|VIEW IF EXISTS S.T : la page n'a pas d'autre schéma, Oracle ne fait rien.

@@ -11,7 +11,9 @@
 //   - ORDER BY sans FETCH ni OFFSET dans une requête entre parenthèses qui n'est ni une table
 //     dérivée du FROM ni un WITH (sous-requête de IN, EXISTS, comparaison ou SELECT, branche
 //     d'une opération ensembliste, CREATE … AS (…), INSERT INTO t (…)) : ORA-00907 ; vue en
-//     ligne de MERGE … USING (…), UPDATE (…) ou DELETE FROM (…) admise.
+//     ligne de MERGE … USING (…), UPDATE (…) ou DELETE FROM (…) admise ;
+//   - LIMIT n (MySQL, PostgreSQL, SQLite) : ORA-03049 (ORA-03047, ORA-00907 : limitClause) ;
+//     SELECT TOP n (SQL Server) : ORA-00923.
 // Tests : scripts/test-oracle-clauses.mjs ; sous Oracle, sonde « ordre des clauses ».
 import { Rewriter } from "./oracle-compat.js";
 
@@ -48,6 +50,8 @@ export function checkClauses(r) {
   const t = r.t;
   const reading = r.reading();
   for (const sel of reading.selects) {
+    const limit = limitClause(r, reading, sel);
+    if (limit) return limit;
     // Clause écrite deux fois au premier niveau du bloc.
     const seen = new Set();
     for (let m = sel.k + 1, depth = 0; m < sel.end; m++) {
@@ -88,4 +92,44 @@ export function checkClauses(r) {
     }
   }
   return null;
+}
+
+// ── LIMIT et TOP (autres SGBD) ───────────────────────────────────────────────
+
+const LIMIT_HINT = "Oracle n'a pas de LIMIT (MySQL, PostgreSQL, SQLite) : pour garder les n premières lignes, " +
+  "écrivez FETCH FIRST n ROWS ONLY à la fin de la requête, après ORDER BY (OFFSET m ROWS FETCH NEXT n ROWS " +
+  "ONLY pour sauter m lignes).";
+
+// SELECT [DISTINCT] TOP n … (SQL Server) : ORA-00923. … LIMIT n (ou ALL) : ORA-03049 sur LIMIT ;
+// juste après une table du FROM, Oracle lit LIMIT comme son alias et refuse le nombre
+// (ORA-03047) ; entre parenthèses, il attend la « ) » (ORA-00907). Après START WITH et
+// CONNECT BY (sans ORDER BY ensuite), Oracle cite le premier mot de ces clauses (« '...START' »).
+function limitClause(r, reading, sel) {
+  const t = r.t;
+  const top = sel.k + (r.isWord(sel.k + 1, "DISTINCT", "UNIQUE", "ALL") ? 2 : 1);
+  if (r.isWord(top, "TOP") && t[top + 1]?.[0] === "num") {
+    return "ORA-00923: FROM keyword not found where expected - TOP n est la syntaxe de SQL Server : Oracle " +
+      "garde les n premières lignes par FETCH FIRST n ROWS ONLY, à la fin de la requête (après ORDER BY).";
+  }
+  const k = sel.clauses.LIMIT;
+  const num = t[k + 1]?.[0] === "num", paren = r.isOp(k + 1, "(");
+  if (k === undefined || !(num || paren || r.isOp(k + 1, "-") || r.isWord(k + 1, "ALL"))) return null;
+  if (reading.blocks[reading.blockOf(sel.k)].kind !== "top") {
+    return `ORA-00907: missing right parenthesis - ${LIMIT_HINT}`;
+  }
+  if ((num || paren) && sel.from.some((f) => f.after === k)) {
+    const what = num ? `ORA-03047: number '${t[k + 1][1]}'` : "ORA-03048: SQL reserved word '('";
+    return `${what} is not syntactically valid following '${r.before(k + 1)}' - ` +
+      `Oracle lit LIMIT comme un alias de la table. ${LIMIT_HINT}`;
+  }
+  const c = sel.clauses;
+  let cited = r.before(k);
+  if ("START" in c && "CONNECT" in c && Math.max(c.START, c.CONNECT) < k) {
+    // Après la hiérarchie, la citation repart d'ORDER BY, FETCH ou OFFSET s'il y en a un.
+    const tail = ["ORDER", "FETCH", "OFFSET"].map((x) => c[x]).filter((p) => p > Math.max(c.START, c.CONNECT) && p < k);
+    const lead = Math.min(...["START", "CONNECT", "GROUP", "HAVING"].filter((x) => c[x] < k).map((x) => c[x]));
+    const text = tail.length ? r.src.slice(t[Math.min(...tail)][2], t[k][2]) : "";
+    cited = !tail.length ? `...${t[lead][1].toUpperCase()}` : text.length <= 30 ? `...${text}` : cited;
+  }
+  return `ORA-03049: SQL keyword 'LIMIT' is not syntactically valid following '${cited}' - ${LIMIT_HINT}`;
 }

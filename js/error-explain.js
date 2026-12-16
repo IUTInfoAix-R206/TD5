@@ -253,6 +253,8 @@ export const HIERARCHY_NOT_SIMULATED = "Cette forme de requête hiérarchique n'
 const TIES_NOT_SIMULATED = "FETCH … WITH TIES n'est pas simulé ici (simulé : une requête SELECT, " +
   "ou une sous-requête qui ne cite pas la requête qui l'englobe, avec ORDER BY) : exécutez cette " +
   "requête sous Oracle, ou comparez à la valeur de la n-ième ligne (… >= ALL (SELECT …), MAX).";
+const RECURSIVE_WINDOW = "Une fonction analytique (… OVER (…)) dans l'étape récursive d'un WITH n'est pas " +
+  "simulée ici : exécutez cette requête sous Oracle, ou appliquez la fonction dans la requête qui lit le WITH.";
 
 const NOT_SIMULATED = [
   [/\bROWNUM\b/i, "ROWNUM n'est pas simulé : utilisez FETCH FIRST n ROWS ONLY (après ORDER BY)."],
@@ -771,6 +773,7 @@ function explain(sql, message, schema) {
     if (window) return window;
   }
   if (/near "FETCH": syntax error/i.test(message) && /\bWITH\s+TIES\b/i.test(code)) return TIES_NOT_SIMULATED;
+  if (/cannot use window functions in recursive queries/i.test(message)) return RECURSIVE_WINDOW;
   if ((m = /wrong number of arguments to function (\w+)\(\)/i.exec(message))) return wrongArguments(q, m[1]);
   if ((m = /no such function: (\w+)/i.exec(message))) return noFunction(q, m[1], sql);
   if ((m = /sub-select returns (\d+) columns - expected 1/i.exec(message))) {
