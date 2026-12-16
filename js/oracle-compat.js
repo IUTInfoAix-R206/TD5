@@ -35,6 +35,7 @@ import { rewriteQuantifiers } from "./sql-quantifiers.js";
 import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
 import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
+import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -1493,7 +1494,7 @@ class Checker extends Rewriter {
   }
 
   runChecks() {
-    const foreign = this.foreignOperators();
+    const foreign = this.foreignOperators() ?? checkClauses(this);
     if (foreign) return foreign;
     const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames() ?? this.untypedColumn();
     if (prefixed) return prefixed;
@@ -2013,7 +2014,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(sql))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteClauseOrder(sql)))))))));
 }
 
 // DROP TABLE|VIEW IF EXISTS S.T : la page n'a pas d'autre schéma, Oracle ne fait rien.
