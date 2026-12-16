@@ -34,6 +34,7 @@
 import { rewriteQuantifiers } from "./sql-quantifiers.js";
 import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
+import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -1524,7 +1525,7 @@ class Checker extends Rewriter {
       return `ORA-00904: ${this.t[unknown[0]][1]}: invalid identifier - entre guillemets doubles, un identifiant ` +
         "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
-    const call = this.functionCalls();
+    const call = this.functionCalls() ?? checkWindows(this);
     if (call) return call;
     const values = this.valuesColumn();
     if (values) return values;
@@ -2012,7 +2013,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(sql)))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(sql))))))));
 }
 
 // DROP TABLE|VIEW IF EXISTS S.T : la page n'a pas d'autre schéma, Oracle ne fait rien.

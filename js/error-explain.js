@@ -249,6 +249,10 @@ export const HIERARCHY_NOT_SIMULATED = "Cette forme de requête hiérarchique n'
   "une table, ou des tables reliées par JOIN, dans le FROM, sans sous-requête dans CONNECT BY ni " +
   "CONNECT_BY_ISCYCLE) : sinon, utilisez une requête récursive WITH.";
 
+// FETCH … WITH TIES laissé par la traduction (oracle-analytic.js) : SQLite bute sur FETCH.
+const TIES_NOT_SIMULATED = "FETCH … WITH TIES n'est pas simulé ici (simulé : une requête SELECT, " +
+  "ou une sous-requête qui ne cite pas la requête qui l'englobe, avec ORDER BY) : exécutez cette " +
+  "requête sous Oracle, ou comparez à la valeur de la n-ième ligne (… >= ALL (SELECT …), MAX).";
 
 const NOT_SIMULATED = [
   [/\bROWNUM\b/i, "ROWNUM n'est pas simulé : utilisez FETCH FIRST n ROWS ONLY (après ORDER BY)."],
@@ -448,6 +452,57 @@ function misusedAggregate(q, fn) {
   return `${head} - ${where} teste les lignes une à une, avant tout calcul d'agrégat : ${fn}(…) n'y a ` +
     `pas de sens. Comparez à une sous-requête (… = (SELECT ${fn}(…) FROM …)) ou, pour une condition ` +
     "sur des groupes, utilisez HAVING après GROUP BY.";
+}
+
+// ── Fonctions analytiques ────────────────────────────────────────────────────
+
+// Fonction analytique (… OVER (…)) hors du SELECT et de l'ORDER BY, ou argument d'un agrégat :
+// SQLite dit « misuse of window function ». Oracle cite la première du texte : dans WHERE, ON,
+// GROUP BY, START WITH, CONNECT BY ou SET, ORA-00934 pour un agrégat (SUM(…) OVER),
+// ORA-30483 pour une fonction de fenêtrage ; dans HAVING ou un agrégat, toujours ORA-30483.
+const ROW_CLAUSES = { WHERE: "WHERE", ON: "ON", GROUP: "GROUP BY", START: "START WITH", CONNECT: "CONNECT BY", SET: "SET" };
+function misusedWindow(q) {
+  const reading = readQuery(q);
+  for (let k = 0; k + 1 < q.t.length; k++) {
+    const name = q.word(k);
+    if (!name || !q.isOp(k + 1, "(") || q.isOp(k - 1, ".")) continue;
+    const close = q.matchParen(k + 1, q.t.length);
+    if (close === null || q.word(close + 1) !== "OVER") continue;
+    let clause = q.info[k].clause;
+    const sel = reading.selectOf(k);
+    if (sel) {
+      const before = Object.entries(sel.clauses).filter(([, p]) => p < k).sort((a, b) => b[1] - a[1]);
+      clause = before.length ? before[0][0] : "SELECT";
+      if (sel.ons.some(([a, b]) => k >= a && k < b)) clause = "ON";
+    }
+    const call = `${name}(…) OVER (…)`;
+    if (q.info[k].agg > 0 || clause === "HAVING") {
+      return "ORA-30483: window  functions are not allowed here - une fonction analytique se calcule en " +
+        `dernier, sur les lignes du résultat : ${call} ne peut être ni l'argument d'un agrégat ni dans ` +
+        "HAVING. Calculez-la dans une sous-requête du FROM, puis utilisez sa colonne au-dessus.";
+    }
+    if (!(clause in ROW_CLAUSES)) continue;
+    const where = ROW_CLAUSES[clause];
+    const head = AGGREGATES.has(name) ? "ORA-00934: group function is not allowed here"
+      : "ORA-30483: window  functions are not allowed here";
+    return `${head} - ${call} se calcule sur les lignes du résultat, après ${where === "SET" ? "la lecture des lignes" : where} : ` +
+      "il n'a sa place que dans le SELECT et l'ORDER BY. Calculez-le dans une sous-requête du FROM " +
+      "(SELECT …, " + call + " AS x FROM …), puis filtrez sur x au-dessus.";
+  }
+  return null;
+}
+
+// Agrégat DISTINCT dans une fenêtre que la traduction n'a pas réécrit (SUM, AVG… : seuls COUNT,
+// MIN et MAX le sont, voir oracle-analytic.js).
+function distinctWindow(q) {
+  for (let k = 0; k + 2 < q.t.length; k++) {
+    if (!q.isOp(k + 1, "(") || !["DISTINCT", "UNIQUE"].includes(q.word(k + 2))) continue;
+    const close = q.matchParen(k + 1, q.t.length);
+    if (close === null || q.word(close + 1) !== "OVER") continue;
+    return `${q.word(k)}(DISTINCT …) OVER (…) n'est pas simulé ici : exécutez cette requête sous Oracle, ` +
+      `ou calculez ${q.word(k)}(DISTINCT …) par partition dans une sous-requête (GROUP BY) jointe à la table.`;
+  }
+  return null;
 }
 
 // ── Fonctions ────────────────────────────────────────────────────────────────
@@ -707,6 +762,15 @@ function explain(sql, message, schema) {
   if ((m = /has no column named (\S+)/i.exec(message))) return noColumn(q, db(), m[1], sql);
   if ((m = /no such table: (\S+)/i.exec(message))) return noTable(db(), m[1]);
   if ((m = /misuse of aggregate(?: function)?:? (\w+)\(\)/i.exec(message))) return misusedAggregate(q, m[1]);
+  if (/misuse of window function/i.test(message)) {
+    const window = misusedWindow(q);
+    if (window) return window;
+  }
+  if (/DISTINCT is not supported for window functions/i.test(message)) {
+    const window = distinctWindow(q);
+    if (window) return window;
+  }
+  if (/near "FETCH": syntax error/i.test(message) && /\bWITH\s+TIES\b/i.test(code)) return TIES_NOT_SIMULATED;
   if ((m = /wrong number of arguments to function (\w+)\(\)/i.exec(message))) return wrongArguments(q, m[1]);
   if ((m = /no such function: (\w+)/i.exec(message))) return noFunction(q, m[1], sql);
   if ((m = /sub-select returns (\d+) columns - expected 1/i.exec(message))) {

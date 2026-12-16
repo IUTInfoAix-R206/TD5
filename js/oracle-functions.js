@@ -104,6 +104,7 @@ export const FUNCTIONS = {
   FIRST_VALUE: win(1, 1, "FIRST_VALUE(valeur) OVER (ORDER BY …)", ["FIRST_VALUE(5) OVER (ORDER BY 1)", 5]),
   LAST_VALUE: win(1, 1, "LAST_VALUE(valeur) OVER (ORDER BY …)", ["LAST_VALUE(5) OVER (ORDER BY 1)", 5]),
   NTH_VALUE: win(2, 2, "NTH_VALUE(valeur, n) OVER (ORDER BY …)", ["NTH_VALUE(5, 1) OVER (ORDER BY 1)", 5]),
+  RATIO_TO_REPORT: win(1, 1, "RATIO_TO_REPORT(valeur) OVER ([PARTITION BY …])", ["RATIO_TO_REPORT(5) OVER ()", 1]),
   // Requêtes hiérarchiques (bloc avec CONNECT BY)
   SYS_CONNECT_BY_PATH: f(2, 2, "SYS_CONNECT_BY_PATH(colonne, séparateur)",
     ["(SELECT MAX(SYS_CONNECT_BY_PATH(dummy, '/')) FROM DUAL CONNECT BY LEVEL <= 2)", "/X/X"]),
@@ -156,7 +157,6 @@ export const FUNCTIONS = {
   JSON_TABLE: absent(2, Infinity, "JSON_TABLE(document, chemin COLUMNS (…))"),
   XMLTABLE: absent(1, Infinity, "XMLTABLE(…)"),
   CONTAINS: absent(2, 3, "CONTAINS(colonne, texte)"),
-  RATIO_TO_REPORT: absent(1, 1, "RATIO_TO_REPORT(valeur) OVER (…)"),
   PERCENTILE_CONT: absent(1, 1, "PERCENTILE_CONT(fraction) WITHIN GROUP (ORDER BY …)", { kind: "agrégat" }),
   PERCENTILE_DISC: absent(1, 1, "PERCENTILE_DISC(fraction) WITHIN GROUP (ORDER BY …)", { kind: "agrégat" }),
   ANY_VALUE: absent(1, 1, "ANY_VALUE(expression)", { kind: "agrégat" }),
