@@ -19,6 +19,7 @@ import {
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
+import { numericColumns, rewriteTextLiterals, TYPES } from "./oracle-types.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
 //   known    noms créés entre guillemets avec des minuscules, connus avec cette casse (session) ;
@@ -27,21 +28,29 @@ import { executeAll } from "./execute.js";
 //   columns  colonnes d'une table ou d'une vue pour développer les * (sqliteColumns) ;
 //   explain  (message SQLite, sans nom interne) → message d'Oracle expliqué ; défaut : explainError ;
 //   map      transformation de chaque cellule (heures seules de la page : hourOnly) ;
-//   spent    compteur des garde-fous (execute.js budget()) partagé avec d'autres instructions.
+//   spent    compteur des garde-fous (execute.js budget()) partagé avec d'autres instructions ;
+//   types    (schéma) → { table: [types d'Oracle] }, quand SQLite ne les garde pas (session).
 // Rend { cols, rows, translated } (empty: true si le texte n'a aucune instruction), ou
 // { error } ; une interruption par les garde-fous rend { error, interrupted: true }, son
 // message tel quel.
 export function runOracle(db, statement, {
-  known = null, prepare = null, columns = null, explain = null, map = null, spent = undefined,
+  known = null, prepare = null, columns = null, explain = null, map = null, spent = undefined, types = null,
 } = {}) {
   let tables = null;
-  const schema = () => (tables ??= schemaOf(db));
+  const schema = () => {
+    if (tables) return tables;
+    tables = schemaOf(db);
+    if (types) tables[TYPES] = types(tables);
+    return tables;
+  };
   const strict = checkOracle(statement, known, schema);
   if (strict) return { error: explainStrict(statement, strict, schema) };
   const prepared = prepare ? prepare(statement) : statement;
   let translated = null;
   try {
-    translated = translateOracle(prepared);
+    // Texte comparé à une colonne numérique : ORA-01722 à l'évaluation (rewriteTextLiterals),
+    // après la traduction, qui a déjà traité les heures (ORA_HOUR_TEXT) et '' (NULL).
+    translated = rewriteTextLiterals(translateOracle(prepared), numericColumns(schema()));
     const last = executeAll(db, translated, map, spent);
     if (!last) return { cols: [], rows: [], empty: true, translated };
     return { cols: oracleHeaders(statement, last.cols, columns ?? sqliteColumns(db)), rows: last.rows, translated };

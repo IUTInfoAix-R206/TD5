@@ -1,0 +1,411 @@
+// oracle-types.js - types comparés ou réunis, et jointures sans condition, lus comme Oracle 23ai.
+//
+// SQLite compare et réunit des valeurs de tous types ; Oracle exige des types compatibles
+// (familles : nombre, texte, date ; NULL va avec tout).
+//   checkTypes (contrôle strict, appelé par checkOracle ; types déclarés lus dans le schéma,
+//   propriété types de schemaOf) refuse comme Oracle :
+//   - JOIN (hors NATURAL et CROSS) sans ON ni USING : ORA-02000 ;
+//   - a, b JOIN c ON … qui cite a : la virgule sépare a de la jointure, ORA-00904 ;
+//   - branches d'une opération ensembliste de nombres de colonnes différents (ORA-01789) ou de
+//     familles différentes (ORA-01790) ;
+//   - nombre comparé à une date (=, <>, <, >, IN, NOT IN, sous-requête), branches d'un CASE de
+//     familles différentes : ORA-00932, qui cite l'expression fautive ;
+//   - opérateur de comparaison suivi d'une liste (a = (1, 2)) : ORA-01797.
+//   rewriteTextLiterals (traduction, idempotente) : colonne comparée à un texte qui n'est pas un
+//   nombre (k = 'SECONDE', IN, BETWEEN) : le texte passe par ORA_NUM_TEXT(colonne, texte), qui
+//   lève ORA-01722 quand la valeur de la ligne est un nombre (Oracle convertit alors le texte),
+//   et seulement si une ligne est lue, comme Oracle.
+//   rewriteCommaJoins (traduction) : a, b JOIN c ON … → a, (b JOIN c ON …) : SQLite lit sinon
+//   (a, b) JOIN c, ce qui change le résultat d'une jointure externe.
+// Tests : scripts/test-oracle-types.mjs ; sous Oracle, sonde « types et jointures ».
+import { Rewriter } from "./oracle-compat.js";
+
+// Types déclarés d'un schéma (schemaOf), dans l'ordre des colonnes : schema[TYPES] = { table: [types] }.
+// Clé symbole : la forme { table: [colonnes] } ne change pas, et une table nommée types ne la masque pas.
+export const TYPES = Symbol("types déclarés");
+
+const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
+const COMPARE = ["=", "<>", "!=", "^=", "<", ">", "<=", ">="];
+const JOIN_HEAD = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "CROSS"];
+const NUMERIC_TEXT = /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i;
+
+// ── ORA-01722 à l'exécution ──────────────────────────────────────────────────
+
+export function oraNumText(v, text) {
+  if (typeof v === "number" && typeof text === "string" && !NUMERIC_TEXT.test(text)) {
+    throw `ORA-01722: invalid number - '${text}' n'est pas un nombre : comparé à une colonne numérique, ` +
+      "Oracle le convertit en nombre. Écrivez un nombre (sans apostrophes), ou comparez une colonne de texte.";
+  }
+  return text;
+}
+
+function nameAt(r, k) {
+  const [kind, text] = r.t[k];
+  return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
+}
+
+// Référence de colonne simple (c, t.c) qui finit en k (dernier jeton) ou commence en k : [début, fin[.
+function columnEndingAt(r, k) {
+  if (!["id", "qid"].includes(r.t[k]?.[0]) || r.isOp(k + 1, "(") || r.isOp(k + 1, ".")) return null;
+  if (r.t[k][0] === "id" && KEYWORD_LIKE.has(r.t[k][1].toUpperCase())) return null;
+  return k >= 2 && r.isOp(k - 1, ".") && ["id", "qid"].includes(r.t[k - 2][0]) ? [k - 2, k + 1] : [k, k + 1];
+}
+function columnStartingAt(r, k) {
+  if (!["id", "qid"].includes(r.t[k]?.[0]) || r.isOp(k - 1, ".")) return null;
+  if (r.t[k][0] === "id" && KEYWORD_LIKE.has(r.t[k][1].toUpperCase())) return null;
+  if (r.isOp(k + 1, ".") && ["id", "qid"].includes(r.t[k + 2]?.[0]) && !r.isOp(k + 3, "(") && !r.isOp(k + 3, ".")) return [k, k + 3];
+  return r.isOp(k + 1, "(") || r.isOp(k + 1, ".") ? null : [k, k + 1];
+}
+const KEYWORD_LIKE = new Set(["SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "IN", "BETWEEN", "LIKE", "IS",
+  "CASE", "WHEN", "THEN", "ELSE", "END", "SYSDATE", "LEVEL", "ROWNUM", "PRIOR", "EXISTS", "ANY", "ALL", "SOME",
+  "DATE", "TRUE", "FALSE", "ON", "USING", "HAVING", "BY", "ORDER", "GROUP", "SET", "VALUES", "DEFAULT", "AS"]);
+const isText = (r, k) => r.t[k]?.[0] === "str" && r.t[k][1].startsWith("'") && !/^[nNqQ]/.test(r.t[k][1]);
+const textValue = (r, k) => r.t[k][1].slice(1, -1).replace(/''/g, "'");
+
+// Noms (en majuscules) des colonnes déclarées numériques dans au moins une table du schéma.
+export function numericColumns(schema) {
+  const names = new Set();
+  for (const [table, cols] of Object.entries(schema ?? {})) {
+    const declared = schema[TYPES]?.[table] ?? [];
+    cols.forEach((c, i) => { if (FAMILY(declared[i]) === "NUMBER") names.add(String(c).toUpperCase()); });
+  }
+  return names;
+}
+
+// numeric : noms des colonnes numériques (numericColumns) ; seule une colonne de ce nom est
+// enveloppée, pour ne pas changer le plan de SQLite (ni l'ordre des lignes) des autres requêtes.
+export function rewriteTextLiterals(sql, numeric) {
+  if (!numeric?.size) return sql;
+  const r = new Rewriter(sql);
+  const t = r.t;
+  if (!t.length || r.isWord(0, "CREATE", "ALTER")) return sql;
+  const edits = [];   // [position du littéral, colonne [début, fin[]
+  const name = (col) => { const w = t[col[1] - 1][1]; return (w.startsWith('"') ? w.slice(1, -1) : w).toUpperCase(); };
+  const wrap = (lit, col) => {
+    if (isText(r, lit) && !NUMERIC_TEXT.test(textValue(r, lit)) && numeric.has(name(col))) edits.push([lit, col]);
+  };
+  for (let k = 0; k < t.length; k++) {
+    if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
+      const left = columnEndingAt(r, k - 1);
+      if (left && !inSet(r, k)) wrap(k + 1, left);
+      if (isText(r, k - 1) && !r.isOp(k - 2, ".")) {
+        const right = columnStartingAt(r, k + 1);
+        if (right) wrap(k - 1, right);
+      }
+    } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(")) {
+      const left = columnEndingAt(r, r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
+      if (!left || r.isWord(k + 2, "SELECT", "WITH")) continue;
+      const close = r.matchParen(k + 1, t.length);
+      if (close === null) continue;
+      // Un élément de la liste réduit à un littéral (ORA_NUM_TEXT(k, 'a') n'est pas réécrit deux fois).
+      for (const [s, e] of r.splitTop(k + 2, close)) if (e - s === 1) wrap(s, left);
+    } else if (r.isWord(k, "BETWEEN")) {
+      const left = columnEndingAt(r, r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
+      if (!left) continue;
+      wrap(k + 1, left);
+      if (r.isWord(k + 2, "AND")) wrap(k + 3, left);
+    }
+  }
+  if (!edits.length) return sql;
+  let out = "", at = 0;
+  for (const [lit, [a, b]] of edits.sort((x, y) => x[0] - y[0])) {
+    out += sql.slice(at, t[lit][2]) + `ORA_NUM_TEXT(${sql.slice(t[a][2], t[b - 1][3])}, ${t[lit][1]})`;
+    at = t[lit][3];
+  }
+  return out + sql.slice(at);
+}
+
+// = dans la liste SET d'un UPDATE (affectation, pas comparaison).
+function inSet(r, k) {
+  let depth = 0;
+  for (let m = k - 1; m >= 0; m--) {
+    if (r.isOp(m, ")")) depth++;
+    else if (r.isOp(m, "(")) { if (depth === 0) return false; depth--; }
+    else if (depth === 0 && r.isWord(m, "WHERE", "SELECT", "FROM", "ON", "HAVING", "WHEN", "AND", "OR")) return false;
+    else if (depth === 0 && r.isWord(m, "SET")) return true;
+  }
+  return false;
+}
+
+// ── a, b JOIN c ON … → a, (b JOIN c ON …) ───────────────────────────────────
+
+export function rewriteCommaJoins(sql) {
+  for (;;) {
+    const r = new Rewriter(sql);
+    const t = r.t;
+    const reading = r.reading();
+    let done = true;
+    for (const sel of reading.selects) {
+      const frm = sel.region("FROM");
+      if (!frm) continue;
+      // Éléments séparés par des virgules au premier niveau ; un élément qui suit une virgule et
+      // contient une jointure (non NATURAL/CROSS) devient une jointure entre parenthèses.
+      const parts = r.splitTop(frm[0], frm[1]);
+      for (let i = 1; i < parts.length; i++) {
+        const [a, b] = parts[i];
+        if (r.isOp(a, "(") && reading.match(a) === b - 1) continue;
+        let join = false;
+        for (let m = a, depth = 0; m < b; m++) {
+          if (r.isOp(m, "(")) depth++;
+          else if (r.isOp(m, ")")) depth--;
+          else if (depth === 0 && r.isWord(m, "JOIN")) join = true;
+        }
+        if (!join) continue;
+        sql = sql.slice(0, t[a][2]) + `(${sql.slice(t[a][2], t[b - 1][3])})` + sql.slice(t[b - 1][3]);
+        done = false;
+        break;
+      }
+      if (!done) break;
+    }
+    if (done) return sql;
+  }
+}
+
+// ── Contrôles stricts ────────────────────────────────────────────────────────
+
+const FAMILY = (declared) => {
+  const d = String(declared ?? "").toUpperCase();
+  if (/DATE|TIMESTAMP/.test(d)) return "DATE";
+  if (/CHAR|TEXT|CLOB|STRING/.test(d)) return "CHAR";
+  if (/NUM|INT|DEC|FLOAT|REAL|DOUB/.test(d)) return "NUMBER";
+  return null;
+};
+
+export function checkTypes(r, schema) {
+  const reading = r.reading();
+  const t = r.t;
+  const joins = joinChecks(r, reading);
+  if (joins) return joins;
+  // Types des colonnes : { TABLE: { COL: famille } }.
+  const types = {};
+  if (schema && schema[TYPES]) {
+    for (const [table, cols] of Object.entries(schema)) {
+      const decl = schema[TYPES][table] ?? [];
+      types[table.toUpperCase()] = Object.fromEntries(cols.map((c, i) => [c.toUpperCase(), FAMILY(decl[i])]));
+    }
+  }
+  const ctes = new Set(reading.ctes.map((c) => nameAt(r, c.name)));
+  // Relation nommée n vue depuis la requête sel (elle ou une englobante) : { name, table }.
+  const relation = (sel, n) => {
+    for (let s = sel; s; s = reading.selectOf(s.k)) {
+      for (const i of s.from) {
+        const name = i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null;
+        if (name === n) return i.table !== null && i.schema === null && !ctes.has(nameAt(r, i.table)) ? { name, table: nameAt(r, i.table) } : null;
+      }
+    }
+    return null;
+  };
+  // Colonne non qualifiée : la seule relation du bloc (ou d'un englobant) qui l'a.
+  const owner = (sel, c) => {
+    for (let s = sel; s; s = reading.selectOf(s.k)) {
+      const hits = [];
+      for (const i of s.from) {
+        if (i.table === null || i.schema !== null || ctes.has(nameAt(r, i.table))) { if (i.table === null || ctes.has(nameAt(r, i.table ?? 0))) return null; continue; }
+        const tb = nameAt(r, i.table);
+        if (types[tb] && c in types[tb]) hits.push({ name: i.alias !== null ? nameAt(r, i.alias) : tb, table: tb });
+        else if (!types[tb]) return null;
+      }
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) return null;
+    }
+    return null;
+  };
+  // Type d'une expression [a, b[ : { family, text } ou null (inconnu, ou NULL).
+  const typeOf = (a, b) => {
+    if (b - a === 1) {
+      const [kind, text] = t[a];
+      if (kind === "num") return { family: "NUMBER", text };
+      // '' (NULL) garde le type CHAR pour Oracle : '' UNION nombre donne ORA-01790.
+      if (kind === "str" && text.startsWith("'")) return { family: "CHAR", text };
+      if (r.isWord(a, "SYSDATE")) return { family: "DATE", text: "SYSDATE" };
+    }
+    if (b - a === 2 && r.isWord(a, "DATE") && t[a + 1][0] === "str") {
+      const v = t[a + 1][1].slice(1, -1);
+      return /^\d{4}-\d{2}-\d{2}$/.test(v) ? { family: "DATE", text: `TO_DATE(' ${v} 00:00:00', 'syyyy-mm-dd hh24:mi:ss')` } : null;
+    }
+    if (r.isWord(a, "COUNT") && r.isOp(a + 1, "(") && reading.match(a + 1) === b - 1) {
+      return { family: "NUMBER", text: t.slice(a, b).map((x) => x[1]).join("").toUpperCase() };
+    }
+    const col = b - a === 1 ? [null, a] : b - a === 3 && r.isOp(a + 1, ".") ? [a, a + 2] : null;
+    if (!col || !["id", "qid"].includes(t[col[1]][0]) || (col[0] !== null && !["id", "qid"].includes(t[col[0]][0]))) return null;
+    if (t[col[1]][0] === "id" && KEYWORD_LIKE.has(t[col[1]][1].toUpperCase())) return null;
+    const sel = reading.selectOf(a);
+    if (!sel) return null;
+    const c = nameAt(r, col[1]);
+    const rel = col[0] !== null ? relation(sel, nameAt(r, col[0])) : owner(sel, c);
+    const family = rel && types[rel.table]?.[c];
+    return family ? { family, text: `"${rel.name}"."${c}"` } : null;
+  };
+  const clash = (x, y) => x && y && x.family !== y.family;
+  const numDate = (x, y) => clash(x, y) && [x.family, y.family].includes("DATE") && [x.family, y.family].includes("NUMBER");
+  const inconsistent = (e, want) =>
+    `ORA-00932: expression (${e.text}) is of data type ${e.family}, which is incompatible with expected data type ${want}`;
+  const HINT_DATE = " - un nombre et une date ne se comparent pas : comparez une date à une date (DATE '2024-01-31', " +
+    "TO_DATE(…)), ou un nombre à un nombre (EXTRACT(YEAR FROM …)).";
+
+  // Opérandes d'une comparaison : l'expression simple qui précède / suit l'opérateur.
+  const before = (k) => {
+    if (k >= 2 && r.isOp(k - 1, ")") ) return null;
+    if (k >= 3 && r.isOp(k - 2, ".")) return [k - 3, k];
+    if (k >= 2 && r.isWord(k - 2, "DATE") && t[k - 1][0] === "str") return [k - 2, k];
+    return k >= 1 ? [k - 1, k] : null;
+  };
+  const after = (k) => {
+    if (r.isWord(k, "DATE") && t[k + 1]?.[0] === "str") return [k, k + 2];
+    if (r.isOp(k + 1, ".") && !r.isOp(k + 3, "(")) return [k, k + 3];
+    if (r.isOp(k + 1, "(")) return r.isWord(k, "COUNT") ? [k, reading.match(k + 1) + 1] : null;
+    return k < t.length ? [k, k + 1] : null;
+  };
+  const ends = (x, k) => x && (k >= x[1] || !(r.isOp(x[1], "+", "-", "*", "/", "||")));
+
+  for (let k = 1; k < t.length - 1; k++) {
+    // a = (x, y) : ORA-01797
+    if (t[k][0] === "op" && COMPARE.includes(t[k][1]) && r.isOp(k + 1, "(") && !r.isWord(k + 2, "SELECT", "WITH")) {
+      const close = reading.match(k + 1);
+      let depth = 0, comma = false;
+      for (let m = k + 2; m < close; m++) {
+        if (r.isOp(m, "(")) depth++; else if (r.isOp(m, ")")) depth--; else if (depth === 0 && r.isOp(m, ",")) comma = true;
+      }
+      const leftList = r.isOp(k - 1, ")");
+      if (comma && !leftList) {
+        return "ORA-01797: this operator must be followed by ANY or ALL - une valeur se compare à une seule " +
+          "valeur : pour une liste, écrivez IN (…) (ou = ANY (…)).";
+      }
+    }
+    if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
+      const l = before(k), rr = after(k + 1);
+      if (!l || !rr || (l[0] > 0 && r.isOp(l[0] - 1, "+", "-", "*", "/", "||")) || !ends(rr, t.length)) continue;
+      const x = typeOf(...l), y = typeOf(...rr);
+      if (numDate(x, y)) return inconsistent(y, x.family) + HINT_DATE;
+    }
+    if (r.isWord(k, "IN") && r.isOp(k + 1, "(")) {
+      const lk = r.isWord(k - 1, "NOT") ? k - 1 : k;
+      const l = before(lk);
+      if (!l || (l[0] > 0 && r.isOp(l[0] - 1, "+", "-", "*", "/", "||"))) continue;
+      const x = typeOf(...l);
+      if (!x) continue;
+      const close = reading.match(k + 1);
+      if (r.isWord(k + 2, "SELECT")) {
+        const sub = reading.selects.find((s) => s.k === k + 2);
+        if (sub && sub.items.length === 1) {
+          const y = typeOf(sub.items[0][0], sub.items[0][1]);
+          if (numDate(x, y)) return inconsistent(y, x.family) + HINT_DATE;
+        }
+        continue;
+      }
+      for (const [s, e] of r.splitTop(k + 2, close)) {
+        const y = typeOf(s, e);
+        if (numDate(x, y)) return inconsistent(y, x.family) + HINT_DATE;
+      }
+    }
+    // CASE WHEN … THEN a … ELSE b END : chaque résultat a le type du premier.
+    if (r.isWord(k, "CASE")) {
+      let depth = 0, first = null;
+      for (let m = k + 1; m < t.length; m++) {
+        if (r.isWord(m, "CASE")) depth++;
+        else if (r.isWord(m, "END")) { if (depth === 0) break; depth--; }
+        else if (depth === 0 && r.isWord(m, "THEN", "ELSE")) {
+          let e = m + 1, d = 0;
+          for (; e < t.length; e++) {
+            if (r.isOp(e, "(") || r.isWord(e, "CASE")) d++;
+            else if (r.isOp(e, ")") || (r.isWord(e, "END") && d > 0)) d--;
+            else if (d === 0 && r.isWord(e, "WHEN", "ELSE", "END")) break;
+          }
+          const y = typeOf(m + 1, e);
+          if (first === null) first = y ?? false;
+          else if (first && clash(first, y)) {
+            return inconsistent(y, first.family) + " - toutes les branches d'un CASE ont le même type que la " +
+              "première (nombre, texte ou date) : convertissez-les (TO_CHAR, TO_NUMBER, TO_DATE).";
+          }
+        }
+      }
+    }
+  }
+
+  // Opérations ensemblistes : branches voisines d'une même suite (même bloc).
+  for (const sel of reading.selects) {
+    if (!(sel.end < t.length && r.isWord(sel.end, ...SET_OPS))) continue;
+    const next = reading.selects.find((s) => s.k > sel.end && reading.blockOf(s.k) === reading.blockOf(sel.k) &&
+      !reading.selects.some((o) => o.k > sel.end && o.k < s.k && reading.blockOf(o.k) === reading.blockOf(sel.k)));
+    if (!next) continue;
+    const width = (s) => {
+      let n = 0;
+      for (const [a, b] of s.items) {
+        if (r.isOp(b - 1, "*")) {
+          if (b - 1 !== a && !r.isOp(b - 2, ".")) { n++; continue; }
+          const rels = b - 1 === a ? s.from : s.from.filter((i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null) === nameAt(r, a));
+          for (const i of rels) {
+            const tb = i.table !== null && i.schema === null ? nameAt(r, i.table) : null;
+            if (!tb || !types[tb] || ctes.has(tb)) return null;
+            n += Object.keys(types[tb]).length;
+          }
+        } else n++;
+      }
+      return n;
+    };
+    const w1 = width(sel), w2 = width(next);
+    // Largeurs différentes : SQLite refuse aussi, et explainError donne ORA-01789.
+    if (w1 !== null && w2 !== null && w1 !== w2) return null;
+    if (sel.items.length === next.items.length) {
+      for (let i = 0; i < sel.items.length; i++) {
+        const x = typeOf(sel.items[i][0], sel.items[i][1]), y = typeOf(next.items[i][0], next.items[i][1]);
+        if (clash(x, y)) {
+          return "ORA-01790: expression must have same datatype as corresponding expression - la colonne " +
+            `${i + 1} est de type ${x.family} d'un côté du ${t[sel.end][1].toUpperCase()}, ${y.family} de l'autre : ` +
+            "les colonnes réunies doivent avoir le même type, dans le même ordre (convertissez avec TO_CHAR au besoin).";
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// JOIN sans ON ni USING (ORA-02000) ; a, b JOIN c ON … qui cite a (ORA-00904).
+function joinChecks(r, reading) {
+  const t = r.t;
+  for (const sel of reading.selects) {
+    const frm = sel.region("FROM");
+    if (!frm) continue;
+    // Pile des JOIN qui attendent leur ON ou USING, au premier niveau du FROM.
+    let pending = 0;
+    for (let m = frm[0], depth = 0; m < frm[1]; m++) {
+      if (r.isOp(m, "(")) { depth++; continue; }
+      if (r.isOp(m, ")")) { depth--; continue; }
+      if (depth) continue;
+      if (r.isWord(m, "JOIN")) {
+        let j = m - 1;
+        while (j >= frm[0] && r.isWord(j, ...JOIN_HEAD)) j--;
+        const words = [];
+        for (let x = j + 1; x < m; x++) words.push(t[x][1].toUpperCase());
+        if (!words.includes("NATURAL") && !words.includes("CROSS")) pending++;
+      } else if (r.isWord(m, "ON", "USING")) pending = Math.max(0, pending - 1);
+      else if (r.isOp(m, ",") && pending) break;
+    }
+    if (pending) {
+      return "ORA-02000: missing ON or USING keyword - une jointure (JOIN, LEFT JOIN…) est suivie de sa " +
+        "condition : … JOIN table ON condition (ou USING (colonnes)) ; WHERE ne la remplace pas.";
+    }
+    // a, b JOIN c ON … : la condition ON ne voit que les tables de sa jointure.
+    const parts = r.splitTop(frm[0], frm[1]);
+    for (let i = 1; i < parts.length; i++) {
+      const [a, b] = parts[i];
+      const mine = new Set(sel.from.filter((f) => f.start >= a && f.start < b)
+        .map((f) => (f.alias !== null ? nameAt(r, f.alias) : f.table !== null ? nameAt(r, f.table) : null)));
+      const earlier = new Set(sel.from.filter((f) => f.start < a)
+        .map((f) => (f.alias !== null ? nameAt(r, f.alias) : f.table !== null ? nameAt(r, f.table) : null)));
+      for (const [s, e] of sel.ons) {
+        if (s < a || s >= b) continue;
+        for (let m = s; m < e - 2; m++) {
+          if (!["id", "qid"].includes(t[m][0]) || !r.isOp(m + 1, ".") || (m > 0 && r.isOp(m - 1, "."))) continue;
+          const q = nameAt(r, m);
+          if (earlier.has(q) && !mine.has(q) && reading.selectOf(m) === sel && ["id", "qid"].includes(t[m + 2][0])) {
+            return `ORA-00904: "${q}"."${nameAt(r, m + 2)}": invalid identifier - la virgule sépare ${q} de la ` +
+              "jointure qui suit : sa condition ON ne voit que les tables de cette jointure. Joignez " +
+              `${q} par JOIN … ON au lieu de la virgule.`;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}

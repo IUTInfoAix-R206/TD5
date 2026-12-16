@@ -15,12 +15,16 @@
 import { Rewriter, KEYWORDS } from "./oracle-compat.js";
 import { FUNCTIONS, AGGREGATES, distance, closest, argumentsError, functionError } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
+import { TYPES } from "./oracle-types.js";
 
 // ── Schéma ───────────────────────────────────────────────────────────────────
 
 // Tables et vues de la base SQLite ouverte (hors tables internes de la simulation).
 export function schemaOf(db) {
   const out = {};
+  // Types déclarés, sous la clé symbole TYPES (oracle-types.js) : { table: [colonnes] } ne change pas.
+  const types = {};
+  out[TYPES] = types;
   try {
     const res = db.exec("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')" +
       " AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'ora\\_\\_%' ESCAPE '\\' AND name <> 'DUAL'");
@@ -28,6 +32,7 @@ export function schemaOf(db) {
       try {
         const info = db.exec(`PRAGMA table_info("${String(name).replace(/"/g, '""')}")`);
         out[name] = info.length ? info[0].values.map((r) => r[1]) : [];
+        types[name] = info.length ? info[0].values.map((r) => r[2]) : [];
       } catch {
         out[name] = [];   // vue dont une table ou une colonne a disparu : les autres objets restent lus
       }
@@ -616,6 +621,8 @@ function misspelledKeyword(q, schema) {
   for (let k = 0; k + 1 < t.length; k++) if (q.isName(k) && q.isOp(k + 1, ".")) known.add(up(t[k][1]));
   for (let k = 0; k < t.length; k++) {
     const w = q.word(k);
+    // « DATE '2024-01-01' » : littéral typé, pas UPDATE mal écrit.
+    if (["DATE", "TIMESTAMP", "INTERVAL"].includes(w) && t[k + 1]?.[0] === "str") continue;
     if (!w || KEYWORDS.has(w) || known.has(w) || w.length < 4 || q.isOp(k + 1, "(") ||
         q.isOp(k - 1, ".") || q.isOp(k + 1, ".") || isAlias(q, k)) continue;
     const kw = CLAUSE_WORDS.find((c) => c !== w && distance(w, c) <= (c.length >= 6 ? 2 : 1));
@@ -784,7 +791,7 @@ function explain(sql, message, schema) {
     return "ORA-00913: too many values - une sous-requête comparée par =, <, > … doit renvoyer une seule " +
       "colonne : gardez-en une dans son SELECT, ou comparez une liste, (a, b) IN (SELECT a, b …).";
   }
-  if ((m = /SELECTs to the left and right of (\w+) do not have the same number of result columns/i.exec(message))) {
+  if ((m = /SELECTs to the left and right of (UNION ALL|\w+) do not have the same number of result columns/i.exec(message))) {
     const op = up(m[1]) === "EXCEPT" && /\bMINUS\b/i.test(code) ? "MINUS" : up(m[1]);
     return "ORA-01789: query block has incorrect number of result columns - les SELECT reliés par " +
       `${op} doivent renvoyer le même nombre de colonnes, dans le même ordre et de types compatibles.`;

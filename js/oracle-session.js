@@ -775,6 +775,11 @@ export class Session {
       columns: sqliteColumns(this.db, { quoted: false }),
       explain,
       spent: this.spent,
+      // Types d'Oracle des tables de la session (SQLite déclare DATE en TEXT) ; vue : inconnus.
+      types: (schema) => Object.fromEntries(Object.entries(schema).map(([name, cols]) => {
+        const table = find(this.tables, name);
+        return [name, cols.map((c) => (table ? find(table.cols, c)?.type ?? null : null))];
+      })),
     });
     if (r.error) fail(r.error, r.interrupted);
     this.revalidate(statement);

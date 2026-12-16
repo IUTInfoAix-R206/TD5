@@ -38,6 +38,7 @@ import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
 import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
 import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
 import { checkJoins } from "./oracle-joins.js";
+import { checkTypes, rewriteCommaJoins, oraNumText } from "./oracle-types.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -1467,6 +1468,8 @@ class Checker extends Rewriter {
     if (hierarchy) return hierarchy;
     const joined = checkJoins(this, this.schema ? this.schema() : null);
     if (joined) return joined;
+    const typed = checkTypes(this, this.schema ? this.schema() : null);
+    if (typed) return typed;
     if (this.schema) {
       const err = this.aliasMisuse(this.schema());
       if (err) return err;
@@ -1949,7 +1952,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteClauseOrder(sql))))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteClauseOrder(rewriteCommaJoins(sql)))))))))));
 }
 
 // DROP TABLE|VIEW IF EXISTS S.T : la page n'a pas d'autre schéma, Oracle ne fait rien.
@@ -3254,6 +3257,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
   ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle, ORA_LOOP: oraLoop,
+  ORA_NUM_TEXT: oraNumText,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.
