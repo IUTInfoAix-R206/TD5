@@ -33,7 +33,7 @@
 
 import {
   Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
-  scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN,
+  scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS,
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
 import { canonCell } from "./canon.js";
@@ -44,6 +44,15 @@ import { RESERVED } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
 
 const NOT_SIMULATED = "non simulé : ";
+
+// Options d'ALTER TABLE qu'Oracle connaît (non simulées) ; une autre donne ORA-01735.
+const ORACLE_ALTER_TABLE = new Set(`RENAME ENABLE DISABLE MOVE READ SHRINK TRUNCATE COMPRESS NOCOMPRESS
+  LOGGING NOLOGGING PARALLEL NOPARALLEL CACHE NOCACHE PCTFREE PCTUSED STORAGE ROW SET INMEMORY NO ALLOCATE
+  DEALLOCATE UPGRADE`.split(/\s+/));
+// Objets d'ALTER qu'Oracle connaît (non simulés) ; un autre mot donne ORA-00940.
+const ORACLE_ALTER = new Set(`VIEW INDEX SEQUENCE USER TRIGGER PROCEDURE FUNCTION PACKAGE SYSTEM DATABASE
+  TABLESPACE SYNONYM TYPE MATERIALIZED ROLE PROFILE PLUGGABLE CLUSTER DIMENSION JAVA LIBRARY OPERATOR OUTLINE
+  ROLLBACK RESOURCE DISKGROUP AUDIT FLASHBACK INDEXTYPE`.split(/\s+/));
 
 const words = (text) => new Set(text.trim().split(/\s+/));
 
@@ -256,18 +265,65 @@ export class Parser extends Rewriter {
   }
 }
 
-function parseType(p) {
+// Types qu'Oracle accepte mais que la session ne simule pas (hors programme) : refus explicite
+// plutôt qu'un ORA-00902 qu'Oracle ne donnerait pas.
+const UNSIMULATED_TYPES = words(`RAW LONG BLOB NCLOB BFILE BOOLEAN BOOL JSON XMLTYPE ROWID UROWID VECTOR
+  INTERVAL`);
+
+// Type d'une colonne, lu comme Oracle 23ai (vérifié sous Oracle) :
+// - nom en plusieurs mots : DOUBLE PRECISION, CHAR[ACTER] VARYING, NCHAR VARYING,
+//   NATIONAL CHAR[ACTER] [VARYING], CHARACTER ;
+// - type inconnu : ORA-03060 s'il est suivi d'une parenthèse, sinon ORA-00902 (ORA-22858 dans
+//   un MODIFY : modify) ; INT(n) : ORA-03061 ; FLOAT(p, s) : ORA-00907 ;
+// - TIMESTAMP WITH [LOCAL] TIME ZONE, INTERVAL, LONG, RAW, BLOB… : non simulés.
+function parseType(p, modify = false) {
   if (p.done() || p.t[p.k][0] !== "id") fail(UNTYPED_COLUMN);
-  const name = p.t[p.k][1].toUpperCase();
+  const written = p.t[p.k][1].toUpperCase();
+  let name = written;
   p.k++;
+  if (name === "DOUBLE") {
+    if (!p.accept("PRECISION")) fail("ORA-02000: missing PRECISION keyword");
+    name = "DOUBLE PRECISION";
+  } else if (name === "NATIONAL") {
+    if (!p.accept("CHAR") && !p.accept("CHARACTER")) fail(`ORA-00902: invalid datatype - ${name}`);
+    name = p.accept("VARYING") ? "NVARCHAR2" : "NCHAR";
+  } else if (["CHAR", "CHARACTER", "NCHAR"].includes(name)) {
+    if (p.accept("VARYING")) name = name === "NCHAR" ? "NVARCHAR2" : "VARCHAR2";
+    else if (name === "CHARACTER") name = "CHAR";
+  } else if (name === "TIMESTAMP") {
+    const close = p.atOp("(") ? p.matchParen(p.k, p.end) : null;
+    const after = close === null ? p.k : close + 1;
+    if (after < p.end && p.isWord(after, "WITH")) {
+      const local = p.isWord(after + 1, "LOCAL") ? "LOCAL " : "";
+      fail(`${NOT_SIMULATED}type TIMESTAMP WITH ${local}TIME ZONE (hors programme)`);
+    }
+  }
+  if (UNSIMULATED_TYPES.has(name)) fail(`${NOT_SIMULATED}type ${name} (hors programme)`);
+  const known = name === "DOUBLE PRECISION" || INTEGER_TYPES.includes(name) || DECIMAL_TYPES.includes(name) ||
+    FLOAT_TYPES.includes(name) || TEXT_TYPES.includes(name) || ["DATE", "TIMESTAMP", "CLOB"].includes(name);
+  if (!known) {
+    if (p.atOp("(")) fail(`ORA-03060: Data type ${written} is invalid.`);
+    fail(modify ? "ORA-22858: invalid alteration of datatype" : `ORA-00902: invalid datatype - ${written}`);
+  }
   const args = [];
+  let chars = false;
   if (p.atOp("(")) {
+    if (INTEGER_TYPES.includes(name)) fail(`ORA-03061: Precision cannot be specified for data type ${written}.`);
     const [a, b] = p.parenthesized();
     for (const [x, y] of p.splitTop(a, b)) {
-      if (x < y && p.t[x][1] === "*") args.push(null);
-      else if (x < y && /^[0-9]+$/.test(p.t[x][1])) args.push(Number(p.t[x][1]));
+      let m = x;
+      const sign = p.isOp(m, "-") ? -1 : 1;
+      if (sign < 0) m++;
+      if (m < y && p.t[m][1] === "*" && sign > 0) args.push(null);
+      else if (m < y && /^[0-9]+$/.test(p.t[m][1])) args.push(sign * Number(p.t[m][1]));
       else fail("ORA-02017: integer value required");
+      // VARCHAR2(10 CHAR | BYTE) : taille en caractères ou en octets.
+      if (m + 1 < y && !(TEXT_TYPES.includes(name) && m + 2 === y && p.isWord(m + 1, "CHAR", "BYTE"))) {
+        fail("ORA-00907: missing right parenthesis");
+      }
+      if (m + 2 === y && p.isWord(m + 1, "CHAR")) chars = true;
     }
+    if (FLOAT_TYPES.includes(name) && args.length > 1) fail("ORA-00907: missing right parenthesis");
   }
   const spec = { type: name, size: null, precision: null, scale: null };
   if (INTEGER_TYPES.includes(name)) {
@@ -280,10 +336,13 @@ function parseType(p) {
         fail("ORA-01727: numeric precision specifier is out of range (1 to 38)");
       }
       spec.precision = args[0];
-      spec.scale = args.length > 1 ? args[1] : 0;
+      spec.scale = args.length > 1 ? args[1] : args[0] === null ? null : 0;
     } else if (name !== "NUMBER") {
       spec.scale = 0;
     }
+  } else if (name === "DOUBLE PRECISION") {
+    spec.type = "FLOAT";
+    spec.precision = 126;
   } else if (FLOAT_TYPES.includes(name)) {
     if (name === "FLOAT" || name === "REAL") {
       spec.type = "FLOAT";
@@ -298,15 +357,127 @@ function parseType(p) {
     if (size < 1) fail("ORA-01723: zero-length columns are not allowed");
     if (size > (fixed ? 2000 : 4000)) fail("ORA-00910: specified length too long for its datatype");
     spec.size = size;
-  } else if (!["DATE", "TIMESTAMP", "CLOB"].includes(name)) {
-    fail(`ORA-00902: invalid datatype - ${name}`);
+    if (chars && !name.startsWith("N")) spec.chars = true;
   }
   return spec;
 }
 
+// Fin de l'expression d'un DEFAULT : la première contrainte, ou un mot qui suit une valeur
+// sans opérateur entre eux (DEFAULT 0 NUMBER, DEFAULT 1 AUTO_INCREMENT).
+const DEFAULT_STOPS = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES", "COLLATE"];
+const CASE_WORDS = ["CASE", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "NOT", "IS", "NULL", "IN", "LIKE", "BETWEEN"];
+function defaultEnd(p) {
+  let depth = 0;
+  let inCase = 0;
+  let operand = false;
+  for (let m = p.k; m < p.end; m++) {
+    const [kind, text] = p.t[m];
+    const word = kind === "id" ? text.toUpperCase() : null;
+    if (depth === 0) {
+      if (DEFAULT_STOPS.includes(word) || (word === "NOT" && p.isWord(m + 1, "NULL") && !inCase) ||
+          (word === "NULL" && m > p.k && !inCase)) return m;
+      if (operand && !inCase && kind !== "op") return m;
+    }
+    if (p.isOp(m, "(")) depth++;
+    else if (p.isOp(m, ")")) depth--;
+    if (word === "CASE") inCase++;
+    else if (word === "END" && inCase) inCase--;
+    // DATE '…', TIMESTAMP '…', INTERVAL '…' : le mot et la chaîne ne font qu'un littéral.
+    const typed = ["DATE", "TIMESTAMP", "INTERVAL"].includes(word) && m + 1 < p.end && p.t[m + 1][0] === "str";
+    operand = kind !== "op" ? !CASE_WORDS.includes(word) && !typed : text === ")";
+  }
+  return p.end;
+}
+
+// Élément inattendu dans la définition d'une colonne, à la place d'une contrainte.
+// Éléments de colonne valides sous Oracle mais non simulés (état de contrainte, index…).
+const COLUMN_OPTIONS = words("DISABLE ENABLE VALIDATE NOVALIDATE RELY NORELY USING VISIBLE INVISIBLE ENCRYPT DECRYPT");
+function unexpectedInColumn(p) {
+  if (!p.done() && p.t[p.k][0] === "id" && COLUMN_OPTIONS.has(p.t[p.k][1].toUpperCase())) {
+    fail(`${NOT_SIMULATED}${p.t[p.k][1].toUpperCase()} dans la définition d'une colonne`);
+  }
+  if (p.peek("NOT") && !p.peek("NOT", "NULL") && !p.peek("NOT", "DEFERRABLE")) fail("ORA-02000: missing NULL keyword");
+  if (p.peek("PRIMARY") || p.peek("UNIQUE") || p.peek("CHECK") || p.peek("REFERENCES") || p.peek("NOT")) return;
+  const [kind, text] = p.t[p.k];
+  if (kind === "id" && !KEYWORDS.has(text.toUpperCase()) && !RESERVED.has(text.toUpperCase()) &&
+      text.toUpperCase() !== "IDENTITY") {
+    fail("ORA-03062: missing comma or right parenthesis");
+  }
+  fail(`ORA-03099: unexpected item ${text.toUpperCase()} in a column definition`);
+}
+
+// Clauses physiques après la liste de colonnes d'un CREATE TABLE (stockage, journalisation,
+// compression) : sans effet dans la session, acceptées comme par Oracle ; une autre option
+// donne ORA-00922 (ENGINE=InnoDB de MySQL, COLLATE…).
+const TABLESPACES = ["USERS", "SYSTEM", "SYSAUX"];
+// Options de table valides sous Oracle, non simulées.
+const TABLE_OPTIONS = words(`ORGANIZATION ENABLE DISABLE READ RESULT_CACHE ROWDEPENDENCIES NOROWDEPENDENCIES PARTITION
+  FLASHBACK INMEMORY NO ROW MAXTRANS`);
+const FLAGS = words("LOGGING NOLOGGING NOCOMPRESS CACHE NOCACHE NOPARALLEL MONITORING NOMONITORING");
+function tableClauses(p) {
+  const integer = (low, high, error) => {
+    if (p.done() || !/^[0-9]+$/.test(p.t[p.k][1]) || Number(p.t[p.k][1]) < low || Number(p.t[p.k][1]) > high) {
+      fail(error);
+    }
+    p.k++;
+  };
+  while (!p.done()) {
+    if (p.accept("TABLESPACE")) {
+      if (p.done() || !["id", "qid"].includes(p.t[p.k][0])) fail("ORA-02216: tablespace name expected");
+      const name = unquote(p.t[p.k][1]).toUpperCase();
+      if (!TABLESPACES.includes(name)) fail(`ORA-00959: tablespace '${name}' does not exist`);
+      p.k++;
+    } else if (p.accept("PCTFREE")) {
+      integer(0, 99, "ORA-02211: invalid value for PCTFREE or PCTUSED");
+    } else if (p.accept("PCTUSED")) {
+      integer(1, 99, "ORA-02211: invalid value for PCTFREE or PCTUSED");
+    } else if (p.accept("INITRANS")) {
+      integer(1, 255, "ORA-02207: invalid INITRANS option value");
+    } else if (p.accept("STORAGE")) {
+      p.parenthesized();
+    } else if (p.accept("SEGMENT", "CREATION")) {
+      if (!p.accept("IMMEDIATE") && !p.accept("DEFERRED")) fail("ORA-00922: missing or invalid option");
+    } else if (p.accept("COMPRESS")) {
+      p.accept("BASIC");
+      if (p.peek("FOR")) fail(`${NOT_SIMULATED}COMPRESS FOR …`);
+    } else if (!p.done() && p.t[p.k][0] === "id" && TABLE_OPTIONS.has(p.t[p.k][1].toUpperCase())) {
+      fail(`${NOT_SIMULATED}option de table ${p.t[p.k][1].toUpperCase()}`);
+    } else if (p.accept("DEFAULT", "COLLATION")) {
+      fail("ORA-43929: Collation cannot be specified if parameter MAX_STRING_SIZE=STANDARD");
+    } else if (p.accept("PARALLEL")) {
+      if (p.atOp("(")) fail(`${NOT_SIMULATED}PARALLEL (…)`);
+      if (!p.done() && /^[0-9]+$/.test(p.t[p.k][1])) p.k++;
+    } else if (!p.done() && p.t[p.k][0] === "id" && FLAGS.has(p.t[p.k][1].toUpperCase())) {
+      p.k++;
+    } else {
+      fail("ORA-00922: missing or invalid option");
+    }
+  }
+}
+
+// Une contrainte CHECK de colonne nomme-t-elle autre chose que sa colonne ? Oracle le refuse
+// (ORA-02438) avant de chercher ce nom : c.f. CHECK (typeC IN ("SIMPLE", "DOUBLE")).
+const CONDITION_WORDS = words(`DATE TIMESTAMP INTERVAL TRUE FALSE LEADING TRAILING BOTH ESCAPE YEAR MONTH DAY
+  HOUR MINUTE SECOND CASE WHEN THEN ELSE END NAN INFINITE JSON CURRENT_DATE CURRENT_TIMESTAMP SYSTIMESTAMP
+  DBTIMEZONE SESSIONTIMEZONE`);
+function otherNames(cond, own) {
+  const t = new Rewriter(cond).t;
+  return t.some(([kind, text], m) => {
+    if (kind !== "id" && kind !== "qid") return false;
+    if (m + 1 < t.length && (t[m + 1][1] === "(" || t[m + 1][1] === ".")) return false;   // fonction, table.
+    if (m + 1 < t.length && kind === "id" && t[m + 1][0] === "str") return false;          // N'x', q'[x]'
+    if (m > 0 && t[m - 1][1] === ".") return false;
+    if (m > 0 && t[m - 1][0] === "id" && t[m - 1][1].toUpperCase() === "AS") return false;  // CAST(a AS type)
+    const key = kind === "qid" ? text.slice(1, -1) : text.toUpperCase();
+    if (kind === "id" && (KEYWORDS.has(key) || RESERVED.has(key) || CONDITION_WORDS.has(key))) return false;
+    // La session range les colonnes en majuscules, même entre guillemets (voir #518 n° 11).
+    return key.toUpperCase() !== own;
+  });
+}
+
 function displayType(col) {
   const kind = col.type;
-  if (col.size !== null) return `${kind}(${col.size})`;
+  if (col.size !== null) return `${kind}(${col.size}${col.chars ? " CHAR" : ""})`;
   if (kind === "FLOAT") return `FLOAT(${col.precision})`;
   if (kind === "NUMBER") {
     if (col.precision === null && col.scale === null) return kind;
@@ -317,7 +488,8 @@ function displayType(col) {
 }
 
 function dataLength(col) {
-  if (col.size !== null) return col.type === "NCHAR" || col.type === "NVARCHAR2" ? col.size * 2 : col.size;
+  // Base en AL32UTF8 : 4 octets par caractère pour une taille en caractères (VARCHAR2(10 CHAR)).
+  if (col.size !== null) return col.type === "NCHAR" || col.type === "NVARCHAR2" ? col.size * 2 : col.size * (col.chars ? 4 : 1);
   return { DATE: 7, TIMESTAMP: 11, CLOB: 4000, BINARY_FLOAT: 4, BINARY_DOUBLE: 8 }[col.type] ?? 22;
 }
 
@@ -467,6 +639,7 @@ export class Session {
     } else if (p.accept("ALTER")) {
       if (p.accept("TABLE")) return this.ddl(() => this.alterTable(p), p);
       if (p.accept("SESSION")) return null;
+      if (p.done() || !ORACLE_ALTER.has(p.t[p.k][1].toUpperCase())) fail("ORA-00940: invalid ALTER command");
     } else if (p.accept("DROP")) {
       if (p.accept("TABLE")) return this.ddl(() => this.dropTable(p));
       if (p.accept("VIEW")) return this.ddl(() => this.dropView(p));
@@ -1045,6 +1218,7 @@ export class Session {
     } else if (p.accept("UNIQUE")) {
       Object.assign(c, { type: "U", cols: own() });
     } else if (p.accept("CHECK")) {
+      if (!p.atOp("(")) fail('ORA-03050: invalid identifier: "CHECK" is a reserved word - la condition s\'écrit entre parenthèses : CHECK (…)');
       const [a, b] = p.parenthesized();
       for (let m = a; m < b; m++) {
         if (p.isWord(m, "SELECT")) fail("ORA-02251: subquery not allowed here");
@@ -1053,6 +1227,15 @@ export class Session {
         }
       }
       if (a === b) fail("ORA-00936: missing expression");
+      // Oracle n'admet pas table.colonne dans un CHECK (ORA-00904 "T"."A").
+      for (let m = a; m + 2 < b; m++) {
+        if (["id", "qid"].includes(p.t[m][0]) && p.isOp(m + 1, ".") && ["id", "qid"].includes(p.t[m + 2][0]) &&
+            !(m > a && p.isOp(m - 1, "."))) {
+          const part = (k) => (p.t[k][0] === "qid" ? p.t[k][1].slice(1, -1) : p.t[k][1].toUpperCase());
+          if (col) fail("ORA-02438: Column check constraint cannot reference other columns");
+          fail(`ORA-00904: "${part(m)}"."${part(m + 2)}": invalid identifier - dans un CHECK, la colonne s'écrit sans le nom de la table`);
+        }
+      }
       Object.assign(c, { type: "C", cond: p.text(a, b), column: col });
     } else if ((col && p.peek("REFERENCES")) || (!col && p.accept("FOREIGN", "KEY"))) {
       Object.assign(c, { type: "R", cols: own() });
@@ -1074,33 +1257,46 @@ export class Session {
       else if (p.accept("INITIALLY", "IMMEDIATE")) c.deferred = false;
       else if (!p.accept("ENABLE")) break;
     }
+    // État de la contrainte (DISABLE, RELY, USING INDEX…) : valide sous Oracle, non simulé.
+    if (!p.done() && p.t[p.k][0] === "id" && COLUMN_OPTIONS.has(p.t[p.k][1].toUpperCase())) {
+      fail(`${NOT_SIMULATED}état de contrainte ${p.t[p.k][1].toUpperCase()}`);
+    }
     if (c.deferrable && c.type !== "R") fail(`${NOT_SIMULATED}DEFERRABLE ailleurs que sur une clé étrangère`);
     return c;
   }
 
-  // DEFAULT et contraintes qui suivent un nom de colonne et son type.
+  // DEFAULT et contraintes qui suivent un nom de colonne et son type, dans l'ordre qu'impose
+  // Oracle 23ai : DEFAULT avant les contraintes (sinon ORA-03076), une seule fois et pas après
+  // NULL (ORA-03099) ; un identifiant inattendu (AUTO_INCREMENT, UNSIGNED…) donne ORA-03062,
+  // un autre élément (mot clé, nombre) ORA-03099 ; COLLATE : ORA-43929 (MAX_STRING_SIZE=STANDARD).
   columnTail(p, col, constraints) {
     let nullable = null;
+    let defaulted = false;
+    let constrained = false;
     while (!p.done()) {
       if (p.accept("DEFAULT")) {
+        if (constrained) fail("ORA-03076: unexpected item DEFAULT in a column definition or inline constraint");
+        if (defaulted || nullable !== null) fail("ORA-03099: unexpected item DEFAULT in a column definition");
+        defaulted = true;
+        if (p.peek("ON", "NULL")) fail(`${NOT_SIMULATED}DEFAULT ON NULL : écrivez DEFAULT valeur NOT NULL`);
         const start = p.k;
-        let depth = 0;
-        while (!p.done()) {
-          if (depth === 0 && (p.peek("CONSTRAINT") || p.peek("PRIMARY") || p.peek("UNIQUE") || p.peek("CHECK") ||
-              p.peek("REFERENCES") || p.peek("NOT", "NULL") || (p.k > start && p.peek("NULL")))) break;
-          if (p.isOp(p.k, "(")) depth++;
-          else if (p.isOp(p.k, ")")) depth--;
-          p.k++;
-        }
+        p.k = defaultEnd(p);
         if (start === p.k) fail("ORA-00936: missing expression");
         const text = p.text(start, p.k);
         col.default = text.toUpperCase() === "NULL" ? null : text;
       } else if (p.accept("NULL")) {
         nullable = true;
+      } else if (p.peek("COLLATE")) {
+        fail("ORA-43929: Collation cannot be specified if parameter MAX_STRING_SIZE=STANDARD");
+      } else if (p.peek("GENERATED") || p.peek("AS")) {
+        fail(`${NOT_SIMULATED}colonne ${p.peek("AS") || !p.text(p.k, p.end).toUpperCase().includes("IDENTITY")
+          ? "virtuelle" : "identité"} : déclarez une colonne ordinaire`);
       } else {
         const name = p.accept("CONSTRAINT") ? p.name() : null;
+        if (!name) unexpectedInColumn(p);
         const c = this.constraintBody(p, col.key, name);
         if (c.notnull) nullable = false;
+        constrained = true;
         constraints.push(c);
       }
     }
@@ -1114,6 +1310,7 @@ export class Session {
   typedColumns(parts) {
     const kinds = parts.length ? parts[0].columnKinds(parts.map((q) => [q.k, q.end])) : [];
     let inherited = false;
+    let invalid = null;   // premier type inconnu (ORA-00902), signalé avant un type non simulé
     for (const [i, q] of parts.entries()) {
       if (kinds[i] === "constraint") continue;
       if (kinds[i] === "empty") break;
@@ -1124,11 +1321,26 @@ export class Session {
       } catch (e) {
         // Erreur de syntaxe : la première qu'Oracle signale (une colonne « inherited » qui
         // précède est valide sous Oracle) ; un type inconnu (ORA-00902) passe après ORA-02263.
-        if (!(e instanceof SessionError) || !e.message.startsWith("ORA-00902")) throw e;
+        // Un type non simulé attend aussi : Oracle signalerait d'abord une erreur plus à droite.
+        if (!(e instanceof SessionError) || !(e.message.startsWith("ORA-00902") ||
+            e.message.startsWith(`${NOT_SIMULATED}type `))) throw e;
+        if (e.message.startsWith("ORA-00902")) invalid ??= e;
       }
-      if (kinds[i] === "untyped") fail(UNTYPED_COLUMN);
+      if (kinds[i] === "untyped") {
+        // a DEFAULT 0 NUMBER : Oracle lit le DEFAULT, puis bute sur le mot qui suit.
+        if (q.isWord(q.k + 1, "DEFAULT")) {
+          const tail = q.sub(q.k + 2, q.end);
+          const end = defaultEnd(tail);
+          if (end > tail.k && end < q.end && q.t[end][0] === "id" &&
+              !DEFAULT_STOPS.includes(q.t[end][1].toUpperCase()) && !q.isWord(end, "NOT", "NULL")) {
+            fail("ORA-03062: missing comma or right parenthesis - le type s'écrit juste après le nom de la colonne");
+          }
+        }
+        fail(UNTYPED_COLUMN);
+      }
       if (kinds[i] === "inherited") inherited = true;
     }
+    if (invalid) throw invalid;
     if (inherited) {
       fail(`${NOT_SIMULATED}colonne sans type (clé étrangère ou colonne virtuelle) : déclarez son type`);
     }
@@ -1136,7 +1348,7 @@ export class Session {
 
   // Élément de CREATE TABLE ou de ALTER TABLE … ADD.
   element(p, cols, constraints) {
-    if (p.done()) fail("ORA-00904: invalid identifier");
+    if (p.done()) fail("ORA-00931: missing identifier - élément vide (virgule en trop ?)");
     if (p.accept("CONSTRAINT")) {
       const name = p.name();
       constraints.push(this.constraintBody(p, null, name));
@@ -1205,7 +1417,7 @@ export class Session {
         }
       } else {
         c.cols = conditionColumns(table, c.cond);
-        if (c.column && !(c.cols.length === 1 && c.cols[0] === c.column)) {
+        if (c.column && (otherNames(c.cond, c.column) || !(c.cols.length === 1 && c.cols[0] === c.column))) {
           fail("ORA-02438: column check constraint cannot reference other columns");
         }
       }
@@ -1239,18 +1451,37 @@ export class Session {
     return quote(`ora__${obj.key}_${event}`);
   }
 
+  // Contrôles d'une ligne, dans l'ordre d'Oracle : type, taille, NOT NULL et CHECK passent
+  // avant l'unicité. Ils vont dans un déclencheur BEFORE (SQLite vérifie ses clés primaires et
+  // UNIQUE avant un déclencheur AFTER), sur la valeur que la ligne aura (arrondie, complétée) ;
+  // l'arrondi, le remplissage des CHAR et l'unicité de plusieurs colonnes restent en AFTER.
   tableTriggers(table) {
     const name = quote(table.name);
+    // Valeur stockée d'une colonne : NUMBER(p, s) arrondi, CHAR complété par des espaces.
+    const stored = (col) => {
+      const value = `NEW.${quote(col.name)}`;
+      if (family(col) === "number" && col.type === "NUMBER" && col.scale !== null) {
+        return `CASE WHEN typeof(${value}) IN ('integer', 'real') THEN ORA_ROUND(${value}, ${col.scale}) ELSE ${value} END`;
+      }
+      if (col.size !== null && (col.type === "CHAR" || col.type === "NCHAR")) {
+        return `CASE WHEN length(${value}) < ${col.size} THEN ORA_RPAD(${value}, ${col.size}, ' ') ELSE ${value} END`;
+      }
+      return value;
+    };
+    // Aliasée du nom de la table : un CHECK peut écrire t.col.
+    const row = `(SELECT ${table.cols.map((col) => `${stored(col)} AS ${quote(col.name)}`).join(", ")}) AS ${name}`;
     for (const event of ["INSERT", "UPDATE"]) {
       const trigger = this.triggerName(table, event);
+      const checker = this.triggerName(table, `${event}_CONTROLES`);
       const self = "rowid = NEW.rowid";
+      const checks = [];
       const body = [];
       for (const col of table.cols) {
         const c = quote(col.name);
         const kind = col.type;
         const value = `NEW.${c}`;
         if (family(col) === "number") {
-          body.push(`${raise(`ORA-01722: invalid number - la colonne ${col.key} est numérique : ` +
+          checks.push(`${raise(`ORA-01722: invalid number - la colonne ${col.key} est numérique : ` +
             "la valeur doit être un nombre, pas un texte")} WHERE typeof(${value}) = 'text'`);
           if (kind === "NUMBER" && col.scale !== null) {
             const rounded = `ORA_ROUND(${c}, ${col.scale})`;
@@ -1260,18 +1491,17 @@ export class Session {
             const message = raise("ORA-01438: value larger than specified precision allowed for this column - " +
               `la colonne ${col.key} est ${kind}(${col.precision}${col.scale ? `, ${col.scale}` : ""}) : ` +
               `au plus ${col.precision - col.scale} chiffre(s) avant la virgule`);
-            body.push(`${message} WHERE EXISTS (SELECT 1 FROM ${name} WHERE ${self}` +
-              ` AND abs(${c}) >= 1e${col.precision - col.scale})`);
+            checks.push(`${message} WHERE abs(${stored(col)}) >= 1e${col.precision - col.scale}`);
           }
         } else if (family(col) === "date") {
-          body.push(`${raise(`ORA-01861: literal does not match format string - la colonne ${col.key} est ` +
+          checks.push(`${raise(`ORA-01861: literal does not match format string - la colonne ${col.key} est ` +
             "de type DATE : écrivez TO_DATE('texte', 'format') ou DATE 'AAAA-MM-JJ'")} WHERE ${value} IS NOT NULL AND NOT` +
             ` (${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')`);
         } else if (col.size !== null) {
-          const length = kind.startsWith("N") ? `length(${value})` : `length(CAST(${value} AS BLOB))`;
+          const length = kind.startsWith("N") || col.chars ? `length(${value})` : `length(CAST(${value} AS BLOB))`;
           const message = raise(`ORA-12899: value too large for column "${table.key}"."${col.key}"` +
             ` (maximum: ${col.size})`);
-          body.push(`${message} WHERE ${length} > ${col.size}`);
+          checks.push(`${message} WHERE ${length} > ${col.size}`);
           if (kind === "CHAR" || kind === "NCHAR") {
             body.push(`UPDATE ${name} SET ${c} = ORA_RPAD(${c}, ${col.size}, ' ')` +
               ` WHERE ${self} AND length(${c}) < ${col.size}`);
@@ -1289,13 +1519,13 @@ export class Session {
             "(NOT NULL ou clé primaire) : donnez-lui une valeur, ou nommez les colonnes de l'INSERT"
           : `ORA-01407: cannot update ${where} to NULL - la colonne ${key} est obligatoire ` +
             "(NOT NULL ou clé primaire)";
-        body.push(`${raise(message)} WHERE NEW.${quote(key)} IS NULL`);
+        checks.push(`${raise(message)} WHERE NEW.${quote(key)} IS NULL`);
       }
       for (const c of table.cons) {
         if (c.type === "C" && !c.notnull) {
-          body.push(`${raise(`ORA-02290: check constraint (${c.key}) violated - la ligne ne vérifie ` +
+          checks.push(`${raise(`ORA-02290: check constraint (${c.key}) violated - la ligne ne vérifie ` +
             `pas la condition CHECK (${c.cond})`)} WHERE EXISTS` +
-            ` (SELECT 1 FROM ${name} WHERE ${self} AND NOT (${translateOracle(c.cond)}))`);
+            ` (SELECT 1 FROM ${row} WHERE NOT (${translateOracle(c.cond)}))`);
         } else if (c.type === "U" && c.cols.length > 1) {
           // Oracle : (A, NULL) deux fois viole l'unicité ; SQLite l'accepte.
           const same = c.cols.map((k) => `${quote(k)} IS NEW.${quote(k)}`).join(" AND ");
@@ -1305,6 +1535,8 @@ export class Session {
             ` (SELECT 1 FROM ${name} WHERE rowid <> NEW.rowid AND ${same})`);
         }
       }
+      this.sql(`DROP TRIGGER IF EXISTS ${checker}`);
+      if (checks.length) this.sql(`CREATE TRIGGER ${checker} BEFORE ${event} ON ${name} BEGIN ${checks.join("; ")}; END`);
       this.sql(`DROP TRIGGER IF EXISTS ${trigger}`);
       if (body.length) this.sql(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${name} BEGIN ${body.join("; ")}; END`);
     }
@@ -1375,7 +1607,7 @@ export class Session {
         " puis faites INSERT INTO … SELECT");
     }
     const [a, b] = p.parenthesized();
-    p.finish();
+    tableClauses(p);
     const cols = [];
     const constraints = [];
     this.typedColumns(p.splitTop(a, b).map(([x, y]) => p.sub(x, y)));
@@ -1407,7 +1639,9 @@ export class Session {
   }
 
   alterTable(p) {
-    const table = this.table(p.objectName());
+    const name = p.objectName();
+    if (p.atOp(",")) fail("ORA-01735: invalid ALTER TABLE option - une instruction ALTER TABLE par table");
+    const table = this.table(name);
     const before = clone(table);
     const added = [];
     if (p.accept("ADD")) {
@@ -1418,6 +1652,7 @@ export class Session {
       this.addColumns(table, cols);
       this.addConstraints(table, added);
     } else if (p.accept("MODIFY")) {
+      if (p.peek("COLUMN")) fail("ORA-00905: missing keyword - sous Oracle, MODIFY s'écrit sans COLUMN");
       if (p.peek("CONSTRAINT") || p.peek("PRIMARY")) {
         fail(`${NOT_SIMULATED}MODIFY CONSTRAINT : supprimez puis recréez la contrainte`);
       }
@@ -1425,8 +1660,13 @@ export class Session {
       this.addConstraints(table, added);
     } else if (p.accept("DROP")) {
       this.alterDrop(table, p);
+    } else if (p.accept("DEFAULT", "COLLATION")) {
+      fail("ORA-43929: Collation cannot be specified if parameter MAX_STRING_SIZE=STANDARD");
+    } else if (!p.done() && ORACLE_ALTER_TABLE.has(p.t[p.k][1].toUpperCase())) {
+      fail(`${NOT_SIMULATED}ALTER TABLE … ${p.t[p.k][1].toUpperCase()}`);
     } else {
-      fail(`${NOT_SIMULATED}ALTER TABLE … ${p.done() ? "" : p.t[p.k][1].toUpperCase()}`);
+      fail("ORA-01735: invalid ALTER TABLE option" + (p.peek("ALTER")
+        ? " - sous Oracle, un type se change par MODIFY (colonne nouveau_type)" : ""));
     }
     this.rebuild(table, before, added);
   }
@@ -1436,8 +1676,10 @@ export class Session {
     const constraintFirst = ["DEFAULT", "NULL", "NOT", "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES"]
       .some((w) => p.peek(w));
     if (!p.done() && !constraintFirst) {
-      const changed = { ...col, ...parseType(p) };
+      const { chars, ...kept } = col;   // la sémantique de taille vient du nouveau type
+      const changed = { ...kept, ...parseType(p, true) };
       this.checkTypeChange(table, col, changed);
+      delete col.chars;
       Object.assign(col, changed);
     }
     if (this.columnTail(p, col, added) === true) {
