@@ -37,6 +37,7 @@ import { readQuery } from "./query-reading.js";
 import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
 import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
 import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
+import { checkJoins } from "./oracle-joins.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -1533,6 +1534,8 @@ class Checker extends Rewriter {
     if (values) return values;
     const hierarchy = this.hierarchyClauses();
     if (hierarchy) return hierarchy;
+    const joined = checkJoins(this, this.schema ? this.schema() : null);
+    if (joined) return joined;
     if (this.schema) {
       const err = this.aliasMisuse(this.schema());
       if (err) return err;
