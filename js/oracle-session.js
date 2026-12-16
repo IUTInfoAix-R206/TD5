@@ -43,6 +43,7 @@ import { collect } from "./execute.js";
 import { RESERVED } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
 
+const DUAL = { key: "DUAL", name: "DUAL", cols: [{ key: "DUMMY", name: "DUMMY", type: "VARCHAR2", size: 1, precision: null, scale: null }] };
 const NOT_SIMULATED = "non simulé : ";
 
 // Options d'ALTER TABLE qu'Oracle connaît (non simulées) ; une autre donne ORA-01735.
@@ -414,14 +415,14 @@ const TABLESPACES = ["USERS", "SYSTEM", "SYSAUX"];
 const TABLE_OPTIONS = words(`ORGANIZATION ENABLE DISABLE READ RESULT_CACHE ROWDEPENDENCIES NOROWDEPENDENCIES PARTITION
   FLASHBACK INMEMORY NO ROW MAXTRANS`);
 const FLAGS = words("LOGGING NOLOGGING NOCOMPRESS CACHE NOCACHE NOPARALLEL MONITORING NOMONITORING");
-function tableClauses(p) {
+function tableClauses(p, beforeAs = false) {
   const integer = (low, high, error) => {
     if (p.done() || !/^[0-9]+$/.test(p.t[p.k][1]) || Number(p.t[p.k][1]) < low || Number(p.t[p.k][1]) > high) {
       fail(error);
     }
     p.k++;
   };
-  while (!p.done()) {
+  while (!p.done() && !(beforeAs && p.peek("AS"))) {
     if (p.accept("TABLESPACE")) {
       if (p.done() || !["id", "qid"].includes(p.t[p.k][0])) fail("ORA-02216: tablespace name expected");
       const name = unquote(p.t[p.k][1]).toUpperCase();
@@ -1338,11 +1339,11 @@ export class Session {
         }
         fail(UNTYPED_COLUMN);
       }
-      if (kinds[i] === "inherited") inherited = true;
+      if (kinds[i] === "inherited" && q.isWord(q.k + 1, "AS", "GENERATED")) inherited = true;
     }
     if (invalid) throw invalid;
     if (inherited) {
-      fail(`${NOT_SIMULATED}colonne sans type (clé étrangère ou colonne virtuelle) : déclarez son type`);
+      fail(`${NOT_SIMULATED}colonne virtuelle sans type : déclarez son type`);
     }
   }
 
@@ -1356,11 +1357,42 @@ export class Session {
       constraints.push(this.constraintBody(p, null, null));
     } else {
       const name = p.name();
-      const col = { key: name.toUpperCase(), name, default: null, ...parseType(p) };
+      // Sans type (typedColumns l'a admis : clé étrangère) : celui de la colonne référencée,
+      // fixé par inheritTypes une fois toute la liste lue.
+      const untyped = p.done() || !["id"].includes(p.t[p.k][0]) || ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK",
+        "NOT", "NULL", "DEFAULT", "REFERENCES", "VISIBLE", "INVISIBLE"].some((w) => p.peek(w));
+      const col = { key: name.toUpperCase(), name, default: null,
+        ...(untyped ? { type: null, size: null, precision: null, scale: null } : parseType(p)) };
       cols.push(col);
       this.columnTail(p, col, constraints);
     }
     p.finish();
+  }
+
+  // Colonnes sans type d'une clé étrangère : Oracle leur donne le type de la colonne
+  // référencée (REFERENCES en ligne ou FOREIGN KEY (col) de la liste ; vérifié sous Oracle).
+  inheritTypes(table, cols, constraints) {
+    for (const col of cols.filter((c) => c.type === null)) {
+      const c = constraints.find((x) => x.type === "R" && x.cols.includes(col.key));
+      if (!c) fail(UNTYPED_COLUMN);
+      const own = c.ref === table.key;
+      const parent = own ? null : this.table(c.ref);
+      const pool = own ? [...table.cols, ...cols] : parent.cols;
+      let refKey = c.refcols[c.cols.indexOf(col.key)];
+      if (!refKey) {
+        // Clé primaire de la même instruction, ou déjà sur la table (ALTER TABLE … ADD).
+        const keys = own ? [...constraints, ...(table.cons ?? [])].find((x) => x.type === "P")?.cols ?? []
+          : parent.cons.find((x) => x.type === "P")?.cols ?? [];
+        refKey = keys[c.cols.indexOf(col.key)];
+      }
+      const ref = refKey ? pool.find((x) => x.key === refKey.toUpperCase()) : null;
+      if (!ref || ref.type === null) {
+        fail(own || !refKey ? "ORA-02268: referenced table does not have a primary key"
+          : `ORA-00904: "${refKey.toUpperCase()}": invalid identifier`);
+      }
+      const { type, size, precision, scale, chars } = ref;
+      Object.assign(col, { type, size, precision, scale, ...(chars ? { chars } : {}) });
+    }
   }
 
   addColumns(table, cols) {
@@ -1457,6 +1489,11 @@ export class Session {
   // l'arrondi, le remplissage des CHAR et l'unicité de plusieurs colonnes restent en AFTER.
   tableTriggers(table) {
     const name = quote(table.name);
+    // CHAR(n) (en octets) : complété jusqu'à n octets, comme Oracle ('é' remplit un CHAR(2)) ;
+    // NCHAR et CHAR(n CHAR) : jusqu'à n caractères. [taille actuelle, longueur visée en caractères]
+    const padding = (col, value) => (col.type === "CHAR" && !col.chars
+      ? [`length(CAST(${value} AS BLOB))`, `length(${value}) + ${col.size} - length(CAST(${value} AS BLOB))`]
+      : [`length(${value})`, `${col.size}`]);
     // Valeur stockée d'une colonne : NUMBER(p, s) arrondi, CHAR complété par des espaces.
     const stored = (col) => {
       const value = `NEW.${quote(col.name)}`;
@@ -1464,7 +1501,8 @@ export class Session {
         return `CASE WHEN typeof(${value}) IN ('integer', 'real') THEN ORA_ROUND(${value}, ${col.scale}) ELSE ${value} END`;
       }
       if (col.size !== null && (col.type === "CHAR" || col.type === "NCHAR")) {
-        return `CASE WHEN length(${value}) < ${col.size} THEN ORA_RPAD(${value}, ${col.size}, ' ') ELSE ${value} END`;
+        const [length, target] = padding(col, value);
+        return `CASE WHEN ${length} < ${col.size} THEN ORA_RPAD(${value}, ${target}, ' ') ELSE ${value} END`;
       }
       return value;
     };
@@ -1503,8 +1541,9 @@ export class Session {
             ` (maximum: ${col.size})`);
           checks.push(`${message} WHERE ${length} > ${col.size}`);
           if (kind === "CHAR" || kind === "NCHAR") {
-            body.push(`UPDATE ${name} SET ${c} = ORA_RPAD(${c}, ${col.size}, ' ')` +
-              ` WHERE ${self} AND length(${c}) < ${col.size}`);
+            const [now, target] = padding(col, c);
+            body.push(`UPDATE ${name} SET ${c} = ORA_RPAD(${c}, ${target}, ' ')` +
+              ` WHERE ${self} AND ${now} < ${col.size}`);
           }
         }
       }
@@ -1602,18 +1641,18 @@ export class Session {
     const name = p.objectName("user");
     if (ifMissing && find(this.tables, name)) return;
     this.checkFreeName(name);
-    if (p.peek("AS")) {
-      fail(`${NOT_SIMULATED}CREATE TABLE … AS SELECT : déclarez les colonnes et leurs types,` +
-        " puis faites INSERT INTO … SELECT");
-    }
-    const [a, b] = p.parenthesized();
-    tableClauses(p);
+    const list = p.atOp("(") ? p.parenthesized() : null;
+    tableClauses(p, true);
+    if (p.accept("AS")) return this.createTableAs(p, name, list);
+    if (!list) p.parenthesized();
+    const [a, b] = list;
     const cols = [];
     const constraints = [];
     this.typedColumns(p.splitTop(a, b).map(([x, y]) => p.sub(x, y)));
     for (const [x, y] of p.splitTop(a, b)) this.element(p.sub(x, y), cols, constraints);
     if (!cols.length) fail("ORA-00904: invalid identifier - aucune colonne");
     const table = { key: name.toUpperCase(), name, cols: [], cons: [], created: false };
+    this.inheritTypes(table, cols, constraints);
     this.addColumns(table, cols);
     this.addConstraints(table, constraints);
     table.created = true;
@@ -1624,6 +1663,295 @@ export class Session {
       if (c.type === "C" && !c.notnull) this.exists(table, `NOT (${translateOracle(c.cond)})`);
     }
     this.tableTriggers(table);
+  }
+
+  // CREATE TABLE t [(colonnes [contraintes])] [clauses] AS requête : chaque colonne prend le
+  // type que lui donne Oracle (vérifié sous Oracle 23ai, voir columnType) ; un NOT NULL d'une
+  // colonne recopiée telle quelle est recopié aussi. Un type qu'on ne sait pas déduire comme
+  // Oracle (SUBSTR, TO_CHAR, UNION…) : non simulé plutôt qu'un type faux.
+  createTableAs(p, name, list) {
+    const start = p.k;
+    let [a, b] = [start, p.end];
+    if (a >= b) fail("ORA-00928: missing SELECT keyword");
+    while (p.isOp(a, "(") && p.matchParen(a, b) === b - 1) { a++; b--; }
+    const query = p.text(start, p.end);
+    const elements = list ? p.splitTop(...list).map(([x, y]) => p.sub(x, y)) : [];
+    const kinds = elements.length ? elements[0].columnKinds(elements.map((q) => [q.k, q.end])) : [];
+    if (kinds.includes("empty")) fail("ORA-00931: missing identifier");
+    if (kinds.includes("typed")) fail("ORA-01773: may not specify column datatypes in this CREATE TABLE");
+    const r = this.asOracle(query, () => query);
+    const q = p.sub(a, b);
+    const items = this.selectItems(q);
+    const named = elements.filter((_, i) => kinds[i] !== "constraint");
+    if (named.length && named.length !== r.cols.length) fail("ORA-01730: invalid number of column names specified");
+    const cols = [];
+    const constraints = [];
+    const notNull = [];
+    for (let i = 0; i < r.cols.length; i++) {
+      const item = items?.[i] ?? null;
+      let colName;
+      if (named.length) {
+        colName = named[i].name();
+      } else if (item?.alias) {
+        // La session range les noms en majuscules (#518 n° 11) : un alias "Nom" n'est pas simulé.
+        if (item.alias !== item.alias.toUpperCase()) {
+          fail(`${NOT_SIMULATED}CREATE TABLE … AS SELECT : nom de colonne entre guillemets en minuscules "${item.alias}"`);
+        }
+        colName = item.alias;
+      } else if (item?.column) {
+        colName = item.column.name;
+      } else if (item?.name) {
+        colName = r.cols[i];   // colonne que la session ne sait pas lire : non simulé ci-dessous
+      } else if (item) {
+        fail("ORA-00998: must name this expression with a column alias");
+      } else {
+        colName = r.cols[i];
+      }
+      const key = colName.toUpperCase();
+      if (cols.some((c) => c.key === key)) fail("ORA-00957: duplicate column name");
+      const spec = item ? this.columnType(q, item, items.sources) : null;
+      if (!spec) {
+        fail(`${NOT_SIMULATED}CREATE TABLE … AS SELECT : type de la colonne ${key} (déclarez la table, ` +
+          "puis faites INSERT INTO … SELECT)");
+      }
+      const { notNull: required, ...type } = spec;
+      const col = { key, name: colName, default: null, ...type };
+      cols.push(col);
+      if (required) notNull.push(key);
+      if (named.length) this.columnTail(named[i], col, constraints);
+    }
+    for (const [i, e] of elements.entries()) if (kinds[i] === "constraint") this.element(e, [], constraints);
+    for (const key of notNull) {
+      if (!constraints.some((c) => c.notnull && c.cols[0] === key)) {
+        constraints.unshift({ key: null, type: "C", cols: [key], cond: null, notnull: true, ref: null,
+          refcols: [], action: null, deferrable: false, deferred: false });
+      }
+    }
+    const table = { key: name.toUpperCase(), name, cols: [], cons: [], created: false };
+    this.addColumns(table, cols);
+    this.addConstraints(table, constraints);
+    table.created = true;
+    this.tables.push(table);
+    this.sql(this.tableSql(table, name));
+    this.tableTriggers(table);
+    this.sql(`INSERT INTO ${quote(name)} SELECT * FROM (${translateOracle(query)})`);
+  }
+
+  // Éléments de la liste d'un SELECT simple (sans opérateur ensembliste) : { start, end, alias,
+  // origin, column } ; origin : [table, colonne, côté complété] quand l'élément n'est qu'une
+  // colonne d'une table ou d'une vue du FROM ; côté complété : la table est du côté que complète
+  // une jointure externe (ses NOT NULL ne passent pas, relevé sous Oracle). null (non simulé)
+  // pour une requête composée (UNION…), un FROM avec une table dérivée, une table hors de la
+  // session (dictionnaire) ou une jointure USING ou NATURAL (le type d'une colonne de jointure
+  // vient sous Oracle de la table de droite).
+  selectItems(p) {
+    const select = p.k;
+    if (!p.isWord(select, "SELECT")) return null;
+    for (let m = select, depth = 0; m < p.end; m++) {
+      depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
+      if (depth === 0 && p.isWord(m, "UNION", "INTERSECT", "MINUS", "EXCEPT")) return null;
+    }
+    const query = p.selectAt(select);
+    let first = select + 1;
+    if (p.isWord(first, "DISTINCT", "ALL", "UNIQUE")) first++;
+    const region = query.region("FROM");
+    if (!region) return null;
+    for (let m = region[0], depth = 0; m < region[1]; m++) {
+      depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
+      if (depth === 0 && p.isWord(m, "USING", "NATURAL")) return null;
+    }
+    const sources = [];   // [nom dans la requête, table, côté complété], dans l'ordre du FROM
+    for (const rel of query.from) {
+      if (rel.table === null || rel.schema !== null) return null;
+      const name = unquote(p.t[rel.table][1]);
+      const table = find(this.tables, name) ?? find(this.views, name) ?? (name.toUpperCase() === "DUAL" ? DUAL : null);
+      if (!table) return null;
+      // Mot de jointure devant la relation : LEFT / RIGHT / FULL [OUTER] JOIN.
+      let w = rel.start - 1;
+      if (p.isWord(w, "JOIN")) {
+        w--;
+        if (p.isWord(w, "OUTER")) w--;
+        // a, b RIGHT JOIN c : Oracle lit a, (b RIGHT JOIN c), SQLite (a, b) RIGHT JOIN c ; non simulé.
+        if (p.isWord(w, "RIGHT", "FULL") && query.from.some((x) => x.start < rel.start && p.isOp(x.start - 1, ","))) return null;
+        if (p.isWord(w, "RIGHT", "FULL")) for (const s of sources) s[2] = true;
+      }
+      const outer = p.isWord(rel.start - 1, "JOIN") && (p.isWord(rel.start - 2, "LEFT", "FULL") ||
+        (p.isWord(rel.start - 2, "OUTER") && p.isWord(rel.start - 3, "LEFT", "FULL")));
+      const alias = rel.alias === null ? table.key : unquote(p.t[rel.alias][1]).toUpperCase();
+      sources.push([alias, table, outer]);
+    }
+    const items = [];
+    const expand = (list) => {
+      for (const s of list) {
+        for (const col of s[1].cols) items.push({ origin: [s[1], col, s[2]], column: col, alias: null });
+      }
+    };
+    for (const [x, y] of p.splitTop(first, query.first)) {
+      if (y - x === 1 && p.isOp(x, "*")) {
+        expand(sources);
+        continue;
+      }
+      if (y - x === 3 && p.isOp(x + 1, ".") && p.isOp(x + 2, "*")) {
+        const named = sources.filter(([n]) => n === unquote(p.t[x][1]).toUpperCase());
+        if (named.length !== 1) return null;
+        expand(named);
+        continue;
+      }
+      let end = y;
+      let alias = null;
+      const last = p.t[y - 1];
+      if (y - x >= 2 && ["id", "qid"].includes(last[0]) &&
+          !(last[0] === "id" && KEYWORDS.has(last[1].toUpperCase()) && !p.isWord(y - 2, "AS")) &&
+          (p.isWord(y - 2, "AS") || (["id", "qid", "num", "str"].includes(p.t[y - 2][0]) || p.isOp(y - 2, ")")))) {
+        alias = last[0] === "qid" ? last[1].slice(1, -1) : last[1].toUpperCase();
+        end = p.isWord(y - 2, "AS") ? y - 2 : y - 1;
+      }
+      const origin = this.columnAt(p, x, end, sources);
+      items.push({ start: x, end, alias, origin, column: origin?.[1] ?? null,
+        name: (end - x === 1 && ["id", "qid"].includes(p.t[x][0])) || (end - x === 3 && p.isOp(x + 1, ".")) });
+    }
+    items.sources = sources;
+    return items;
+  }
+
+  // [table, colonne, côté complété] si [x, y) n'est qu'une colonne (col ou alias.col) d'une
+  // source du FROM (le nom de la table n'est plus utilisable quand elle a un alias).
+  columnAt(p, x, y, sources) {
+    let qualifier = null;
+    if (y - x === 3 && p.isOp(x + 1, ".")) {
+      qualifier = unquote(p.t[x][1]).toUpperCase();
+      x += 2;
+    }
+    if (y - x !== 1 || !["id", "qid"].includes(p.t[x][0])) return null;
+    for (const [alias, table, outer] of sources) {
+      const col = find(table.cols, unquote(p.t[x][1]));
+      if (col && (qualifier === null || qualifier === alias)) return [table, col, outer];
+    }
+    return null;
+  }
+
+  // Type que donne Oracle 23ai à une colonne de CREATE TABLE … AS (relevé sous Oracle) : une
+  // colonne recopie son type (et son NOT NULL déclaré, pas celui d'une clé primaire ni du côté
+  // complété d'une jointure externe) ; CAST donne son type ; un nombre : NUMBER ; 'abc' :
+  // CHAR de sa taille en octets ; SYSDATE, TO_DATE, date ± nombre : DATE ; COUNT, SUM, AVG,
+  // calcul sur des nombres : NUMBER ; MAX, MIN, UPPER, LOWER : le type de leur argument ; NVL,
+  // COALESCE sur des textes : VARCHAR2 de la plus grande taille (NULL ignoré) ; a || b : CHAR
+  // si tout est CHAR, sinon VARCHAR2, de la somme des tailles. NULL seul : ORA-01723. Une
+  // fonction ne garde pas le NOT NULL. Autre chose : null (non simulé).
+  columnType(p, item, sources) {
+    const plain = (spec) => ({ type: spec.type, size: spec.size ?? null, precision: spec.precision ?? null,
+      scale: spec.scale ?? null, ...(spec.chars ? { chars: true } : {}) });
+    // Seul un NOT NULL déclaré est recopié, pas celui d'une clé primaire (relevé sous Oracle).
+    // Vue : son dictionnaire confond NOT NULL déclaré et clé primaire de la table de base : null.
+    const required = ([table, col, outer]) => {
+      if (outer) return false;
+      if (table.cons) return table.cons.some((c) => c.notnull && c.cols[0] === col.key);
+      return col.notNull ? null : false;
+    };
+    const isText = (t) => t && family(t) === "text" && t.size !== null && !t.chars &&
+      ["CHAR", "VARCHAR2"].includes(t.type);
+    const NUMBER = { type: "NUMBER", size: null, precision: null, scale: null };
+    const DATE = { type: "DATE", size: null, precision: null, scale: null };
+    const infer = (x, y) => {
+      while (y - x >= 2 && p.isOp(x, "(") && p.matchParen(x, y) === y - 1) { x++; y--; }
+      if (x >= y) return null;
+      const origin = this.columnAt(p, x, y, sources);
+      if (origin) {
+        const notNull = required(origin);
+        return notNull === null ? null : { ...plain(origin[1]), notNull };
+      }
+      // a || b
+      const parts = [];
+      for (let m = x, from = x, depth = 0; m <= y; m++) {
+        if (m === y || (depth === 0 && p.isOp(m, "||"))) { parts.push([from, m]); from = m + 1; continue; }
+        depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
+      }
+      if (parts.length > 1) {
+        const types = parts.map(([u, v]) => infer(u, v));
+        if (!types.every(isText)) return null;
+        const size = types.reduce((n, t) => n + t.size, 0);
+        return { type: types.every((t) => t.type === "CHAR") ? "CHAR" : "VARCHAR2", size, precision: null, scale: null };
+      }
+      // calcul : + - * / au premier niveau (hors signe en tête)
+      const operands = [];
+      const ops = [];
+      for (let m = x, from = x, depth = 0; m <= y; m++) {
+        if (m === y) { operands.push([from, m]); break; }
+        if (depth === 0 && m > from && p.isOp(m, "+", "-", "*", "/")) {
+          operands.push([from, m]); ops.push(p.t[m][1]); from = m + 1; continue;
+        }
+        depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
+      }
+      if (operands.length > 1) {
+        const types = operands.map(([u, v]) => infer(u, v));
+        if (types.some((t) => !t)) return null;
+        const families = types.map((t) => family(t));
+        if (families.every((f) => f === "number")) return NUMBER;
+        if (operands.length === 2 && families[0] === "date" && families[1] === "number" && ops[0] !== "*" && ops[0] !== "/") return DATE;
+        if (operands.length === 2 && families[0] === "number" && families[1] === "date" && ops[0] === "+") return DATE;
+        if (operands.length === 2 && families.every((f) => f === "date") && ops[0] === "-") return NUMBER;
+        return null;
+      }
+      // -x : un calcul, NUMBER sans précision ni NOT NULL (relevé sous Oracle) ; +x : non simulé.
+      if (y - x >= 2 && p.isOp(x, "-")) return family(infer(x + 1, y) ?? {}) === "number" ? NUMBER : null;
+      const [kind, text] = p.t[x];
+      if (y - x === 1) {
+        if (kind === "num") return NUMBER;
+        if (kind === "str") {
+          const length = new TextEncoder().encode(text.slice(1, -1).replace(/''/g, "'")).length;
+          if (!length) fail("ORA-01723: zero-length columns are not allowed");
+          return { type: "CHAR", size: length, precision: null, scale: null };
+        }
+        if (p.isWord(x, "NULL")) fail("ORA-01723: zero-length columns are not allowed");
+        if (p.isWord(x, "SYSDATE", "CURRENT_DATE")) return DATE;
+        return null;
+      }
+      if (kind !== "id" || !p.isOp(x + 1, "(") || p.matchParen(x + 1, y) !== y - 1) return null;
+      const fn = text.toUpperCase();
+      const args = p.splitTop(x + 2, y - 1);
+      if (fn === "CAST") {
+        const [u, v] = args.length === 1 ? args[0] : [0, 0];
+        let as = -1;
+        for (let m = u, depth = 0; m < v; m++) {
+          depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
+          if (depth === 0 && p.isWord(m, "AS")) as = m;
+        }
+        if (as < 0) return null;
+        const typed = p.sub(as + 1, v);
+        const spec = parseType(typed);
+        if (!typed.done()) return null;
+        // Oracle tronque un texte plus long que la taille du CAST : non simulé dans ce cas.
+        if (family(spec) === "text" && !(p.isWord(u, "NULL") && as === u + 1)) {
+          const inner = infer(u, as);
+          if (!isText(inner) || inner.size > spec.size || spec.chars) return null;
+        }
+        return plain(spec);
+      }
+      if (fn === "TO_DATE") return DATE;
+      if (["COUNT", "SUM", "AVG"].includes(fn)) return NUMBER;
+      if ((fn === "NVL" || fn === "COALESCE") && args.length >= 2) {
+        const types = args.filter(([u, v]) => !(v - u === 1 && p.isWord(u, "NULL"))).map(([u, v]) => infer(u, v));
+        if (!types.length || types.some((t) => !t)) return null;
+        if (types.every((t) => family(t) === "number")) return NUMBER;
+        if (types.every((t) => family(t) === "date" && t.type === "DATE")) return DATE;
+        if (!types.every(isText)) return null;
+        return { type: "VARCHAR2", size: Math.max(...types.map((t) => t.size)), precision: null, scale: null };
+      }
+      if (["MAX", "MIN", "UPPER", "LOWER"].includes(fn) && args.length === 1) {
+        let [u, v] = args[0];
+        if ((fn === "MAX" || fn === "MIN") && p.isWord(u, "DISTINCT")) u++;
+        const t = infer(u, v);
+        // UPPER et LOWER d'un nombre ou d'une date : texte de taille calculée par Oracle.
+        if (fn === "UPPER" || fn === "LOWER") return t && family(t) === "text" ? plain(t) : null;
+        return t ? plain(t) : null;
+      }
+      return null;
+    };
+    if (item.origin) {
+      const notNull = required(item.origin);
+      return notNull === null ? null : { ...plain(item.origin[1]), notNull };
+    }
+    return infer(item.start, item.end);
   }
 
   // « ( a, b ) » ou un seul élément : liste de sous-analyseurs.
@@ -1649,6 +1977,7 @@ export class Session {
       const parts = this.items(p);
       this.typedColumns(parts);
       for (const part of parts) this.element(part, cols, added);
+      this.inheritTypes(table, cols, added);
       this.addColumns(table, cols);
       this.addConstraints(table, added);
     } else if (p.accept("MODIFY")) {
