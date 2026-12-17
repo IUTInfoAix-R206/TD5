@@ -2727,6 +2727,24 @@ export function oraInitcap(s) {
   return nonEmpty(out);
 }
 
+// UPPER et LOWER d'Oracle : toutes les lettres, accentuées comprises (upper et lower de SQLite
+// ne changent que l'ASCII). Lettre par lettre, sans changer la longueur ('ß' reste 'ß', comme
+// UPPER d'Oracle ; NLS_UPPER, qui donne 'SS', n'est pas simulée). Un texte est pris tel quel,
+// même s'il ressemble à une date (une colonne VARCHAR2 qui la contient ne doit pas changer) :
+// une date n'est pas distinguable d'un texte sous SQLite, UPPER d'un DATE reste donc en ISO.
+const sameLength = (ch, changed) => ([...changed].length === 1 ? changed : ch);
+const caseArg = (v) => (typeof v === "string" ? v : text(v));
+
+export function oraUpper(s) {
+  if (s === null) return null;
+  return nonEmpty([...caseArg(s)].map((ch) => sameLength(ch, ch.toUpperCase())).join(""));
+}
+
+export function oraLower(s) {
+  if (s === null) return null;
+  return nonEmpty([...caseArg(s)].map((ch) => sameLength(ch, ch.toLowerCase())).join(""));
+}
+
 export function oraSubstr(s, p, length) {
   if (s === null || p === null) return null;
   s = text(s);
@@ -3336,7 +3354,7 @@ export const ORACLE_SETUP_SQL = "CREATE TABLE IF NOT EXISTS DUAL (DUMMY VARCHAR(
 export const ORACLE_FUNCTIONS = {
   ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,
-  ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_SUBSTR: oraSubstr,
+  ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_UPPER: oraUpper, ORA_LOWER: oraLower, ORA_SUBSTR: oraSubstr,
   ORA_INSTR: oraInstr, ORA_TO_NUMBER: oraToNumber, ORA_TO_CHAR: oraToChar,
   ORA_TO_DATE: oraToDate, ORA_ADD_MONTHS: oraAddMonths,
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,

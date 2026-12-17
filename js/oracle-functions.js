@@ -29,8 +29,8 @@ export const FUNCTIONS = {
   VARIANCE: agg("VARIANCE(expression)", ["VARIANCE(3)", 0]),
   // Texte
   LENGTH: f(1, 1, "LENGTH(texte)", ["LENGTH('abc')", 3]),
-  UPPER: f(1, 1, "UPPER(texte)", ["UPPER('ab')", "AB"]),
-  LOWER: f(1, 1, "LOWER(texte)", ["LOWER('AB')", "ab"]),
+  UPPER: f(1, 1, "UPPER(texte)", ["UPPER('été')", "ÉTÉ"], { target: "ORA_UPPER" }),
+  LOWER: f(1, 1, "LOWER(texte)", ["LOWER('ÉTÉ')", "été"], { target: "ORA_LOWER" }),
   INITCAP: f(1, 1, "INITCAP(texte)", ["INITCAP('jean dupont')", "Jean Dupont"], { target: "ORA_INITCAP" }),
   SUBSTR: f(2, 3, "SUBSTR(texte, début [, longueur])", ["SUBSTR('abcdef', 2, 3)", "bcd"],
     { target: "ORA_SUBSTR", defaults: ["NULL"] }),
