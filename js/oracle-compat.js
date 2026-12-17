@@ -19,7 +19,7 @@
 //     MAX / MIN scalaires ; EXTRACT(YEAR FROM d) → ORA_EXTRACT('YEAR', d) ;
 //     TRIM([LEADING|TRAILING|BOTH] [c] FROM s), TRIM(s) → ORA_TRIM(mode, c, s) ;
 //   - opérande comparé à une date → ORA_AS_DATE, à un nombre → ORA_AS_NUM ;
-//   - SYSDATE → ORA_SYSDATE() ; littéral DATE '…' → '…' ; '' → NULL (Oracle) ;
+//   - SYSDATE → ORA_SYSDATE() ; littéral DATE '…' → ('…') ; '' → NULL (Oracle) ;
 //   - requête entre parenthèses en tête d'instruction ou autour d'une opération ensembliste
 //     ((SELECT …) UNION (SELECT …)) : parenthèses retirées, ou SELECT * FROM (…) si le membre
 //     a son propre ORDER BY / FETCH, une opération ensembliste ou un WITH ;
@@ -307,7 +307,8 @@ export class Rewriter {
       if (n === 1) return `(${texts[0]})`;
       return `${name === "GREATEST" ? "MAX" : "MIN"}(${texts.join(", ")})`;
     }
-    const { target, min, max, defaults = [] } = FUNCTIONS[name];
+    const { target, min, max, defaults = [], nls } = FUNCTIONS[name];
+    if (n === 3 && nls) return `${nls}(${texts.join(", ")})`;
     if (n < min || n > max) return null;
     return `${target}(${texts.concat(defaults.slice(n - min)).join(", ")})`;
   }
@@ -386,7 +387,8 @@ export class Rewriter {
       } else if (KEYWORDS.has(up)) {
         return null;
       } else if (up === "DATE" && k + 1 < j && this.t[k + 1][0] === "str") {
-        nxt = k + 2; out = this.string(k + 1);            // littéral DATE '…'
+        // Littéral DATE '…' entre parenthèses : rewriteDateOperands ne le prend pas pour un texte.
+        nxt = k + 2; out = `(${this.string(k + 1)})`;
       } else if (up === "SYSDATE" && !this.isOp(k + 1, "(", ".")) {
         nxt = k + 1; out = "ORA_SYSDATE()";
       } else {
@@ -2769,6 +2771,67 @@ const NUM_RE = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 const MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST",
   "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"];
 const DAYS = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
+// Langues de NLS_DATE_LANGUAGE simulées (troisième argument de TO_CHAR et TO_DATE) : noms,
+// abréviations et largeur des noms complets (rembourrés hors FM), relevés sous Oracle 23ai.
+const LANGUAGES = {
+  EN: { months: MONTHS, mons: MONTHS.map((m) => m.slice(0, 3)), days: DAYS, dys: DAYS.map((d) => d.slice(0, 3)),
+    month: 9, mon: 3, day: 9 },
+  FR: { months: ["JANVIER", "FÉVRIER", "MARS", "AVRIL", "MAI", "JUIN", "JUILLET", "AOÛT", "SEPTEMBRE", "OCTOBRE",
+    "NOVEMBRE", "DÉCEMBRE"],
+  mons: ["JANV.", "FÉVR.", "MARS", "AVR.", "MAI", "JUIN", "JUIL.", "AOÛT", "SEPT.", "OCT.", "NOV.", "DÉC."],
+  days: ["DIMANCHE", "LUNDI", "MARDI", "MERCREDI", "JEUDI", "VENDREDI", "SAMEDI"],
+  dys: ["DIM.", "LUN.", "MAR.", "MER.", "JEU.", "VEN.", "SAM."], month: 9, mon: 5, day: 8 },
+};
+function language(nls) {
+  if (nls === null || nls === undefined) return LANGUAGES.EN;
+  const m = /^\s*NLS_DATE_LANGUAGE\s*=\s*([A-Za-z_]+)\s*$/i.exec(text(nls));
+  if (!m) throw "ORA-12702: invalid NLS parameter string used in SQL function";
+  const name = m[1].toUpperCase();
+  if (name === "AMERICAN" || name === "ENGLISH") return LANGUAGES.EN;
+  if (name === "FRENCH") return LANGUAGES.FR;
+  throw `NLS_DATE_LANGUAGE=${name} : la page ne simule que AMERICAN, ENGLISH et FRENCH`;
+}
+
+// Nombre en toutes lettres (anglais, comme Oracle pour SP quelle que soit la langue).
+const ONES = ["ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE", "TEN", "ELEVEN",
+  "TWELVE", "THIRTEEN", "FOURTEEN", "FIFTEEN", "SIXTEEN", "SEVENTEEN", "EIGHTEEN", "NINETEEN"];
+const TENS = ["", "", "TWENTY", "THIRTY", "FORTY", "FIFTY", "SIXTY", "SEVENTY", "EIGHTY", "NINETY"];
+function spell(n) {
+  if (n < 20) return ONES[n];
+  if (n < 100) return TENS[idiv(n, 10)] + (n % 10 ? "-" + ONES[n % 10] : "");
+  for (const [size, word] of [[1e9, "BILLION"], [1e6, "MILLION"], [1000, "THOUSAND"], [100, "HUNDRED"]]) {
+    if (n >= size) return `${spell(idiv(n, size))} ${word}` + (n % size ? " " + spell(n % size) : "");
+  }
+  return String(n);
+}
+const ORDINALS = { ONE: "FIRST", TWO: "SECOND", THREE: "THIRD", FIVE: "FIFTH", EIGHT: "EIGHTH", NINE: "NINTH",
+  TWELVE: "TWELFTH" };
+function spellOrdinal(n) {
+  return spell(n).replace(/[A-Z]+$/, (w) => ORDINALS[w] ?? (w.endsWith("Y") ? w.slice(0, -1) + "IETH" : w + "TH"));
+}
+// Année en toutes lettres (YEAR) : par paires (Nineteen Eighty-Five), sauf 2000 à 2009, 1900…
+function spellYear(y) {
+  const hi = idiv(y, 100), lo = y % 100;
+  return lo < 10 ? spell(y) : `${spell(hi)} ${spell(lo)}`;
+}
+function ordinalSuffix(n) {
+  const t = n % 100;
+  if (t >= 11 && t <= 13) return "TH";
+  return ["TH", "ST", "ND", "RD"][n % 10] ?? "TH";
+}
+// Casse d'un élément (DD, Dd, dd) appliquée à des mots en majuscules : UPPER, Chaque Mot, lower.
+function caseOf(model) {
+  const letters = [...model].filter(isAlpha);
+  if (letters[0] === letters[0].toLowerCase()) return "lower";
+  return letters.length > 1 && letters[1] === letters[1].toUpperCase() ? "upper" : "title";
+}
+function cased(words, model) {
+  const c = caseOf(model);
+  if (c === "upper") return words;
+  if (c === "lower") return words.toLowerCase();
+  return words.toLowerCase().replace(/(^|[ -])(\p{L})/gu, (_, sep, ch) => sep + ch.toUpperCase());
+}
+
 const ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
 const ERR_YEAR = "ORA-01841: (full) year must be between -4713 and +9999, and not be 0";
 
@@ -3143,8 +3206,8 @@ const isAlnum = (c) => isDigit(c) || isAlpha(c);
 
 // Modèles de format de date (TO_CHAR / TO_DATE / TRUNC)
 const FMT_RE = new RegExp(
-  '"[^"]*"|FM|FX|YYYY|RRRR|YYY|YY|RR|Y|MONTH|MON|MM|RM|DDD|DD|DAY|DY|D|HH24|HH12|HH|MI|SS' +
-  "|A\\.M\\.|P\\.M\\.|AM|PM|Q|J|[-/,.;: ]+", "iy");
+  '"[^"]*"|FM|FX|YEAR|YYYY|RRRR|YYY|YY|RR|Y|MONTH|MON|MM|RM|DDD|DD|DAY|DY|D|HH24|HH12|HH|MI|SS' +
+  "|A\\.M\\.|P\\.M\\.|AM|PM|Q|J|IW|WW|W|SPTH|THSP|SP|TH|[\\x20\\x21\\x23-\\x2F\\x3A-\\x40\\x5B-\\x60\\x7B-\\x7E]+", "iy");
 
 function fmtTokens(fmt) {
   const toks = [];
@@ -3176,14 +3239,37 @@ function now() {
 
 export const oraSysdate = () => makeDate(...now());
 
-function formatDate(dt, fmt) {
+// Semaine ISO (IW) : semaine du jeudi de la même semaine, du lundi au dimanche.
+function isoWeek(days) {
+  const monday = mod(mod(days, 7) + 3, 7);          // 0 = lundi
+  const thursday = days - monday + 3;
+  const [ty] = civilFromDays(thursday);
+  return idiv(thursday - daysFromCivil(ty, 1, 1), 7) + 1;
+}
+
+function formatDate(dt, fmt, lang = LANGUAGES.EN) {
   const [y, mo, d, h, mi, s] = parts(dt);
   const wd = mod(mod(dt[0], 7) + 4, 7);
+  const ddd = dt[0] - daysFromCivil(y, 1, 1) + 1;
   let fm = false;
   const out = [];
+  let last = null;      // dernier élément numérique : { value, tok, at } (suffixes TH, SP)
   for (const tok of fmtTokens(fmt)) {
     const up = tok.toUpperCase();
     const n = (v, w) => (fm ? String(v) : pad0(v, w));
+    const at = out.length;
+    const numeric = { YYYY: y, RRRR: y, YYY: y % 1000, YY: y % 100, RR: y % 100, Y: y % 10, MM: mo, DDD: ddd, DD: d,
+      D: wd + 1, HH: ((h + 11) % 12) + 1, HH12: ((h + 11) % 12) + 1, HH24: h, MI: mi, SS: s,
+      Q: idiv(mo - 1, 3) + 1, J: dt[0] + 2440588, WW: idiv(ddd - 1, 7) + 1, W: idiv(d - 1, 7) + 1, IW: isoWeek(dt[0]) };
+    if (["SP", "TH", "SPTH", "THSP"].includes(up)) {
+      if (last === null) { out.push(tok); continue; }
+      const { value, tok: model } = last;
+      if (up === "TH") out[last.at] += caseOf(model) === "upper" ? ordinalSuffix(value) : ordinalSuffix(value).toLowerCase();
+      else out[last.at] = cased(up === "SP" ? spell(value) : spellOrdinal(value), model);
+      last = null;
+      continue;
+    }
+    last = up in numeric ? { value: numeric[up], tok, at } : null;
     if (tok.startsWith('"')) out.push(tok.slice(1, -1));
     else if (up === "FM") fm = !fm;
     else if (up === "FX") { /* sans effet en sortie */ }
@@ -3191,14 +3277,15 @@ function formatDate(dt, fmt) {
     else if (up === "YYY") out.push(n(y % 1000, 3));
     else if (up === "YY" || up === "RR") out.push(n(y % 100, 2));
     else if (up === "Y") out.push(String(y % 10));
-    else if (up === "MONTH") out.push(styled(fm ? MONTHS[mo - 1] : MONTHS[mo - 1].padEnd(9), tok));
-    else if (up === "MON") out.push(styled(MONTHS[mo - 1].slice(0, 3), tok));
+    else if (up === "YEAR") out.push(cased(spellYear(y), tok));
+    else if (up === "MONTH") out.push(styled(fm ? lang.months[mo - 1] : lang.months[mo - 1].padEnd(lang.month), tok));
+    else if (up === "MON") out.push(styled(fm ? lang.mons[mo - 1] : lang.mons[mo - 1].padEnd(lang.mon), tok));
     else if (up === "MM") out.push(n(mo, 2));
     else if (up === "RM") out.push(styled(fm ? ROMAN[mo - 1] : ROMAN[mo - 1].padEnd(4), tok));
     else if (up === "DDD") out.push(n(dt[0] - daysFromCivil(y, 1, 1) + 1, 3));
     else if (up === "DD") out.push(n(d, 2));
-    else if (up === "DAY") out.push(styled(fm ? DAYS[wd] : DAYS[wd].padEnd(9), tok));
-    else if (up === "DY") out.push(styled(DAYS[wd].slice(0, 3), tok));
+    else if (up === "DAY") out.push(styled(fm ? lang.days[wd] : lang.days[wd].padEnd(lang.day), tok));
+    else if (up === "DY") out.push(styled(lang.dys[wd], tok));
     else if (up === "D") out.push(String(wd + 1));
     else if (up === "HH" || up === "HH12") out.push(n(((h + 11) % 12) + 1, 2));
     else if (up === "HH24") out.push(n(h, 2));
@@ -3208,7 +3295,9 @@ function formatDate(dt, fmt) {
     else if (up === "A.M." || up === "P.M.") out.push(styled(h < 12 ? "A.M." : "P.M.", tok));
     else if (up === "Q") out.push(String(idiv(mo - 1, 3) + 1));
     else if (up === "J") out.push(String(dt[0] + 2440588));
-    else out.push(tok);
+    else if (up === "WW" || up === "IW") out.push(n(numeric[up], 2));
+    else if (up === "W") out.push(String(numeric.W));
+    else out.push(tok.replace(/\|/g, ""));      // ponctuation, sans | (Oracle l'omet)
   }
   return out.join("");
 }
@@ -3313,17 +3402,27 @@ function formatNumber(x, fmt) {
   return fm ? out.replace(/^ +| +$/g, "") : out;
 }
 
-export function oraToChar(v, fmt) {
+export function oraToChar(v, fmt, nls = null) {
   if (v === null) return null;
   const dt = asDate(v);
-  if (dt !== null) return nonEmpty(formatDate(dt, fmt === null ? "DD-MON-RR" : text(fmt)));
+  if (dt !== null) return nonEmpty(formatDate(dt, fmt === null ? "DD-MON-RR" : text(fmt), language(nls)));
+  if (nls !== null) throw "TO_CHAR d'un nombre avec un paramètre NLS : la page ne le simule pas";
   if (fmt === null) return typeof v === "string" ? nonEmpty(v) : numText(v);
   return nonEmpty(formatNumber(num(v), text(fmt)));
 }
 
 
-export function oraToDate(v, fmt) {
+// TO_CHAR / TO_DATE à trois arguments (… , 'NLS_DATE_LANGUAGE=FRENCH') : sql.js fixe l'arité.
+export function oraToCharNls(v, fmt, nls) {
+  return oraToChar(v, fmt, nls);
+}
+export function oraToDateNls(v, fmt, nls) {
+  return oraToDate(v, fmt, nls);
+}
+
+export function oraToDate(v, fmt, nls = null) {
   if (v === null) return null;
+  const lang = language(nls);
   const s = typeof v === "string" ? v : text(v);   // un texte se lit tel quel
   fmt = fmt === null ? "DD-MON-RR" : text(fmt);
   const [nowY, nowM] = parts(now());
@@ -3348,19 +3447,12 @@ export function oraToDate(v, fmt) {
     return s.slice(start, pos).toUpperCase();
   };
 
-  for (const tok of fmtTokens(fmt)) {
-    const up = tok.toUpperCase();
-    if (tok.startsWith('"')) {
-      const lit = tok.slice(1, -1);
-      if (s.slice(pos, pos + lit.length).toUpperCase() !== lit.toUpperCase()) {
-        throw "ORA-01861: literal does not match format string";
-      }
-      pos += lit.length;
-    } else if (up === "FM" || up === "FX") {
-      /* sans effet */
-    } else if (!isAlpha(up[0])) {
-      while (pos < n && !isAlnum(s[pos])) pos++;
-    } else if (up === "YYYY" || up === "RRRR") {
+  // Séparateur du format absent du texte : Oracle le tolère si l'élément suivant se lit
+  // (« 15JAN24 »), sinon il refuse par ORA-01861 (« 2024-01-15 » lu en DD-MON-RR).
+  let missed = false;
+  let named = false;    // MM lu comme un nom de mois : un jour invalide y donne ORA-01858
+  const element = (tok, up) => {
+    if (up === "YYYY" || up === "RRRR") {
       [y] = readNum(4);
     } else if (up === "YY" || up === "RR") {
       const [v2, width] = readNum(up === "RR" ? 4 : 2);
@@ -3373,18 +3465,66 @@ export function oraToDate(v, fmt) {
       const [v2] = readNum(up.length);
       const p = 10 ** up.length;
       y = idiv(nowY, p) * p + v2;
+    } else if (up === "MM" && pos < n && isAlpha(s[pos])) {
+      named = true;
+      try {
+        mo = monthName("MON");                        // MM accepte JAN, JANUARY
+      } catch (e) {
+        throw String(e).startsWith("ORA-01843") ? "ORA-01858: a non-numeric character was found where a numeric was expected" : e;
+      }
     } else if (up === "MM") {
       [mo] = readNum(2);
     } else if (up === "MON" || up === "MONTH") {
-      const w = readWord();
-      const names = MONTHS.map((m) => (up === "MONTH" ? m : m.slice(0, 3)));
-      if (!names.includes(w) && !(up === "MON" && MONTHS.includes(w))) throw "ORA-01843: not a valid month";
-      mo = (names.includes(w) ? names.indexOf(w) : MONTHS.indexOf(w)) + 1;
+      mo = monthName(up);
     } else if (up === "DD") {
       [d] = readNum(2);
+    } else if (up === "J") {
+      const [j] = readNum(7);
+      [y, mo, d] = civilFromDays(j - 2440588);
+    } else {
+      return false;
+    }
+    return true;
+  };
+  const monthName = (up) => {
+    while (pos < n && s[pos] === " ") pos++;
+    if (pos >= n) throw "ORA-01840: input value not long enough for date format";
+    const w = readWord();
+    const bare = (x) => x.replace(/\.$/, "");
+    let i = lang.months.indexOf(w);
+    if (i < 0) i = lang.mons.map(bare).indexOf(w);
+    if (i < 0) throw "ORA-01843: not a valid month";
+    if (pos < n && s[pos] === "." && lang.mons[i].endsWith(".") && lang.mons[i] !== w) pos++;
+    return i + 1;
+  };
+
+  for (const tok of fmtTokens(fmt)) {
+    const up = tok.toUpperCase();
+    const wasMissed = missed;
+    missed = false;
+    if (!tok.startsWith('"') && isAlpha(up[0]) && !["FM", "FX"].includes(up)) {
+      try {
+        if (element(tok, up)) continue;
+      } catch (e) {
+        throw wasMissed && !String(e).startsWith("ORA-01840") ? "ORA-01861: literal does not match format string" : e;
+      }
+    }
+    if (tok.startsWith('"')) {
+      const lit = tok.slice(1, -1);
+      if (s.slice(pos, pos + lit.length).toUpperCase() !== lit.toUpperCase()) {
+        throw "ORA-01861: literal does not match format string";
+      }
+      pos += lit.length;
+    } else if (up === "FM" || up === "FX") {
+      /* sans effet */
+    } else if (!isAlpha(up[0])) {
+      const start = pos;
+      while (pos < n && !isAlnum(s[pos])) pos++;
+      missed = pos === start && pos < n;
     } else if (up === "DY" || up === "DAY") {
       const w = readWord();
-      if (!DAYS.includes(w) && !DAYS.map((x) => x.slice(0, 3)).includes(w)) {
+      if (pos < n && s[pos] === "." && lang.dys.includes(w + ".")) pos++;
+      if (!lang.days.includes(w) && !lang.dys.map((x) => x.replace(/\.$/, "")).includes(w)) {
         throw "ORA-01846: not a valid day of the week";
       }
     } else if (up === "HH" || up === "HH12") {
@@ -3419,7 +3559,10 @@ export function oraToDate(v, fmt) {
   if (mo === null) mo = nowM;
   if (y < 1 || y > 9999) throw ERR_YEAR;
   if (mo < 1 || mo > 12) throw "ORA-01843: not a valid month";
-  if (d < 1 || d > monthLen(y, mo)) throw "ORA-01847: day of month must be between 1 and last day of month";
+  if (d < 1 || d > monthLen(y, mo)) {
+    throw named ? "ORA-01858: a non-numeric character was found where a numeric was expected"
+      : "ORA-01847: day of month must be between 1 and last day of month";
+  }
   return makeDate(daysFromCivil(y, mo, d), h * 3600 + mi * 60 + sec);
 }
 
@@ -3523,6 +3666,30 @@ export function oraAsDate(v) {
   }
 }
 
+// Texte littéral comparé à une colonne DATE (rewriteDateOperands) : converti avec le format par
+// défaut, même s'il a la forme ISO sous laquelle SQLite range les dates ('2004-05-04' : ORA-01861).
+export function oraTextDate(v) {
+  if (v === null) return null;
+  try {
+    return oraToDate(v, null);
+  } catch (e) {
+    throw `${e} - « ${v} » est lu comme une date : Oracle le convertit avec le format par défaut DD-MON-RR ` +
+      "('04-MAY-04') ; écrivez plutôt DATE 'AAAA-MM-JJ' ou TO_DATE('…', 'format')";
+  }
+}
+
+// Texte rangé dans une colonne DATE (INSERT … VALUES, UPDATE … SET) : même conversion, message
+// qui nomme la colonne.
+export function oraTextDateIn(v, column) {
+  if (v === null) return null;
+  try {
+    return oraToDate(v, null);
+  } catch (e) {
+    throw `${e} - la colonne ${column} est de type DATE : Oracle convertit « ${v} » avec le format par défaut ` +
+      "DD-MON-RR ('04-MAY-04') ; écrivez plutôt DATE 'AAAA-MM-JJ' ou TO_DATE('…', 'format')";
+  }
+}
+
 // Opérande comparé à un nombre : Oracle convertit un texte en nombre, ce qui échoue pour
 // une heure « HH:MM » (SQLite classerait tout texte après les nombres).
 export function oraAsNum(v) {
@@ -3591,10 +3758,10 @@ export const ORACLE_FUNCTIONS = {
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,
   ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_UPPER: oraUpper, ORA_LOWER: oraLower, ORA_SUBSTR: oraSubstr,
   ORA_INSTR: oraInstr, ORA_TO_NUMBER: oraToNumber, ORA_TO_CHAR: oraToChar,
-  ORA_TO_DATE: oraToDate, ORA_ADD_MONTHS: oraAddMonths,
+  ORA_TO_DATE: oraToDate, ORA_TO_CHAR_NLS: oraToCharNls, ORA_TO_DATE_NLS: oraToDateNls, ORA_ADD_MONTHS: oraAddMonths,
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,
   ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_TRIM: oraTrim, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
-  ORA_AS_DATE: oraAsDate, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
+  ORA_AS_DATE: oraAsDate, ORA_TEXT_DATE: oraTextDate, ORA_TEXT_DATE_IN: oraTextDateIn, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
   ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle, ORA_LOOP: oraLoop,
   ORA_NUM_TEXT: oraNumText,

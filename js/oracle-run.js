@@ -19,7 +19,7 @@ import {
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
-import { numericColumns, rewriteTextLiterals, TYPES } from "./oracle-types.js";
+import { numericColumns, rewriteTextLiterals, rewriteDateOperands, TYPES } from "./oracle-types.js";
 import { readQuery } from "./query-reading.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
@@ -51,7 +51,8 @@ export function runOracle(db, statement, {
   try {
     // Texte comparé à une colonne numérique : ORA-01722 à l'évaluation (rewriteTextLiterals),
     // après la traduction, qui a déjà traité les heures (ORA_HOUR_TEXT) et '' (NULL).
-    translated = rewriteTextLiterals(translateOracle(prepared), numericColumns(schema()));
+    translated = rewriteDateOperands(rewriteTextLiterals(translateOracle(prepared), numericColumns(schema())),
+      schema());
     const last = executeAll(db, translated, map, spent);
     if (!last) return { cols: [], rows: [], empty: true, translated };
     return { cols: oracleHeaders(statement, last.cols, columns ?? sqliteColumns(db)), rows: last.rows, translated };

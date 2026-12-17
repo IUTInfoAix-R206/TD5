@@ -41,6 +41,7 @@ export function oraNumText(v, text) {
 
 function nameAt(r, k) {
   const [kind, text] = r.t[k];
+  if (kind === "qid" && text.startsWith("[")) return text.slice(1, -1).toUpperCase();   // "X" traduit
   return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
 }
 
@@ -89,6 +90,217 @@ export function numericColumns(schema) {
   return names;
 }
 
+// Lecture des dates d'une requête traduite : famille des colonnes, appels, et isDate(a, b) :
+// l'expression [a, b[ est-elle une date (colonne DATE, littéral, appel qui rend une date) ?
+function dateReader(r, reading, schema) {
+  const t = r.t;
+  const { types, family } = resolver(r, reading, schema, { exactDate: true });
+  // « ( » de chaque « ) » : lecture des opérandes vers la gauche.
+  const opening = new Map();
+  for (let k = 0, stack = []; k < t.length; k++) {
+    if (r.isOp(k, "(")) stack.push(k);
+    else if (r.isOp(k, ")") && stack.length) opening.set(k, stack.pop());
+  }
+  const close = (k) => r.matchParen(k, t.length);
+  const callName = (a) => (t[a]?.[0] === "id" && r.isOp(a + 1, "(") && !(a > 0 && r.isOp(a - 1, ".")) &&
+    !KEYWORD_LIKE.has(t[a][1].toUpperCase()) ? t[a][1].toUpperCase() : null);
+  // Expression [a, b[ qui est une date.
+  const isDate = (a, b) => {
+    if (b <= a) return false;
+    if (b - a <= 3 && family(a, b) === "DATE") return true;
+    if (r.isOp(a, "(") && close(a) === b - 1) {
+      // Littéral DATE '…', traduit en ('AAAA-MM-JJ').
+      if (b - a === 3 && t[a + 1][0] === "str" && ISO_DATE.test(t[a + 1][1])) return true;
+      return !r.isWord(a + 1, "SELECT", "WITH") && isDate(a + 1, b - 1);
+    }
+    const name = callName(a);
+    if (!name || close(a + 1) !== b - 1) return false;
+    if (DATE_CALLS.includes(name)) return true;
+    const args = r.splitTop(a + 2, b - 1);
+    if (name === "ORA_SUB") return args.length === 2 && isDate(...args[0]) && !isDate(...args[1]);
+    if (name === "ORA_ADD") return args.length === 2 && (isDate(...args[0]) || isDate(...args[1]));
+    return DATE_OF_FIRST.includes(name) && args.length > 0 && isDate(...args[0]);
+  };
+  return { types, family, opening, close, callName, isDate };
+}
+
+// Éléments du SELECT principal d'une requête traduite (texte d'une vue) qui sont des dates :
+// un booléen par élément, null quand un élément est * ou t.* ou sans types déclarés.
+export function dateItems(sql, schema) {
+  if (!schema?.[TYPES]) return null;
+  const r = new Rewriter(sql);
+  const reading = r.reading();
+  // 1re branche entre parenthèses ((SELECT …) UNION …) : son SELECT, le premier du texte.
+  let depth = 0, at = r.isOp(0, "(") ? r.t.findIndex((x, k) => r.isWord(k, "SELECT")) : -1;
+  for (let k = 0; k < r.t.length && at < 0; k++) {
+    if (r.isOp(k, "(")) depth++;
+    else if (r.isOp(k, ")")) depth--;
+    else if (depth === 0 && r.isWord(k, "SELECT")) at = k;
+  }
+  const sel = reading.selects.find((s) => s.k === at);
+  if (!sel || sel.items.some(([a, b]) => r.isOp(b - 1, "*"))) return null;
+  const { isDate } = dateReader(r, reading, schema);
+  return sel.items.map(([a, b]) => isDate(a, b));
+}
+
+// Conversions implicites d'une date, faites par Oracle avec le format par défaut (DD-MON-RR) et
+// que SQLite, qui range la date en texte ISO, ne fait pas. Une expression est une date si c'est
+// une colonne déclarée DATE (résolue par le FROM, resolver : un alias de table dérivée ou de
+// CTE n'est pas une date), SYSDATE, TO_DATE, ADD_MONTHS, LAST_DAY, NEXT_DAY, CAST(… AS DATE),
+// TRUNC, ROUND, MIN, MAX, NVL, COALESCE d'une date, date + ou - un nombre, ou l'une d'elles
+// entre parenthèses :
+//   - texte constant comparé à une date (=, <, BETWEEN, IN, DECODE) ou affecté
+//     à une colonne DATE (SET, VALUES) : converti en date (ORA_TEXT_DATE), donc '04-MAY-04'
+//     trouve la date et '2004-05-04' lève ORA-01861 ; colonne de texte comparée à une date :
+//     convertie de même, ligne par ligne ;
+//   - date lue comme un texte (LIKE, ||, CONCAT, SUBSTR, LENGTH, UPPER…, TO_DATE d'une date)
+//     ou affectée à une colonne de texte (SET) : ORA_TO_CHAR(date, NULL).
+// Appliquée après la traduction (noms ORA_*, littéral DATE '…' traduit en ('…')).
+const TEXT_FIRST = ["ORA_SUBSTR", "LENGTH", "UPPER", "LOWER", "ORA_UPPER", "ORA_LOWER", "ORA_INSTR", "REPLACE",
+  "ORA_LPAD", "ORA_RPAD", "ORA_INITCAP", "INITCAP", "ORA_TO_DATE"];
+const DATE_CALLS = ["ORA_SYSDATE", "ORA_TO_DATE", "ORA_ADD_MONTHS", "ORA_LAST_DAY", "NEXT_DAY", "ORA_NEXT_DAY", "ORA_CAST_DATE"];
+const DATE_OF_FIRST = ["ORA_TRUNC", "ORA_ROUND", "MIN", "MAX", "ORA_NVL", "COALESCE", "ORA_AS_DATE"];
+const DATE_ARG_FIRST = ["ORA_ADD_MONTHS", "ORA_LAST_DAY", "NEXT_DAY", "ORA_NEXT_DAY"];
+const ISO_DATE = /^'\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?'$/;
+export function rewriteDateOperands(sql, schema) {
+  const declared = schema?.[TYPES];
+  if (!declared || !Object.values(declared).some((cols) => cols.some((d) => FAMILY(d) === "DATE"))) return sql;
+  const r = new Rewriter(sql);
+  const t = r.t;
+  if (!t.length || r.isWord(0, "ALTER") || (r.isWord(0, "CREATE") && !r.t.some((x, m) => r.isWord(m, "VIEW")))) return sql;
+  const reading = r.reading();
+  const { types, family, opening, close, callName, isDate } = dateReader(r, reading, schema);
+  // Opérande qui finit en k (colonne, appel, parenthèses) ou commence en k : [début, fin[.
+  const endingAt = (k) => {
+    if (k < 0) return null;
+    if (r.isOp(k, ")") && opening.has(k)) {
+      const open = opening.get(k);
+      return callName(open - 1) ? [open - 1, k + 1] : [open, k + 1];
+    }
+    return columnEndingAt(r, k);
+  };
+  const startingAt = (k) => {
+    if (callName(k)) { const c = close(k + 1); return c === null ? null : [k, c + 1]; }
+    if (r.isOp(k, "(")) { const c = close(k); return c === null ? null : [k, c + 1]; }
+    return columnStartingAt(r, k);
+  };
+  const dateAt = (span) => span !== null && isDate(...span);
+  const textColumn = (span) => span !== null && span[1] - span[0] <= 3 && family(...span) === "CHAR";
+  const wraps = [];    // [début, fin[ en jetons, préfixe, suffixe
+  const asDate = (k) => {
+    const text = constantText(r, k);
+    if (text) wraps.push([k, text.end, "ORA_TEXT_DATE(", ")"]);
+    return text;
+  };
+  const toChar = (a, b) => wraps.push([a, b, "ORA_TO_CHAR(", ", NULL)"]);
+  const toDate = (a, b) => wraps.push([a, b, "ORA_TEXT_DATE(", ")"]);
+  for (let k = 0; k < t.length; k++) {
+    if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
+      if (inSet(r, k)) continue;
+      const left = endingAt(k - 1), right = startingAt(k + 1);
+      if (dateAt(left)) {
+        if (!asDate(k + 1) && textColumn(right)) toDate(...right);
+      } else if (dateAt(right)) {
+        if (isText(r, k - 1) && !r.isOp(k - 2, ".", "||")) asDate(k - 1);
+        else if (textColumn(left)) toDate(...left);
+      }
+    } else if (r.isWord(k, "BETWEEN")) {
+      if (!dateAt(endingAt(k > 0 && r.isWord(k - 1, "NOT") ? k - 2 : k - 1))) continue;
+      const low = asDate(k + 1);
+      const and = low ? low.end : null;
+      if (and !== null && r.isWord(and, "AND")) asDate(and + 1);
+    } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(") && !r.isWord(k + 2, "SELECT", "WITH")) {
+      if (!dateAt(endingAt(k > 0 && r.isWord(k - 1, "NOT") ? k - 2 : k - 1))) continue;
+      const c = close(k + 1);
+      if (c === null) continue;
+      for (const [a, b] of r.splitTop(k + 2, c)) if (constantText(r, a)?.end === b) asDate(a);
+    } else if (r.isWord(k, "IS") && r.isOp(k + 1, "(")) {
+      // DECODE(d, 'x', …) traduit : CASE WHEN (d) IS ('x') THEN …
+      const c = close(k + 1);
+      if (c !== null && dateAt(endingAt(k - 1)) && constantText(r, k + 2)?.end === c) asDate(k + 2);
+    } else if (r.isWord(k, "ORA_DATE_TEXT") && r.isOp(k + 1, "(")) {
+      const c = close(k + 1);
+      if (c !== null && isDate(k + 2, c)) wraps.push([k, c + 1, "", "", "ORA_TO_CHAR(" + sql.slice(t[k + 2][2], t[c - 1][3]) + ", NULL)"]);
+    } else if (callName(k)) {
+      const name = callName(k);
+      const c = close(k + 1);
+      if (c === null) continue;
+      const args = r.splitTop(k + 2, c);
+      const targets = name === "ORA_CONCAT" || name === "CONCAT" ? args : name === "ORA_TRIM" ? args.slice(-1) :
+        TEXT_FIRST.includes(name) ? args.slice(0, 1) : [];
+      for (const [a, b] of targets) if (isDate(a, b)) toChar(a, b);
+      // Argument date d'une fonction de date : un texte y est converti (MONTHS_BETWEEN(d, '01-JAN-85')).
+      const dated = name === "ORA_MONTHS_BETWEEN" ? args : DATE_ARG_FIRST.includes(name) ? args.slice(0, 1) : [];
+      for (const [a, b] of dated) if (constantText(r, a)?.end === b) asDate(a);
+    }
+  }
+  // Affectations : UPDATE … SET col = valeur ; INSERT INTO t [(cols)] VALUES (…).
+  const columnType = (table, c) => types[table]?.[c] ?? null;
+  const assign = (table, c, a, b) => {
+    const kind = columnType(table, c);
+    const text = constantText(r, a);
+    if (kind === "DATE" && text?.end === b) wraps.push([a, b, "ORA_TEXT_DATE_IN(", `, '${c.replace(/'/g, "''")}')`]);
+    else if (kind === "CHAR" && isDate(a, b)) toChar(a, b);
+  };
+  for (const st of reading.statements) {
+    const head = st.start;
+    if (r.isWord(head, "UPDATE")) {
+      const target = reading.relations.find((i) => i.at === head);
+      const set = t.findIndex((x, m) => m > head && m < st.end && reading.blockOf(m) === reading.blockOf(head) && r.isWord(m, "SET"));
+      if (!target || target.table === null || set < 0) continue;
+      let stop = set + 1, depth = 0;
+      for (; stop < st.end; stop++) {
+        if (r.isOp(stop, "(")) depth++;
+        else if (r.isOp(stop, ")")) depth--;
+        else if (depth === 0 && r.isWord(stop, "WHERE", "RETURNING", "RETURN", "LOG")) break;
+      }
+      for (const [a, b] of r.splitTop(set + 1, stop)) {
+        const eq = r.isOp(a + 1, "=") ? a + 1 : r.isOp(a + 1, ".") && r.isOp(a + 3, "=") ? a + 3 : -1;
+        if (eq < 0) continue;
+        assign(nameAt(r, target.table), nameAt(r, eq - 1), eq + 1, b);
+      }
+    } else if (r.isWord(head, "INSERT") && r.isWord(head + 1, "INTO")) {
+      const target = reading.relations.find((i) => i.at === head + 1);
+      if (!target || target.table === null) continue;
+      const table = nameAt(r, target.table);
+      let m = (target.alias ?? target.table) + 1;
+      let cols = Object.keys(types[table] ?? {});
+      if (r.isOp(m, "(") && !r.isWord(m + 1, "SELECT", "WITH")) {
+        const c = close(m);
+        if (c === null) continue;
+        cols = r.splitTop(m + 1, c).map(([a, b]) => nameAt(r, b - 1));
+        m = c + 1;
+      }
+      if (!r.isWord(m, "VALUES")) continue;
+      // VALUES (…), (…) : chaque ligne (Oracle 23ai).
+      for (let open = m + 1; r.isOp(open, "("); open += 2) {
+        const c = close(open);
+        if (c === null) break;
+        r.splitTop(open + 1, c).forEach(([a, b], i) => { if (cols[i]) assign(table, cols[i], a, b); });
+        if (!r.isOp(c + 1, ",")) break;
+        open = c;
+      }
+    }
+  }
+  if (!wraps.length) return sql;
+  // Insertions aux bords des jetons : à même position, les fermetures avant les ouvertures,
+  // l'enveloppe la plus large ouverte en premier et fermée en dernier.
+  const marks = [];
+  for (const [a, b, open, close, whole] of wraps) {
+    if (whole !== undefined) { marks.push([t[a][2], 0, -(b - a), "", t[b - 1][3], whole]); continue; }
+    marks.push([t[a][2], 1, -(b - a), open]);
+    marks.push([t[b - 1][3], 0, b - a, close]);
+  }
+  marks.sort((x, y) => x[0] - y[0] || x[1] - y[1] || x[2] - y[2]);
+  let out = "", at = 0;
+  for (const [pos, , , text, end, whole] of marks) {
+    if (pos < at) continue;
+    out += sql.slice(at, pos) + (whole ?? text);
+    at = whole !== undefined ? end : pos;
+  }
+  return out + sql.slice(at);
+}
+
 // numeric : noms des colonnes numériques (numericColumns) ; seule une colonne de ce nom est
 // enveloppée, pour ne pas changer le plan de SQLite (ni l'ordre des lignes) des autres requêtes.
 export function rewriteTextLiterals(sql, numeric) {
@@ -111,14 +323,14 @@ export function rewriteTextLiterals(sql, numeric) {
         if (right) wrap(k - 1, right);
       }
     } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(")) {
-      const left = columnEndingAt(r, r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
+      const left = columnEndingAt(r, k > 0 && r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
       if (!left || r.isWord(k + 2, "SELECT", "WITH")) continue;
       const close = r.matchParen(k + 1, t.length);
       if (close === null) continue;
       // Un élément de la liste réduit à un littéral (ORA_NUM_TEXT(k, 'a') n'est pas réécrit deux fois).
       for (const [s, e] of r.splitTop(k + 2, close)) if (constantText(r, s)?.end === e) wrap(s, left);
     } else if (r.isWord(k, "BETWEEN")) {
-      const left = columnEndingAt(r, r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
+      const left = columnEndingAt(r, k > 0 && r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
       if (!left) continue;
       wrap(k + 1, left);
       if (r.isWord(k + 2, "AND")) wrap(k + 3, left);
@@ -189,35 +401,45 @@ const FAMILY = (declared) => {
   return null;
 };
 
-export function checkTypes(r, schema) {
-  const reading = r.reading();
-  const t = r.t;
-  const joins = joinChecks(r, reading);
-  if (joins) return joins;
-  // Types des colonnes : { TABLE: { COL: famille } }.
+// Familles des colonnes d'après les types déclarés (schema[TYPES]) et le FROM : types
+// ({ TABLE: { COL: famille } }), ctes (noms), relation(sel, n, k) (relation nommée n vue depuis
+// sel ou une requête englobante : { name, table }), owner(sel, c, k) (seule table du bloc, ou d'un
+// englobant, qui a la colonne c) ; null si ce n'est pas sûr (table dérivée, CTE, vue sans types).
+// Hors de tout SELECT (UPDATE … WHERE, DELETE, VALUES), k désigne l'instruction : sa table cible.
+function resolver(r, reading, schema, { exactDate = false } = {}) {
   const types = {};
+  // exactDate : TIMESTAMP à part (format par défaut différent), pour les conversions implicites.
+  const kind = (d) => (exactDate && /TIMESTAMP/i.test(String(d ?? "")) ? "TIMESTAMP" : FAMILY(d));
   if (schema && schema[TYPES]) {
     for (const [table, cols] of Object.entries(schema)) {
       const decl = schema[TYPES][table] ?? [];
-      types[table.toUpperCase()] = Object.fromEntries(cols.map((c, i) => [c.toUpperCase(), FAMILY(decl[i])]));
+      types[table.toUpperCase()] = Object.fromEntries(cols.map((c, i) => [c.toUpperCase(), kind(decl[i])]));
     }
   }
   const ctes = new Set(reading.ctes.map((c) => nameAt(r, c.name)));
-  // Relation nommée n vue depuis la requête sel (elle ou une englobante) : { name, table }.
-  const relation = (sel, n) => {
-    for (let s = sel; s; s = reading.selectOf(s.k)) {
-      for (const i of s.from) {
+  const scopes = (sel, k) => {
+    const out = [];
+    for (let s = sel; s; s = reading.selectOf(s.k)) out.push(s.from);
+    if (k !== undefined) {
+      const statement = reading.statementOf(k);
+      out.push(reading.relations.filter((i) => reading.statementOf(i.at) === statement && reading.selectOf(i.at) === null &&
+        r.isWord(i.at, "UPDATE", "DELETE", "FROM", "INTO")));
+    }
+    return out;
+  };
+  const relation = (sel, n, k) => {
+    for (const from of scopes(sel, k)) {
+      for (const i of from) {
         const name = i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null;
         if (name === n) return i.table !== null && i.schema === null && !ctes.has(nameAt(r, i.table)) ? { name, table: nameAt(r, i.table) } : null;
       }
     }
     return null;
   };
-  // Colonne non qualifiée : la seule relation du bloc (ou d'un englobant) qui l'a.
-  const owner = (sel, c) => {
-    for (let s = sel; s; s = reading.selectOf(s.k)) {
+  const owner = (sel, c, k) => {
+    for (const from of scopes(sel, k)) {
       const hits = [];
-      for (const i of s.from) {
+      for (const i of from) {
         if (i.table === null || i.schema !== null || ctes.has(nameAt(r, i.table))) { if (i.table === null || ctes.has(nameAt(r, i.table ?? 0))) return null; continue; }
         const tb = nameAt(r, i.table);
         if (types[tb] && c in types[tb]) hits.push({ name: i.alias !== null ? nameAt(r, i.alias) : tb, table: tb });
@@ -228,6 +450,92 @@ export function checkTypes(r, schema) {
     }
     return null;
   };
+  // Famille de la colonne [a, b[ (c ou t.c), null si inconnue. Une colonne d'une table dérivée
+  // ou d'un WITH a la famille de l'élément qu'elle projette quand c'est une colonne (d, x.d, d AS e,
+  // *) ; une colonne que la relation n'a pas : undefined (cherchée plus loin).
+  const bodyOf = (open) => reading.selects.find((x) => x.k === open + 1) ?? null;
+  const columnRef = (a, b) => {
+    const col = b - a === 1 ? [null, a] : b - a === 3 && r.isOp(a + 1, ".") ? [a, a + 2] : null;
+    if (!col || !["id", "qid"].includes(r.t[col[1]][0]) || (col[0] !== null && !["id", "qid"].includes(r.t[col[0]][0]))) return null;
+    if (r.t[col[1]][0] === "id" && KEYWORD_LIKE.has(r.t[col[1]][1].toUpperCase())) return null;
+    return { q: col[0] !== null ? nameAt(r, col[0]) : null, c: nameAt(r, col[1]) };
+  };
+  const projected = (sel, c, listed, depth) => {
+    if (!sel) return null;
+    if (listed.length) {
+      // * ou t.* donne plusieurs colonnes : la position dans la liste ne désigne plus un élément.
+      if (sel.items.some(([a, b]) => r.isOp(b - 1, "*"))) return null;
+      const i = listed.findIndex((k) => nameAt(r, k) === c);
+      if (i < 0) return undefined;
+      const item = sel.items[i];
+      return item ? itemFamily(item, depth) : null;
+    }
+    for (const item of sel.items) {
+      const [a, b, alias] = item;
+      if (alias !== null && alias !== undefined) { if (alias === c) return itemFamily(item, depth); continue; }
+      if (r.isOp(b - 1, "*")) {
+        const f = b - 1 === a ? lookup(sel, null, c, undefined, depth, true) :
+          b - a === 3 ? lookup(sel, nameAt(r, a), c, undefined, depth, true) : null;
+        if (f !== undefined) return f;
+        continue;
+      }
+      if (columnRef(a, b)?.c === c) return itemFamily(item, depth);
+    }
+    return undefined;
+  };
+  const itemFamily = ([a, b], depth) => {
+    const ref = columnRef(a, b);
+    return ref ? lookup(reading.selectOf(a), ref.q, ref.c, a, depth) ?? null : null;
+  };
+  // Famille de la colonne c dans la relation i du FROM : famille, null (inconnue), undefined (absente).
+  const famIn = (i, c, depth) => {
+    if (depth > 8) return null;
+    if (i.table !== null && i.table !== undefined) {
+      if (i.schema !== null && i.schema !== undefined) return null;
+      const tb = nameAt(r, i.table);
+      const cte = reading.ctes.find((x) => nameAt(r, x.name) === tb);
+      if (cte) return projected(bodyOf(cte.body), c, cte.columns, depth + 1);
+      if (tb === "DUAL" && !types.DUAL) return c === "DUMMY" ? "CHAR" : undefined;
+      if (!types[tb]) return null;
+      return c in types[tb] ? types[tb][c] : undefined;
+    }
+    return i.open !== null && i.open !== undefined ? projected(bodyOf(i.open), c, [], depth + 1) : null;
+  };
+  const nameOf = (i) => (i.alias !== null && i.alias !== undefined ? nameAt(r, i.alias) : i.table !== null && i.table !== undefined ? nameAt(r, i.table) : null);
+  // Colonne c (qualifiée par q) vue depuis sel : famille, null (inconnue), undefined (absente).
+  // local : le seul FROM de sel (développement de *).
+  const lookup = (sel, q, c, k, depth = 0, local = false) => {
+    const all = local ? (sel ? [sel.from] : []) : scopes(sel, k);
+    for (const from of all) {
+      if (q !== null) {
+        const i = from.find((x) => nameOf(x) === q);
+        if (i) return famIn(i, c, depth) ?? null;
+        continue;
+      }
+      const hits = [];
+      for (const i of from) {
+        const f = famIn(i, c, depth);
+        if (f === null) return null;
+        if (f !== undefined) hits.push(f);
+      }
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) return null;
+    }
+    return local ? undefined : null;
+  };
+  const family = (a, b) => {
+    const ref = columnRef(a, b);
+    return ref ? lookup(reading.selectOf(a), ref.q, ref.c, a) ?? null : null;
+  };
+  return { types, ctes, relation, owner, family };
+}
+
+export function checkTypes(r, schema) {
+  const reading = r.reading();
+  const t = r.t;
+  const joins = joinChecks(r, reading);
+  if (joins) return joins;
+  const { types, ctes, relation, owner } = resolver(r, reading, schema);
   // Type d'une expression [a, b[ : { family, text } ou null (inconnu, ou NULL).
   const typeOf = (a, b) => {
     if (b - a === 1) {
@@ -316,7 +624,7 @@ export function checkTypes(r, schema) {
       if (numDate(x, y)) return inconsistent(y, x.family) + HINT_DATE;
     }
     if (r.isWord(k, "IN") && r.isOp(k + 1, "(")) {
-      const lk = r.isWord(k - 1, "NOT") ? k - 1 : k;
+      const lk = k > 0 && r.isWord(k - 1, "NOT") ? k - 1 : k;
       const l = before(lk);
       if (!l || (l[0] > 0 && r.isOp(l[0] - 1, "+", "-", "*", "/", "||"))) continue;
       const x = typeOf(...l);
@@ -333,6 +641,34 @@ export function checkTypes(r, schema) {
       for (const [s, e] of r.splitTop(k + 2, close)) {
         const y = typeOf(s, e);
         if (numDate(x, y)) return inconsistent(y, x.family) + HINT_DATE;
+      }
+    }
+    // CASE expression WHEN valeur : chaque valeur a le type de l'expression, sans conversion
+    // (une date comparée à '30-JUN-85' : ORA-00932, alors que d = '30-JUN-85' convertit).
+    if (r.isWord(k, "CASE") && !r.isWord(k + 1, "WHEN")) {
+      let m = k + 1, d = 0;
+      while (m < t.length && !(d === 0 && r.isWord(m, "WHEN", "END"))) {
+        if (r.isOp(m, "(") || r.isWord(m, "CASE")) d++;
+        else if (r.isOp(m, ")") || r.isWord(m, "END")) d--;
+        m++;
+      }
+      const x = typeOf(k + 1, m);
+      for (let depth = 0; x && m < t.length; m++) {
+        if (r.isWord(m, "CASE")) depth++;
+        else if (r.isWord(m, "END")) { if (depth === 0) break; depth--; }
+        else if (depth === 0 && r.isWord(m, "WHEN")) {
+          let e = m + 1;
+          for (let p = 0; e < t.length && !(p === 0 && r.isWord(e, "THEN")); e++) {
+            if (r.isOp(e, "(") || r.isWord(e, "CASE")) p++;
+            else if (r.isOp(e, ")") || r.isWord(e, "END")) p--;
+          }
+          const y = typeOf(m + 1, e);
+          if (clash(x, y)) {
+            return inconsistent(y, x.family) + " - dans CASE expression WHEN valeur, chaque valeur a le type de " +
+              "l'expression, sans conversion : écrivez une valeur de ce type (DATE '2024-01-31', TO_DATE(…), " +
+              "nombre ou texte), ou CASE WHEN expression = valeur.";
+          }
+        }
       }
     }
     // CASE WHEN … THEN a … ELSE b END : chaque résultat a le type du premier.

@@ -36,6 +36,7 @@ import {
   scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
+import { dateItems, rewriteDateOperands, TYPES } from "./oracle-types.js";
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { readDml } from "./oracle-dml.js";
@@ -795,15 +796,21 @@ export class Session {
       columns: this.catalogColumns(),
       explain,
       spent: this.spent,
-      // Types d'Oracle des tables de la session (SQLite déclare DATE en TEXT) ; vue : inconnus.
-      types: (schema) => Object.fromEntries(Object.entries(schema).map(([name, cols]) => {
-        const table = find(this.tables, name);
-        return [name, cols.map((c) => (table ? find(table.cols, c)?.type ?? null : null))];
-      })),
+      types: (schema) => this.oracleTypes(schema),
     });
     if (r.error) fail(r.error, r.interrupted);
     this.revalidate(statement);
     return r;
+  }
+
+  // Types d'Oracle des tables de la session (SQLite déclare DATE en TEXT) ; vue : inconnus.
+  oracleTypes(schema) {
+    return Object.fromEntries(Object.entries(schema).map(([name, cols]) => {
+      // Vue : type d'une colonne venue d'une colonne de table ; inconnu pour une expression, dont
+      // le type n'est que déduit de la première ligne (une date y est du texte).
+      const table = find(this.tables, name) ?? find(this.views, name);
+      return [name, cols.map((c) => { const col = table ? find(table.cols, c) : null; return col && !col.deduced ? col.type ?? null : null; })];
+    }));
   }
 
   query(statement) {
@@ -1814,7 +1821,10 @@ export class Session {
     this.tables.push(table);
     this.sql(this.tableSql(table, spelling));
     this.tableTriggers(table);
-    this.sql(`INSERT INTO ${quote(name)} SELECT * FROM (${translateOracle(query)})`);
+    // Conversions implicites des dates (oracle-types.js), comme une requête de la session.
+    const schema = schemaOf(this.db);
+    schema[TYPES] = this.oracleTypes(schema);
+    this.sql(`INSERT INTO ${quote(name)} SELECT * FROM (${rewriteDateOperands(translateOracle(query), schema)})`);
   }
 
   // Éléments de la liste d'un SELECT simple (sans opérateur ensembliste) : { start, end, alias,
@@ -2259,7 +2269,11 @@ export class Session {
       source = `SELECT ${listed} ${p.text(simple.from, b)}`;
     }
     const listing = aliases.length ? ` (${aliases.map(quote).join(", ")})` : "";
-    this.sql(`CREATE VIEW ${quote(spelling)}${listing} AS ${translateOracle(source)}`);
+    // Conversions implicites des dates (oracle-types.js), comme une requête de la session.
+    const schema = schemaOf(this.db);
+    schema[TYPES] = this.oracleTypes(schema);
+    const query = rewriteDateOperands(translateOracle(source), schema);
+    this.sql(`CREATE VIEW ${quote(spelling)}${listing} AS ${query}`);
     let names;
     let rows;
     try {
@@ -2288,6 +2302,7 @@ export class Session {
     const setOp = this.setOperation(p.sub(a, b));
     const origins = this.selectOrigins(p.sub(a, b), names.length);
     const outer = this.outerTables(p.text(a, b));
+    const dates = dateItems(query, schema);
     const cols = names.map((colName, i) => {
       const value = rows.length ? rows[0][i] : null;
       const origin = bases ? [simple.table, bases[i]] : origins[i];
@@ -2295,8 +2310,11 @@ export class Session {
       // Opération ensembliste : Oracle déclare ses colonnes nullables.
       // Côté complété de NULL d'une jointure externe : colonne nullable.
       if (origin) col = { ...origin[1], notNull: !setOp && !outer.has(origin[0].key) && this.notNull(origin[0], origin[1].key) };
-      else if (typeof value === "string") col = { type: "VARCHAR2", size: 4000, precision: null, scale: null };
-      else col = { type: "NUMBER", size: null, precision: null, scale: null };
+      // Expression qui rend une date (MAX(d), TRUNC(d), d + 1…) : DATE, comme Oracle.
+      else if (dates?.length === names.length && dates[i]) col = { type: "DATE", size: null, precision: null, scale: null };
+      // Sans colonne d'origine : type déduit de la 1re ligne (deduced : ignoré par oracleTypes).
+      else if (typeof value === "string") col = { type: "VARCHAR2", size: 4000, precision: null, scale: null, deduced: true };
+      else col = { type: "NUMBER", size: null, precision: null, scale: null, deduced: true };
       return Object.assign(col, { key: heads[i].toUpperCase(), name: heads[i], spelling: colName, default: null });
     });
     const optionKey = check || readOnly ? option ?? this.systemName() : null;
