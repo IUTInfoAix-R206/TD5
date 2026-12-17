@@ -1491,6 +1491,154 @@ class Checker extends Rewriter {
     return null;
   }
 
+  // Nom écrit sans guillemets (ou en majuscules entre guillemets) alors que l'objet ou la colonne
+  // a été créé entre guillemets en casse mixte ("Col" : col, COL et "COL" désignent un autre nom,
+  // ORA-00942 ou ORA-00904 sous Oracle). Prudent : rien n'est refusé quand la requête définit
+  // ce nom (alias, WITH) ou quand le schéma a une table, une vue ou une colonne qui le porte.
+  // Deux colonnes qui ne diffèrent que par la casse ("Nom" et NOM), visibles d'une même requête
+  // SELECT : SQLite, qui ignore la casse, les confond pour un nom non qualifié (ambiguïté, ou
+  // liaison à la mauvaise table dans une sous-requête corrélée) et dans une jointure naturelle.
+  // Portée de chaque requête : les tables de son FROM, et pour une sous-requête (pas une table
+  // dérivée ni un WITH) celles des requêtes qui l'englobent, ou la cible d'un UPDATE/DELETE.
+  caseClash(mixed) {
+    if (!this.schema) return null;
+    const schema = this.schema();
+    const exact = (x) => (this.known.has(`"${x}"`) ? x : x.toUpperCase());
+    const tables = new Map(Object.keys(schema).map((x) => [exact(x), x]));
+    const nameAt = (m) => {
+      const [kind, text] = this.t[m];
+      return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
+    };
+    const q = this.reading();
+    // Portée : tables du schéma, et unknown quand une relation a des colonnes inconnues ici
+    // (table dérivée, WITH, même s'il porte le nom d'une table, relation hors du schéma).
+    const ctes = new Set(q.ctes.map((c) => nameAt(c.name)));
+    const scope = (rels) => {
+      const level = { tables: [], unknown: false };
+      for (const r of rels) {
+        const table = r.table === null || r.table === undefined ? null : nameAt(r.table);
+        if (table === null || r.schema !== null || ctes.has(table) || !tables.has(table)) level.unknown = true;
+        else level.tables.push(tables.get(table));
+      }
+      return level;
+    };
+    const own = (sel) => scope(sel.from);
+    const outside = scope(q.relations.filter((r) => !q.selectOf(r.start ?? r.at)));
+    const columns = (level) => level.tables.flatMap((table) => schema[table].map((c) => exact(String(c))));
+    const clash = (a, b) => `non simulé : deux colonnes dont les noms ne diffèrent que par la casse ("${a}" et ` +
+      `"${b}") dans les tables d'une même requête - renommez l'une d'elles ou passez par une vue`;
+    for (const sel of q.selects) {
+      // Portées, de la plus proche à la plus lointaine.
+      const levels = [own(sel)];
+      for (let s = sel; q.blocks[q.blockOf(s.k)]?.kind === "sub";) {
+        const parent = q.selectOf(s.k);
+        if (!parent) { levels.push(outside); break; }
+        levels.push(own(parent));
+        s = parent;
+      }
+      const names = levels.map(columns);
+      const unknown = levels.some((level) => level.unknown);
+      // Alias de la requête (éléments du SELECT, relations du FROM) : des noms, pas des colonnes.
+      const aliases = new Set(sel.items.map(([, , alias]) => alias).filter(Boolean).map((a) => a.replace(/"/g, "").toUpperCase()));
+      const skip = new Set(sel.from.map((r) => r.alias).filter((x) => x !== null && x !== undefined));
+      for (const [, end, alias] of sel.items) if (alias) { skip.add(end); skip.add(end + 1); }
+      const order = sel.region("ORDER");
+      for (let m = sel.k + 1; m < sel.end; m++) {
+        if (q.selectOf(m) !== sel || skip.has(m) || this.isWord(m - 1, "AS")) continue;
+        if (order && m >= order[0] && m < order[1] && aliases.has(nameAt(m).toUpperCase())) continue;
+        if (this.isWord(m, "NATURAL")) {
+          const near = names[0];
+          const a = near.find((x, i) => near.some((y, k) => k !== i && x !== y && x.toUpperCase() === y.toUpperCase() &&
+            mixed.has(x.toUpperCase())));
+          if (a) return clash(a, near.find((y) => y !== a && y.toUpperCase() === a.toUpperCase()));
+          continue;
+        }
+        if (!["id", "qid"].includes(this.t[m][0]) || this.isOp(m - 1, ".") || this.isOp(m + 1, ".")) continue;
+        const name = nameAt(m);
+        const upper = name.toUpperCase();
+        if (!mixed.has(upper) || (!unknown && !names.some((level) => level.includes(name)))) continue;
+        // SQLite lit le nom dans la plus proche portée qui l'a à la casse près ; Oracle, à la casse exacte.
+        const level = names.find((cols) => cols.some((x) => x.toUpperCase() === upper));
+        if (!level) continue;
+        const other = level.find((x) => x !== name && x.toUpperCase() === upper);
+        if (other !== undefined) return clash(other, name);
+      }
+    }
+    return null;
+  }
+
+  caseOnlyNames() {
+    if (!this.known?.size) return null;
+    const mixed = new Map();
+    for (const text of this.known) mixed.set(text.slice(1, -1).toUpperCase(), text);
+    const n = this.t.length;
+    const oracle = (m) => {
+      const [kind, text] = this.t[m];
+      if (kind === "id") return KEYWORDS.has(text.toUpperCase()) ? null : text.toUpperCase();
+      if (kind === "qid" && text.startsWith('"') && text.length > 2) {
+        const inner = text.slice(1, -1);
+        return inner === inner.toUpperCase() ? inner : null;
+      }
+      return null;
+    };
+    // Deux colonnes des relations de l'instruction dont les noms ne diffèrent que par la casse
+    // ("Nom" et NOM) : SQLite, qui ignore la casse, les confond (ambiguïté, jointure naturelle).
+    const clash = this.caseClash(mixed);
+    if (clash) return clash;
+    const candidates = [];
+    for (let m = 0; m < n; m++) {
+      if (this.dropped.has(m) || this.isOp(m + 1, "(")) continue;
+      const name = oracle(m);
+      if (name !== null && mixed.has(name)) candidates.push(m);
+    }
+    if (!candidates.length) return null;
+    const q = this.reading();
+    const defined = new Set();
+    // Nom d'Oracle du jeton m : exact entre guillemets, en majuscules sinon.
+    const up = (m) => {
+      if (m === null || m === undefined || !this.t[m]) return null;
+      const [kind, text] = this.t[m];
+      return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
+    };
+    for (const sel of q.selects) {
+      for (const [, , alias] of sel.items) if (alias) defined.add(alias.toUpperCase());
+      for (const rel of sel.from) if (rel.alias !== null) defined.add(up(rel.alias));
+    }
+    for (const rel of q.relations) if (rel.alias !== null && rel.alias !== undefined) defined.add(up(rel.alias));
+    for (const cte of q.ctes) {
+      defined.add(up(cte.name));
+      for (const c of cte.columns ?? []) defined.add(up(c));
+    }
+    const schema = this.schema ? this.schema() : {};
+    const tables = new Set(q.relations.filter((r) => r.table !== null && r.table !== undefined).map((r) => r.table));
+    // Colonnes des relations nommées par l'instruction, si le schéma les connaît toutes ;
+    // sinon (table dérivée, relation inconnue) celles de tout le schéma.
+    const used = [...tables].map((m) => up(m));
+    const tableNames = new Set(Object.keys(schema).map((x) => (this.known.has(`"${x}"`) ? x : x.toUpperCase())));
+    const own = used.length && used.every((x) => x !== null && tableNames.has(x));
+    // Noms du schéma (SQLite : écrits comme à leur création) ; un nom absent de known a été créé
+    // sans guillemets (ou en majuscules entre guillemets) : son nom d'Oracle est en majuscules.
+    const oracleOf = (x) => (this.known.has(`"${x}"`) ? x : x.toUpperCase());
+    const present = new Set(Object.keys(schema).map(oracleOf));
+    for (const [table, cols] of Object.entries(schema)) {
+      if (!own || used.includes(oracleOf(table))) for (const c of cols) present.add(oracleOf(String(c)));
+    }
+    for (const m of candidates) {
+      const name = oracle(m);
+      if (defined.has(name) || present.has(name)) continue;
+      const hint = ` - ${mixed.get(name)} a été créé entre guillemets : ce nom s'écrit toujours entre ` +
+        "guillemets doubles, avec la même casse";
+      if (tables.has(m)) return `ORA-00942: table or view ${name} does not exist${hint}`;
+      // Qualificatif (t.col) qui n'est ni un alias ni une relation : ORA-00904 "T"."COL".
+      if (this.isOp(m + 1, ".")) {
+        if (!["id", "qid"].includes(this.t[m + 2]?.[0]) || (m > 0 && this.isOp(m - 1, "."))) continue;
+        return `ORA-00904: "${name}"."${up(m + 2)}": invalid identifier${hint}`;
+      }
+      return `ORA-00904: "${name}": invalid identifier${hint}`;
+    }
+    return null;
+  }
+
   runChecks() {
     const foreign = checkSyntax(this) ?? this.foreignOperators() ?? checkClauses(this) ?? checkRecursive(this);
     if (foreign) return foreign;
@@ -1524,6 +1672,8 @@ class Checker extends Rewriter {
       return `ORA-00904: ${this.t[unknown[0]][1]}: invalid identifier - entre guillemets doubles, un identifiant ` +
         "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
+    const caseOnly = this.caseOnlyNames();
+    if (caseOnly) return caseOnly;
     const call = this.functionCalls() ?? checkWindows(this);
     if (call) return call;
     const values = this.valuesColumn();

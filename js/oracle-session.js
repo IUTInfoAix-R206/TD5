@@ -33,7 +33,7 @@
 
 import {
   Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
-  scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS,
+  scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
 import { canonCell } from "./canon.js";
@@ -45,6 +45,7 @@ import { readQuery } from "./query-reading.js";
 
 const DUAL = { key: "DUAL", name: "DUAL", cols: [{ key: "DUMMY", name: "DUMMY", type: "VARCHAR2", size: 1, precision: null, scale: null }] };
 const NOT_SIMULATED = "non simulé : ";
+const CASE_ONLY = "deux noms qui ne diffèrent que par la casse (un nom entre guillemets et un autre)";
 
 // Options d'ALTER TABLE qu'Oracle connaît (non simulées) ; une autre donne ORA-01735.
 const ORACLE_ALTER_TABLE = new Set(`RENAME ENABLE DISABLE MOVE READ SHRINK TRUNCATE COMPRESS NOCOMPRESS
@@ -160,6 +161,8 @@ export function splitScript(text) {
 
 const quote = (name) => `[${name}]`;
 const unquote = (text) => text.replace(/^"+|"+$/g, "");
+// Nom d'un identifiant tel qu'Oracle le range : entre guillemets tel quel, sinon en majuscules.
+const oracleName = ([kind, text]) => (kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase());
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const remove = (list, item) => list.splice(list.indexOf(item), 1);
 const sortedKey = (list) => JSON.stringify([...list].sort());
@@ -223,8 +226,11 @@ export class Parser extends Rewriter {
       text = text.slice(1, -1);
       if (!IDENT_RE.test(text)) fail(error);
     }
+    // Écriture du nom dans le texte (pour SQLite, donc le panneau du schéma et la complétion) ;
+    // le nom rendu est celui d'Oracle : sans guillemets, en majuscules.
+    this.spelling = text;
     this.k++;
-    return text;
+    return kind === "qid" ? text : text.toUpperCase();
   }
 
   // Nom de la table ou de la vue d'une instruction LDD ; « schéma.nom » est refusé comme par
@@ -260,7 +266,7 @@ export class Parser extends Rewriter {
     const [a, b] = this.parenthesized();
     return this.splitTop(a, b).map(([x, y]) => {
       if (y - x !== 1 || !["id", "qid"].includes(this.t[x][0])) fail("ORA-00904: invalid identifier");
-      return unquote(this.t[x][1]);
+      return oracleName(this.t[x]);
     });
   }
 
@@ -511,8 +517,15 @@ function find(items, name) {
   return items.find((item) => item.key === key) ?? null;
 }
 
+// Objet ou colonne désigné par l'utilisateur : nom d'Oracle exact (un nom entre guillemets en
+// casse mixte ne se retrouve pas sans ses guillemets, ni un nom sans guillemets par "Nom").
+function named(items, name) {
+  const item = find(items, name);
+  return item && item.name === name ? item : null;
+}
+
 function column(table, name) {
-  return find(table.cols, name) ?? fail(`ORA-00904: "${name.toUpperCase()}": invalid identifier`);
+  return named(table.cols, name) ?? fail(`ORA-00904: "${name}": invalid identifier`);
 }
 
 export function conditionColumns(table, cond) {
@@ -593,7 +606,7 @@ export class Session {
   dispatch(statement) {
     if (COMMAND_START.test(statement)) {
       const m = /^DESC(?:RIBE)?\s+(\S+?)\s*;?$/i.exec(statement);
-      if (m) return this.describe(unquote(m[1]));
+      if (m) return this.describe(m[1].startsWith('"') ? unquote(m[1]) : m[1].toUpperCase());
       if (/^DESC/i.test(statement)) fail("SP2-0565: Illegal identifier.");
       // START fichier : lance un fichier de commandes, absent de la page (START TRANSACTION
       // n'existe pas sous Oracle : une transaction commence avec le premier LMD).
@@ -777,8 +790,9 @@ export class Session {
     const r = runOracle(this.db, statement, {
       known: this.quoted,
       prepare,
-      // La session écrit tout nom entre crochets : en-têtes toujours en majuscules.
-      columns: sqliteColumns(this.db, { quoted: false }),
+      // Colonnes d'une table ou d'une vue de la session : leurs noms d'Oracle, du catalogue
+      // ("Col" tel quel, les autres en majuscules) ; une table du dictionnaire : en majuscules.
+      columns: this.catalogColumns(),
       explain,
       spent: this.spent,
       // Types d'Oracle des tables de la session (SQLite déclare DATE en TEXT) ; vue : inconnus.
@@ -955,9 +969,9 @@ export class Session {
       const constraint = (owner ? owner.cons : [])
         .find((c) => (c.type === "P" || c.type === "U") && sortedKey(c.cols) === keys);
       const what = constraint?.type === "U" ? "UNIQUE" : "de clé primaire";
-      return `ORA-00001: unique constraint${constraint ? ` (${constraint.key})` : ""} violated - ` +
-        `une ligne de ${owner ? owner.key : parts[0][0].toUpperCase()} a déjà cette valeur de ` +
-        `(${cols.join(", ")}) : une contrainte ${what} n'admet pas de doublon.`;
+      return `ORA-00001: unique constraint${constraint ? ` (${constraint.name ?? constraint.key})` : ""} violated - ` +
+        `une ligne de ${owner ? owner.name : parts[0][0].toUpperCase()} a déjà cette valeur de ` +
+        `(${cols.map((k) => (owner ? find(owner.cols, k)?.name : null) ?? k).join(", ")}) : une contrainte ${what} n'admet pas de doublon.`;
     }
     if (message.includes("FOREIGN KEY constraint failed")) {
       let parent = verb === "DELETE";
@@ -969,15 +983,16 @@ export class Session {
         parent = referenced.some((k) => changed.includes(k));
       }
       if (parent) {
-        const children = table ? this.referencing(table).map(([t, c]) => `${t.key} (${c.cols.join(", ")})`) : [];
+        const children = table ? this.referencing(table).map(([t, c]) => `${t.name} (${this.colNames(t, c.cols)})`) : [];
         return "ORA-02292: integrity constraint violated - child record found - " +
           (children.length ? `des lignes de ${[...new Set(children)].join(" ou de ")} référencent` : "des lignes référencent") +
           " encore cette ligne : supprimez-les ou modifiez-les d'abord (ou déclarez la clé étrangère ON DELETE CASCADE).";
       }
-      const keys = table ? table.cons.filter((c) => c.type === "R").map((c) => `${c.cols.join(", ")} → ${c.ref}`) : [];
+      const refName = (c) => find(this.tables, c.ref)?.name ?? c.ref;
+      const keys = table ? table.cons.filter((c) => c.type === "R").map((c) => `${this.colNames(table, c.cols)} → ${refName(c)}`) : [];
       return "ORA-02291: integrity constraint violated - parent key not found - " +
         (keys.length === 1 ? `la valeur de la clé étrangère ${keys[0]} ne correspond à aucune ligne de ` +
-          `${table.cons.find((c) => c.type === "R").ref}`
+          `${refName(table.cons.find((c) => c.type === "R"))}`
           : keys.length ? `l'une des clés étrangères (${keys.join(" ; ")}) désigne une ligne absente`
             : "la clé étrangère désigne une ligne absente") +
         " : insérez d'abord la ligne référencée.";
@@ -1094,7 +1109,7 @@ export class Session {
     const failed = this.viewsRead(text).filter((v) => !v.undefined && this.compileError(v));
     for (const v of failed) v.invalid = v.undefined = true;
     if (failed.length) this.refreshDictionary();
-    if (broken.length === 1) return `ORA-04063: view "${broken[0].key}" has errors - ${this.whyInvalid(broken[0])}`;
+    if (broken.length === 1) return `ORA-04063: view "${broken[0].name}" has errors - ${this.whyInvalid(broken[0])}`;
     return "ORA-04063: view has errors - " + (m
       ? `une vue lue par la requête lit ${m[1].toUpperCase()}, qui n'existe plus : recréez-la ou supprimez la vue (DROP VIEW).`
       : "des vues lues par la requête ne sont plus valides : réparez leurs tables, ou recréez-les (CREATE OR REPLACE VIEW).");
@@ -1105,11 +1120,11 @@ export class Session {
     const read = this.relationsRead(view.text);
     const inner = this.views.find((v) => v !== view && read.has(v.name.toUpperCase()) && this.compileError(v));
     if (inner) {
-      return `elle lit la vue ${inner.key}, qui n'est plus valide : réparez ${inner.key}, ou supprimez ${view.key} (DROP VIEW).`;
+      return `elle lit la vue ${inner.name}, qui n'est plus valide : réparez ${inner.name}, ou supprimez ${view.name} (DROP VIEW).`;
     }
     const message = this.compileError(view) ?? "";
     let m = /no such table: (?:main\.|temp\.)?(\S+)/.exec(message);
-    if (m) return `elle lit ${m[1].replace(/^\[|\]$/g, "").toUpperCase()}, qui n'existe plus : recréez-la ou supprimez ${view.key} (DROP VIEW).`;
+    if (m) return `elle lit ${m[1].replace(/^\[|\]$/g, "").toUpperCase()}, qui n'existe plus : recréez-la ou supprimez ${view.name} (DROP VIEW).`;
     m = /no such column: (\S+)/.exec(message);
     if (m) {
       const col = m[1].split(".").pop().replace(/^\[|\]$/g, "").toUpperCase();
@@ -1124,12 +1139,13 @@ export class Session {
   // au plus limit premières lignes ; error (message d'Oracle) pour une vue devenue invalide.
   objects(limit = 200) {
     const describe = (obj, kind) => {
-      const cols = obj.cols.map((c) => c.name ?? c.key);
+      // Noms écrits comme à leur création (panneau du schéma), pas leur nom d'Oracle.
+      const cols = obj.cols.map((c) => c.spelling ?? c.name ?? c.key);
       const keyed = (type) => {
         const keys = new Set((obj.cons ?? []).filter((c) => c.type === type).flatMap((c) => c.cols));
         return cols.filter((_, i) => keys.has(obj.cols[i].key));
       };
-      const info = { name: obj.name, kind, cols, primary: keyed("P"), foreign: keyed("R") };
+      const info = { name: obj.spelling ?? obj.name, kind, cols, primary: keyed("P"), foreign: keyed("R") };
       try {
         if (kind === "view") {
           // Une vue peut être sans fin (récursive) ou très longue, et COUNT(*) ne produit qu'une
@@ -1148,7 +1164,7 @@ export class Session {
         if (!(e instanceof SessionError)) throw e;
         // Le panneau n'est pas une lecture de l'étudiant : il ne touche pas au dictionnaire.
         const error = kind === "view" && this.compileError(obj)
-          ? `ORA-04063: view "${obj.key}" has errors - ${this.whyInvalid(obj)}`
+          ? `ORA-04063: view "${obj.name}" has errors - ${this.whyInvalid(obj)}`
           : this.explain(e.message, `SELECT * FROM ${obj.name}`);
         return { ...info, count: 0, rows: [], error };
       }
@@ -1200,7 +1216,21 @@ export class Session {
   }
 
   table(name) {
-    return find(this.tables, name) ?? fail(this.noTable(name));
+    return named(this.tables, name) ?? fail(this.noTable(name));
+  }
+
+  // Noms d'Oracle des colonnes (clés) d'une table, pour les messages.
+  colNames(table, keys) {
+    return keys.map((k) => find(table.cols, k)?.name ?? k).join(", ");
+  }
+
+  // Noms des colonnes d'une table ou d'une vue, pour développer * dans les en-têtes (oracleHeaders).
+  catalogColumns() {
+    const fallback = sqliteColumns(this.db, { quoted: false });
+    return (name) => {
+      const obj = find(this.tables, String(name)) ?? find(this.views, String(name));
+      return obj ? obj.cols.map((c) => c.name) : fallback(name);
+    };
   }
 
   // Vue du dictionnaire (lecture seule), sauf un synonyme que masque un objet de l'étudiant.
@@ -1216,9 +1246,10 @@ export class Session {
   checkFreeName(name) {
     const key = name.toUpperCase();
     if (key === "DUAL" || (DICTIONARY_KEYS.includes(key) && !SYNONYMS.includes(key)) || key.startsWith("ORA__") || key.startsWith("SQLITE_") ||
-        find(this.tables, name) || find(this.views, name)) {
+        named(this.tables, name) || named(this.views, name)) {
       fail("ORA-00955: name is already used by an existing object");
     }
+    if (find(this.tables, name) || find(this.views, name)) fail(`${NOT_SIMULATED}${CASE_ONLY}`);
     // Synonyme masqué par l'objet créé : retiré tout de suite (dans la transaction du LDD), sinon
     // SQLite lirait encore la table temporaire en lisant le nouvel objet.
     const synonym = DICTIONARY.find(([n]) => n.toUpperCase() === key && SYNONYMS.includes(key));
@@ -1237,10 +1268,14 @@ export class Session {
   // Corps d'une contrainte (de colonne si col est fourni, sinon de table).
   constraintBody(p, col, name) {
     const c = {
-      key: name ? name.toUpperCase() : null, cols: [], cond: null, notnull: false,
+      key: name ? name.toUpperCase() : null, name: name ?? null, cols: [], cond: null, notnull: false,
       ref: null, refcols: [], action: null, deferrable: false, deferred: false,
     };
-    const own = () => (col ? [col] : p.names().map((x) => x.toUpperCase()));
+    const own = () => {
+      if (col) return [col];
+      c.names = p.names();
+      return c.names.map((x) => x.toUpperCase());
+    };
     if (col && p.accept("NOT", "NULL")) {
       Object.assign(c, { type: "C", cols: [col], notnull: true });
     } else if (p.accept("PRIMARY", "KEY")) {
@@ -1270,8 +1305,12 @@ export class Session {
     } else if ((col && p.peek("REFERENCES")) || (!col && p.accept("FOREIGN", "KEY"))) {
       Object.assign(c, { type: "R", cols: own() });
       p.expect("REFERENCES");
-      c.ref = p.objectName().toUpperCase();
-      if (p.atOp("(")) c.refcols = p.names().map((x) => x.toUpperCase());
+      c.refName = p.objectName();
+      c.ref = c.refName.toUpperCase();
+      if (p.atOp("(")) {
+        c.refNames = p.names();
+        c.refcols = c.refNames.map((x) => x.toUpperCase());
+      }
       if (p.accept("ON", "DELETE")) {
         if (p.accept("CASCADE")) c.action = "CASCADE";
         else if (p.accept("SET", "NULL")) c.action = "SET NULL";
@@ -1386,11 +1425,12 @@ export class Session {
       constraints.push(this.constraintBody(p, null, null));
     } else {
       const name = p.name();
+      const spelling = p.spelling;
       // Sans type (typedColumns l'a admis : clé étrangère) : celui de la colonne référencée,
       // fixé par inheritTypes une fois toute la liste lue.
       const untyped = p.done() || !["id"].includes(p.t[p.k][0]) || ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK",
         "NOT", "NULL", "DEFAULT", "REFERENCES", "VISIBLE", "INVISIBLE"].some((w) => p.peek(w));
-      const col = { key: name.toUpperCase(), name, default: null,
+      const col = { key: name.toUpperCase(), name, spelling, default: null,
         ...(untyped ? { type: null, size: null, precision: null, scale: null } : parseType(p)) };
       cols.push(col);
       this.columnTail(p, col, constraints);
@@ -1404,8 +1444,9 @@ export class Session {
     for (const col of cols.filter((c) => c.type === null)) {
       const c = constraints.find((x) => x.type === "R" && x.cols.includes(col.key));
       if (!c) fail(UNTYPED_COLUMN);
-      const own = c.ref === table.key;
-      const parent = own ? null : this.table(c.ref);
+      const refName = c.refName ?? c.ref;
+      const own = refName === table.name;
+      const parent = own ? null : this.table(refName);
       const pool = own ? [...table.cols, ...cols] : parent.cols;
       let refKey = c.refcols[c.cols.indexOf(col.key)];
       if (!refKey) {
@@ -1426,7 +1467,9 @@ export class Session {
 
   addColumns(table, cols) {
     for (const col of cols) {
-      if (find(table.cols, col.key)) {
+      const same = find(table.cols, col.key);
+      if (same && same.name !== col.name) fail(`${NOT_SIMULATED}${CASE_ONLY}`);
+      if (same) {
         if (table.created) fail("ORA-01430: column being added already exists in table");
         fail("ORA-00957: duplicate column name");
       }
@@ -1445,7 +1488,7 @@ export class Session {
       } else {
         c.key = this.systemName();
       }
-      const cols = c.cols.map((k) => column(table, k));
+      const cols = c.names ? c.names.map((n) => column(table, n)) : c.cols.map((k) => find(table.cols, k));
       if (new Set(c.cols).size !== c.cols.length) fail("ORA-00957: duplicate column name");
       if (c.notnull) {
         if (table.cons.some((x) => x.notnull && sortedKey(x.cols) === sortedKey(c.cols))) {
@@ -1459,7 +1502,8 @@ export class Session {
           fail("ORA-02261: such unique or primary key already exists in the table");
         }
       } else if (c.type === "R") {
-        const parent = c.ref === table.key ? table : this.table(c.ref);
+        const refName = c.refName ?? c.ref;
+        const parent = refName === table.name ? table : this.table(refName);
         const keys = parent.cons.filter((x) => x.type === "P" || x.type === "U");
         if (!c.refcols.length) {
           const primary = keys.find((x) => x.type === "P") ??
@@ -1469,7 +1513,7 @@ export class Session {
         if (c.refcols.length !== c.cols.length) {
           fail("ORA-02256: number of referencing columns must match referenced columns");
         }
-        const refs = c.refcols.map((k) => column(parent, k));
+        const refs = c.refNames ? c.refNames.map((n) => column(parent, n)) : c.refcols.map((k) => column(parent, find(parent.cols, k)?.name ?? k));
         if (!keys.some((x) => sortedKey(x.cols) === sortedKey(c.refcols))) {
           fail("ORA-02270: no matching unique or primary key for this column-list");
         }
@@ -1492,7 +1536,7 @@ export class Session {
     const items = table.cols.map((col) => {
       const affinity = family(col) === "number" ? "NUMERIC" : "TEXT";
       const value = col.default ? ` DEFAULT (${translateOracle(col.default)})` : "";
-      return `${quote(col.name)} ${affinity}${value}`;
+      return `${quote(col.spelling ?? col.name)} ${affinity}${value}`;
     });
     for (const c of table.cons) {
       const cols = c.cols.map(quote).join(", ");
@@ -1591,15 +1635,15 @@ export class Session {
       }
       for (const c of table.cons) {
         if (c.type === "C" && !c.notnull) {
-          checks.push(`${raise(`ORA-02290: check constraint (${c.key}) violated - la ligne ne vérifie ` +
+          checks.push(`${raise(`ORA-02290: check constraint (${c.name ?? c.key}) violated - la ligne ne vérifie ` +
             `pas la condition CHECK (${c.cond})`)} WHERE EXISTS` +
             ` (SELECT 1 FROM ${row} WHERE NOT (${translateOracle(c.cond)}))`);
         } else if (c.type === "U" && c.cols.length > 1) {
           // Oracle : (A, NULL) deux fois viole l'unicité ; SQLite l'accepte.
           const same = c.cols.map((k) => `${quote(k)} IS NEW.${quote(k)}`).join(" AND ");
           const some = c.cols.map((k) => `NEW.${quote(k)} IS NOT NULL`).join(" OR ");
-          body.push(`${raise(`ORA-00001: unique constraint (${c.key}) violated - une ligne de ${table.key} ` +
-            `a déjà ces valeurs de (${c.cols.join(", ")}) : une contrainte UNIQUE n'admet pas de doublon`)} WHERE (${some}) AND EXISTS` +
+          body.push(`${raise(`ORA-00001: unique constraint (${c.name ?? c.key}) violated - une ligne de ${table.name} ` +
+            `a déjà ces valeurs de (${c.cols.map((k) => find(table.cols, k)?.name ?? k).join(", ")}) : une contrainte UNIQUE n'admet pas de doublon`)} WHERE (${some}) AND EXISTS` +
             ` (SELECT 1 FROM ${name} WHERE rowid <> NEW.rowid AND ${same})`);
         }
       }
@@ -1640,7 +1684,7 @@ export class Session {
       this.sql(`INSERT INTO ${temp} (${cols}) SELECT ${cols} FROM ${name} ORDER BY rowid`);
     }
     this.sql(`DROP TABLE ${name}`);
-    this.sql(`ALTER TABLE ${temp} RENAME TO ${name}`);
+    this.sql(`ALTER TABLE ${temp} RENAME TO ${quote(table.spelling ?? table.name)}`);
     for (const c of added) {
       if (c.notnull || c.type === "P") {
         for (const key of c.cols) {
@@ -1652,7 +1696,7 @@ export class Session {
         }
       } else if (c.type === "C") {
         if (this.exists(table, `NOT (${translateOracle(c.cond)})`)) {
-          fail(`ORA-02293: cannot validate (${c.key}) - check constraint violated`);
+          fail(`ORA-02293: cannot validate (${c.name ?? c.key}) - check constraint violated`);
         }
       } else if (c.type === "R") {
         if (this.rows(`PRAGMA foreign_key_check(${name})`).length) {
@@ -1668,11 +1712,12 @@ export class Session {
   createTable(p) {
     const ifMissing = p.accept("IF", "NOT", "EXISTS");
     const name = p.objectName("user");
-    if (ifMissing && find(this.tables, name)) return;
+    const spelling = p.spelling;
+    if (ifMissing && named(this.tables, name)) return;
     this.checkFreeName(name);
     const list = p.atOp("(") ? p.parenthesized() : null;
     tableClauses(p, true);
-    if (p.accept("AS")) return this.createTableAs(p, name, list);
+    if (p.accept("AS")) return this.createTableAs(p, name, list, spelling);
     if (!list) p.parenthesized();
     const [a, b] = list;
     const cols = [];
@@ -1680,13 +1725,13 @@ export class Session {
     this.typedColumns(p.splitTop(a, b).map(([x, y]) => p.sub(x, y)));
     for (const [x, y] of p.splitTop(a, b)) this.element(p.sub(x, y), cols, constraints);
     if (!cols.length) fail("ORA-00904: invalid identifier - aucune colonne");
-    const table = { key: name.toUpperCase(), name, cols: [], cons: [], created: false };
+    const table = { key: name.toUpperCase(), name, spelling, cols: [], cons: [], created: false };
     this.inheritTypes(table, cols, constraints);
     this.addColumns(table, cols);
     this.addConstraints(table, constraints);
     table.created = true;
     this.tables.push(table);
-    this.sql(this.tableSql(table, name));
+    this.sql(this.tableSql(table, spelling));
     for (const c of table.cons) {
       // colonne ou fonction inconnue : erreur dès le LDD
       if (c.type === "C" && !c.notnull) this.exists(table, `NOT (${translateOracle(c.cond)})`);
@@ -1698,7 +1743,7 @@ export class Session {
   // type que lui donne Oracle (vérifié sous Oracle 23ai, voir columnType) ; un NOT NULL d'une
   // colonne recopiée telle quelle est recopié aussi. Un type qu'on ne sait pas déduire comme
   // Oracle (SUBSTR, TO_CHAR, UNION…) : non simulé plutôt qu'un type faux.
-  createTableAs(p, name, list) {
+  createTableAs(p, name, list, spelling = name) {
     const start = p.k;
     let [a, b] = [start, p.end];
     if (a >= b) fail("ORA-00928: missing SELECT keyword");
@@ -1719,8 +1764,10 @@ export class Session {
     for (let i = 0; i < r.cols.length; i++) {
       const item = items?.[i] ?? null;
       let colName;
+      let spelling = null;
       if (named.length) {
         colName = named[i].name();
+        spelling = named[i].spelling;
       } else if (item?.alias) {
         // La session range les noms en majuscules (#518 n° 11) : un alias "Nom" n'est pas simulé.
         if (item.alias !== item.alias.toUpperCase()) {
@@ -1729,6 +1776,7 @@ export class Session {
         colName = item.alias;
       } else if (item?.column) {
         colName = item.column.name;
+        spelling = item.column.spelling ?? null;
       } else if (item?.name) {
         colName = r.cols[i];   // colonne que la session ne sait pas lire : non simulé ci-dessous
       } else if (item) {
@@ -1744,7 +1792,7 @@ export class Session {
           "puis faites INSERT INTO … SELECT)");
       }
       const { notNull: required, ...type } = spec;
-      const col = { key, name: colName, default: null, ...type };
+      const col = { key, name: colName, ...(spelling ? { spelling } : {}), default: null, ...type };
       cols.push(col);
       if (required) notNull.push(key);
       if (named.length) this.columnTail(named[i], col, constraints);
@@ -1756,12 +1804,12 @@ export class Session {
           refcols: [], action: null, deferrable: false, deferred: false });
       }
     }
-    const table = { key: name.toUpperCase(), name, cols: [], cons: [], created: false };
+    const table = { key: name.toUpperCase(), name, spelling, cols: [], cons: [], created: false };
     this.addColumns(table, cols);
     this.addConstraints(table, constraints);
     table.created = true;
     this.tables.push(table);
-    this.sql(this.tableSql(table, name));
+    this.sql(this.tableSql(table, spelling));
     this.tableTriggers(table);
     this.sql(`INSERT INTO ${quote(name)} SELECT * FROM (${translateOracle(query)})`);
   }
@@ -2130,7 +2178,7 @@ export class Session {
     const cascade = p.accept("CASCADE", "CONSTRAINTS");
     p.accept("PURGE");
     p.finish();
-    if (ifExists && (name === null || !find(this.tables, name))) return;
+    if (ifExists && (name === null || !named(this.tables, name))) return;
     const table = this.table(name);
     const children = this.referencing(table).filter(([t]) => t !== table);
     if (children.length && !cascade) {
@@ -2155,7 +2203,8 @@ export class Session {
   createView(p, replace) {
     const ifMissing = p.accept("IF", "NOT", "EXISTS");
     const name = p.objectName(ifMissing ? "role" : "user");
-    const existing = find(this.views, name);
+    const spelling = p.spelling;
+    const existing = named(this.views, name);
     if (existing && ifMissing) return;
     if (!(existing && replace)) this.checkFreeName(name);
     const aliases = p.atOp("(") ? p.names() : [];
@@ -2207,7 +2256,7 @@ export class Session {
       source = `SELECT ${listed} ${p.text(simple.from, b)}`;
     }
     const listing = aliases.length ? ` (${aliases.map(quote).join(", ")})` : "";
-    this.sql(`CREATE VIEW ${quote(name)}${listing} AS ${translateOracle(source)}`);
+    this.sql(`CREATE VIEW ${quote(spelling)}${listing} AS ${translateOracle(source)}`);
     let names;
     let rows;
     try {
@@ -2225,6 +2274,13 @@ export class Session {
       }
     }
 
+    // Noms d'Oracle des colonnes : la liste de la vue, sinon les en-têtes de sa requête ("Xy" tel
+    // quel, les autres en majuscules), d'après le texte écrit et non le SQL traduit.
+    let heads = aliases.length === names.length ? aliases : null;
+    if (!heads) {
+      const read = oracleHeaders(source, names, this.catalogColumns());
+      heads = read.length === names.length ? read : names.map((n) => n.toUpperCase());
+    }
     const bases = simple && simple.cols.length === names.length ? simple.cols : null;
     const setOp = this.setOperation(p.sub(a, b));
     const origins = this.selectOrigins(p.sub(a, b), names.length);
@@ -2236,11 +2292,11 @@ export class Session {
       if (origin) col = { ...origin[1], notNull: !setOp && this.notNull(origin[0], origin[1].key) };
       else if (typeof value === "string") col = { type: "VARCHAR2", size: 4000, precision: null, scale: null };
       else col = { type: "NUMBER", size: null, precision: null, scale: null };
-      return Object.assign(col, { key: colName.toUpperCase(), name: colName, default: null });
+      return Object.assign(col, { key: heads[i].toUpperCase(), name: heads[i], spelling: colName, default: null });
     });
     const optionKey = check || readOnly ? option ?? this.systemName() : null;
     const view = {
-      key: name.toUpperCase(), name, text: body, cols, virtual: !bases && origins.includes(null),
+      key: name.toUpperCase(), name, spelling, text: body, cols, virtual: !bases && origins.includes(null),
       locked: !(simple && bases) && this.locked(p.sub(a, b)),
       check, readOnly, option: optionKey,
       base: simple && bases ? bases : null,     // colonnes de la table, dans l'ordre de la vue
@@ -2426,7 +2482,7 @@ export class Session {
     let after = "";
     if (view.check && cond) {
       const message = raise("ORA-01402: view WITH CHECK OPTION where-clause violation - la ligne écrite " +
-        `ne vérifierait pas la condition de la vue ${view.name} (WITH CHECK OPTION) : elle n'y serait plus visible.`);
+        `ne vérifierait pas la condition de la vue ${view.spelling ?? view.name} (WITH CHECK OPTION) : elle n'y serait plus visible.`);
       const fields = simple.table.cols.map((col) => `${shown.has(col.key) ? typed(col) : "NULL"} AS ${quote(col.name)}`);
       check = `${message} WHERE NOT EXISTS (SELECT 1 FROM (SELECT ${fields.join(", ")}) AS ${alias} WHERE ${cond}); `;
       // En UPDATE, Oracle contrôle la ligne de base (types, CHECK, clés étrangères) avant
@@ -2459,7 +2515,7 @@ export class Session {
     const name = p.objectName(false, ifExists);
     p.accept("CASCADE", "CONSTRAINTS");
     p.finish();
-    const view = name === null ? null : find(this.views, name);
+    const view = name === null ? null : named(this.views, name);
     if (!view) {
       if (ifExists) return;
       fail(this.noTable(name));
@@ -2482,16 +2538,18 @@ export class Session {
   refreshDictionary() {
     const rows = Object.fromEntries(DICTIONARY.map(([name]) => [name, []]));
     for (const [obj, isTable] of [...this.tables.map((t) => [t, true]), ...this.views.map((v) => [v, false])]) {
-      const key = obj.key;
+      // Noms d'Oracle : entre guillemets tels quels ("MiXeD"), les autres en majuscules.
+      const key = obj.name;
+      const colName = (k) => find(obj.cols, k)?.name ?? k;
       rows.User_Objects.push([key, isTable ? "TABLE" : "VIEW", obj.invalid ? "INVALID" : "VALID"]);
       rows.Tab.push([key, isTable ? "TABLE" : "VIEW", null]);
       obj.cols.forEach((col, i) => {
         if (obj.undefined) {                      // vue invalide déjà lue : Oracle n'en connaît plus les types
-          rows.User_Tab_Columns.push([key, col.key, "UNDEFINED", 0, null, null, "Y", i + 1, null, null]);
+          rows.User_Tab_Columns.push([key, col.name, "UNDEFINED", 0, null, null, "Y", i + 1, null, null]);
           return;
         }
         const required = isTable ? this.notNull(obj, col.key) : col.notNull;
-        rows.User_Tab_Columns.push([key, col.key, col.type, dataLength(col),
+        rows.User_Tab_Columns.push([key, col.name, col.type, dataLength(col),
           col.precision, col.scale, required ? "N" : "Y", i + 1, null, null]);
       });
       if (!isTable) {
@@ -2504,19 +2562,19 @@ export class Session {
       }
       rows.User_Tables.push([key, "USERS"]);
       for (const c of obj.cons) {
-        const cond = c.notnull ? `"${c.cols[0]}" IS NOT NULL` : c.cond;
+        const cond = c.notnull ? `"${colName(c.cols[0])}" IS NOT NULL` : c.cond;
         let ref = null;
         if (c.type === "R") {
           for (const x of find(this.tables, c.ref).cons) {
-            if ((x.type === "P" || x.type === "U") && sortedKey(x.cols) === sortedKey(c.refcols)) ref = x.key;
+            if ((x.type === "P" || x.type === "U") && sortedKey(x.cols) === sortedKey(c.refcols)) ref = x.name ?? x.key;
           }
         }
-        rows.User_Constraints.push([c.key, c.type, key, cond, ref, "ENABLED",
+        rows.User_Constraints.push([c.name ?? c.key, c.type, key, cond, ref, "ENABLED",
           c.deferrable ? "DEFERRABLE" : "NOT DEFERRABLE", c.deferred ? "DEFERRED" : "IMMEDIATE"]);
         c.cols.forEach((col, i) => {
-          rows.User_Cons_Columns.push([c.key, key, col, c.type === "C" ? null : i + 1, null, null]);
+          rows.User_Cons_Columns.push([c.name ?? c.key, key, colName(col), c.type === "C" ? null : i + 1, null, null]);
         });
-        if (c.type === "P" || c.type === "U") rows.User_Objects.push([c.key, "INDEX", "VALID"]);
+        if (c.type === "P" || c.type === "U") rows.User_Objects.push([c.name ?? c.key, "INDEX", "VALID"]);
       }
     }
     for (const [name, cols] of DICTIONARY) {
@@ -2530,11 +2588,11 @@ export class Session {
   }
 
   describe(name) {
-    const table = find(this.tables, name);
-    const obj = table ?? find(this.views, name) ?? fail(`ORA-04043: object ${name.toUpperCase()} does not exist`);
+    const table = named(this.tables, name);
+    const obj = table ?? named(this.views, name) ?? fail(`ORA-04043: object ${name} does not exist`);
     const rows = obj.cols.map((c) => {
       const required = table ? this.notNull(table, c.key) : c.notNull;
-      return [c.key, required ? "NOT NULL" : null, displayType(c)];
+      return [c.name, required ? "NOT NULL" : null, displayType(c)];
     });
     return [["Name", "Null?", "Type"], rows];
   }
