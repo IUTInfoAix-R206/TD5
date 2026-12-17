@@ -541,6 +541,14 @@ export function conditionColumns(table, cond) {
 }
 
 // Une session : une base vide au départ, puis run(script) ou execute(instruction).
+// Requête sans les parenthèses qui l'entourent.
+function bareQuery(text) {
+  const p = new Parser(text);
+  let [a, b] = [0, p.t.length];
+  while (p.isOp(a, "(") && p.matchParen(a, b) === b - 1) { a++; b--; }
+  return p.text(a, b);
+}
+
 export class Session {
   constructor(SQL) {
     this.db = new SQL.Database();
@@ -986,8 +994,8 @@ export class Session {
       sql.slice(at(close), at(end)) + added.map(([, b]) => `, (${b.default})`).join("") + sql.slice(at(end));
   }
 
-  // LMD à travers une vue : DEFAULT refusé ; vue de jointure (joinView), réécrite sur la table
-  // visée. undefined : table, vue simple (déclencheurs) ou forme non simulée (message d'explain).
+  // LMD à travers une vue : DEFAULT refusé ; autre vue (readView), réécrite sur la
+  // table visée. undefined : table, vue simple (déclencheurs) ou forme non lue (message d'explain).
   viewDml(statement, sql) {
     const p = new Parser(sql);
     const t = p.t;
@@ -995,7 +1003,7 @@ export class Session {
     let k = p.isWord(1, "INTO", "FROM") ? 2 : 1;
     if (p.isOp(k + 1, ".")) k += 2;
     const view = t[k] && ["id", "qid"].includes(t[k][0]) ? find(this.views, unquote(t[k][1])) : null;
-    if (!view || view.readOnly) return undefined;
+    if (!view) return undefined;
     try {
       this.sql(`SELECT * FROM ${quote(view.name)} LIMIT 0`);
     } catch (e) {
@@ -1019,45 +1027,42 @@ export class Session {
       fail(NO_VIEW_DEFAULT);
     }
     const read = new Parser(view.text);
-    const shape = read.isWord(0, "SELECT") ? read.selectAt(0) : null;
-    if (verb === "INSERT" && shape?.clauses.ORDER !== undefined && !view.locked) {
-      const source = p.isOp(at, "(") && !p.isWord(at + 1, "SELECT", "WITH") ? (p.matchParen(at, t.length) ?? at) + 1 : at;
-      if (p.isWord(source, "SELECT", "WITH") || p.isOp(source, "(")) {
-        strict();
-        fail("ORA-01732: data manipulation operation not legal on this view - Oracle refuse INSERT … SELECT à travers une vue " +
-          "ORDER BY (INSERT … VALUES y est permis) : insérez dans la table elle-même.");
+    const unknown = () => {                        // colonne inconnue du WHERE, d'un SET ou du SELECT : avant tout autre refus
+      const exprs = sets.map(([, e]) => `, ${e}`).join("");
+      try {
+        this.sql(this.translate(selecting ? `SELECT 1 FROM (${bareQuery(p.text(at, t.length))}) ora__s FETCH FIRST 1 ROWS ONLY`
+          : `SELECT 1${exprs} FROM ${quote(view.name)} ${alias} ${p.text(where, t.length)} FETCH FIRST 1 ROWS ONLY`));
+      } catch (e) {
+        if (!(e instanceof SessionError) || e.interrupted) throw e;
+        const message = this.explain(scalarMessage(e.message, statement), statement, verb, view.name);
+        if (message.startsWith("ORA-00904")) fail(message);
       }
-    }
-    if (view.base) return undefined;
-    const join = this.joinView(view.text, view.cols.map((c) => c.key));
-    if (!join && view.locked) return undefined;
-    if (!join && this.nestedView(view)) {
+    };
+    const refuse = (message) => {
       strict();
-      fail(`${NOT_SIMULATED}LMD à travers une vue qui lit une sous-requête ou une vue de plusieurs tables, qu'Oracle peut ` +
-        "accepter : modifiez la vue ou la table qu'elle lit.");
+      if (verb !== "INSERT" || selecting) unknown();
+      fail(message);
+    };
+    let sets = [];                                 // [colonne de la vue, expression]
+    let where = null;
+    const source = verb !== "INSERT" ? null
+      : p.isOp(at, "(") && !p.isWord(at + 1, "SELECT", "WITH") ? (p.matchParen(at, t.length) ?? at) + 1 : at;
+    const selecting = source !== null && (p.isWord(source, "SELECT", "WITH") || p.isOp(source, "("));
+    const main = read.isWord(0, "WITH") ? this.withQueries(read, new Map()) : 0;
+    const shape = main !== null && read.isWord(main, "SELECT") ? read.selectAt(main) : null;
+    const sorted = selecting && shape?.clauses.ORDER !== undefined && !view.locked;
+    const noSelect = "ORA-01732: data manipulation operation not legal on this view - Oracle refuse INSERT … SELECT à travers une vue " +
+      "ORDER BY (INSERT … VALUES y est permis) : insérez dans la table elle-même.";
+    if (view.base) {
+      if (sorted) return refuse(noSelect);
+      // Les déclencheurs retrouvent la ligne par ses valeurs : sans la clé primaire dans la vue, une
+      // ligne déjà modifiée pourrait passer pour une autre.
+      const pk = find(this.tables, view.baseTable)?.cons.find((c) => c.type === "P");
+      const base = view.base.map((c) => (c.key ?? c).toUpperCase());
+      if (verb !== "UPDATE" || view.readOnly || pk?.cols.every((k) => base.includes(k))) return undefined;
     }
-    if (!join && read.isWord(0, "WITH")) {
-      strict();
-      fail(`${NOT_SIMULATED}LMD à travers une vue WITH …, qu'Oracle peut accepter : modifiez la table qu'elle lit.`);
-    }
-    if (!join && shape) {
-      if (this.aggregated(read, shape, shape.clauses.GROUP !== undefined) || ["FETCH", "OFFSET", "CONNECT"].some((c) => shape.clauses[c] !== undefined)) {
-        strict();
-        fail("ORA-01732: data manipulation operation not legal on this view - une vue avec un agrégat, une fonction " +
-          "analytique, FETCH FIRST ou CONNECT BY ne se modifie pas : modifiez la table elle-même.");
-      }
-    }
-    if (join?.tables.some((o) => o.readOnly)) {
-      strict();
-      fail("ORA-42399: cannot perform a DML operation on a read-only view");
-    }
-    if (!join || join.origins.length !== view.cols.length) return undefined;
     const internal = t.find(([kind, x]) => ["id", "qid"].includes(kind) && /^"?ora__/i.test(x));
     if (internal) fail(this.explain(`no such column: ${internal[1]}`, statement, verb, view.name));
-    const refusal = (cols) => {
-      const error = this.joinMessage(view, join, verb, cols);
-      if (error) fail(error);
-    };
     const index = (m) => {
       const i = view.cols.findIndex((c) => c.key === unquote(t[m][1]).toUpperCase());
       if (i < 0) fail(this.explain(`no such column: ${t[m][1]}`, statement, verb, view.name));
@@ -1068,36 +1073,86 @@ export class Session {
       return [index(b - 1)];
     };
     const ident = (name) => `"${name}"`;
+    if (verb !== "INSERT" && t.some((_, m) => p.isWord(m, "RETURNING"))) {
+      if (view.base || view.readOnly) return undefined;
+      fail(`${NOT_SIMULATED}RETURNING à travers cette vue : modifiez la table qu'elle lit.`);
+    }
+    // Colonnes visées, et la suite de l'instruction : VALUES ou SELECT, SET, WHERE.
+    let cols = view.cols.map((_, i) => i), end = null;
     if (verb === "INSERT") {
-      let cols = view.cols.map((_, i) => i);
       if (p.isOp(at, "(") && !p.isWord(at + 1, "SELECT", "WITH")) {
         const close = p.matchParen(at, t.length);
         if (close === null || p.splitTop(at + 1, close).some(([a, b]) => b - a !== 1 && !(b - a === 3 && p.isOp(a + 1, ".")))) return undefined;
         cols = p.splitTop(at + 1, close).map(([, b]) => index(b - 1));
         at = close + 1;
       }
-      strict();
-      const end = p.isWord(at, "VALUES") && p.isOp(at + 1, "(") ? p.matchParen(at + 1, t.length) : null;
-      if (end === t.length - 1) {
-        const count = p.splitTop(at + 2, end).length;
-        if (count !== cols.length) {
-          fail(`${count < cols.length ? "ORA-00947: not enough values" : "ORA-00913: too many values"} - ${count} valeur(s) pour ` +
-            `${cols.length} colonne(s) de la vue ${view.spelling ?? view.name} : ${cols.map((i) => view.cols[i].name).join(", ")}.`);
+      end = p.isWord(at, "VALUES") && p.isOp(at + 1, "(") ? p.matchParen(at + 1, t.length) : null;
+      if (end !== t.length - 1) end = null;
+    } else {
+      where = at;
+      if (verb === "UPDATE") {
+        if (!p.isWord(at, "SET")) return undefined;
+        where = this.clauseEnd(p, at + 1, t.length);
+        for (const [a, b] of p.splitTop(at + 1, where)) {
+          let eq = a;
+          for (let depth = 0; eq < b && !(depth === 0 && p.isOp(eq, "=")); eq++) depth += (p.isOp(eq, "(") ? 1 : 0) - (p.isOp(eq, ")") ? 1 : 0);
+          if (eq === a || eq >= b - 1) return undefined;
+          const into = named([a, eq]);
+          const exprs = p.isOp(a, "(") ? this.rowItems(p, eq + 1, b, into.length) : [p.text(eq + 1, b)];
+          if (!exprs) return undefined;
+          into.forEach((col, i) => sets.push([col, exprs[i]]));
         }
       }
-      refusal(cols);
-      const { table, checks } = join.tables[join.origins[cols[0]][0]];
-      if (view.check && join.tables.length === 1) checks.push({ view, rows: join.rows, width: view.cols.length });
+      cols = sets.map(([i]) => i);
+      if (new Set(cols).size < cols.length) fail(DUPLICATE_SET);
+      if (where < t.length) this.trailingClause(p, where, verb);
+      if (where < t.length && !p.isWord(where, "WHERE")) return undefined;
+    }
+    if (verb === "INSERT") {
+      strict();
+      const count = end !== null ? p.splitTop(at + 2, end).length : selecting ? this.selected(p.text(at, t.length)) : null;
+      if (count !== null && count !== cols.length) {
+        fail(`${count < cols.length ? "ORA-00947: not enough values" : "ORA-00913: too many values"} - ${count} valeur(s) pour ` +
+          `${cols.length} colonne(s) de la vue ${view.spelling ?? view.name} : ${cols.map((i) => view.cols[i].name).join(", ")}.`);
+      }
+      if (new Set(cols).size < cols.length) fail("ORA-00957: duplicate column name - une même colonne est nommée deux fois");
+    }
+    if (sorted) return refuse(noSelect);
+    const join = this.readView(view.text, view.cols.map((c) => c.key));
+    if (join?.offset) {
+      return refuse(`${verb === "DELETE" ? "ORA-01752: cannot delete from view without exactly one key-preserved table"
+        : "ORA-01733: virtual column not allowed here"} - une vue OFFSET ne se modifie pas : modifiez la table elle-même.`);
+    }
+    if (join?.closed) {
+      return refuse(view.locked ? this.explain("because it is a view", statement, verb, view.name)
+        : "ORA-01732: data manipulation operation not legal on this view - une vue avec un agrégat, une fonction " +
+          "analytique, FETCH FIRST ou CONNECT BY ne se modifie pas : modifiez la table elle-même.");
+    }
+    if (!join || join.origins.length !== view.cols.length || (join.distinct && verb !== "INSERT")) {
+      return refuse(`${NOT_SIMULATED}LMD à travers cette vue, qu'Oracle peut accepter : modifiez la table qu'elle lit.`);
+    }
+    if (view.readOnly) for (const leaf of join.tables) leaf.readOnly = true;
+    const refusal = () => {
+      const error = this.joinMessage(view, join, verb, cols, selecting);
+      if (error) refuse(error);
+    };
+    if (verb === "INSERT") {
+      refusal();
+      const rank = join.origins[cols[0]][0];
+      const { table } = join.tables[rank];
+      const checks = [...join.tables[rank].checks];
+      if (view.check) checks.push({ view, rows: join.rows, width: view.cols.length + rank, size: view.cols.length + join.tables.length });
       // Deux colonnes de la vue pour une même colonne de la table : Oracle garde la dernière nommée.
       const kept = cols.filter((i, n) => !cols.some((j, m) => m > n && join.origins[j][1] === join.origins[i][1]));
       let given = p.text(at, t.length);
-      if (new Set(cols).size < cols.length) fail("ORA-00957: duplicate column name - une même colonne est nommée deux fois");
       if (kept.length < cols.length) {
-        if (end !== t.length - 1) {
-          fail(`${NOT_SIMULATED}INSERT dont deux colonnes de la vue viennent de la même colonne de ${table.key} : n'en nommez qu'une.`);
+        const places = kept.map((i) => cols.indexOf(i));
+        if (end !== null) {
+          const values = p.splitTop(at + 2, end);
+          given = `VALUES (${places.map((n) => p.text(...values[n])).join(", ")})`;
+        } else {
+          given = `WITH ora__s (${cols.map((_, n) => `ora__c${n}`).join(", ")}) AS (${bareQuery(given)}) SELECT ${places.map((n) => `ora__c${n}`).join(", ")} FROM ora__s`;
         }
-        const values = p.splitTop(at + 2, end);
-        given = `VALUES (${kept.map((i) => p.text(...values[cols.indexOf(i)])).join(", ")})`;
       }
       const insert = `INSERT INTO ${ident(table.name)} (${kept.map((i) => ident(join.origins[i][1].name)).join(", ")}) ${given}`;
       if (!checks.length) return this.dml(insert);
@@ -1108,30 +1163,11 @@ export class Session {
       });
       return null;
     }
-    if (t.some((_, m) => p.isWord(m, "RETURNING"))) return undefined;
-    let sets = [];                                 // [colonne de la vue, expression]
-    let where = at;
-    if (verb === "UPDATE") {
-      if (!p.isWord(at, "SET")) return undefined;
-      where = this.clauseEnd(p, at + 1, t.length);
-      for (const [a, b] of p.splitTop(at + 1, where)) {
-        let eq = a;
-        for (let depth = 0; eq < b && !(depth === 0 && p.isOp(eq, "=")); eq++) depth += (p.isOp(eq, "(") ? 1 : 0) - (p.isOp(eq, ")") ? 1 : 0);
-        if (eq === a || eq >= b - 1) return undefined;
-        const cols = named([a, eq]);
-        const exprs = p.isOp(a, "(") ? this.rowItems(p, eq + 1, b, cols.length) : [p.text(eq + 1, b)];
-        if (!exprs) return undefined;
-        cols.forEach((col, i) => sets.push([col, exprs[i]]));
-      }
-      if (new Set(sets.map(([i]) => i)).size < sets.length) fail(DUPLICATE_SET);
-    }
-    if (where < t.length) this.trailingClause(p, where, verb);
-    if (where < t.length && !p.isWord(where, "WHERE")) return undefined;
     strict();
-    refusal(sets.map(([i]) => i));
+    refusal();
     // Deux colonnes de la vue pour une même colonne de la table : la dernière affectée.
     sets = sets.filter(([i], n) => !sets.some(([j], m) => m > n && join.origins[j][0] === join.origins[i][0] && join.origins[j][1] === join.origins[i][1]));
-    const rank = verb === "DELETE" ? join.preserved[0] : join.origins[sets[0][0]][0];
+    const rank = verb === "DELETE" ? join.preserved.find((i) => join.tables[i].table) : join.origins[sets[0][0]][0];
     const { table } = join.tables[rank];
     const schema = schemaOf(this.db);
     schema[TYPES] = this.oracleTypes(schema);
@@ -1151,10 +1187,10 @@ export class Session {
     const computed = sets.filter(([, e]) => !constant(e));
     this.atomic(() => {
       const picked = [`ora__r${rank} AS ora__r`, ...computed.map(([, e], i) => `(${e}) AS ora__v${i}`)].join(", ");
-      const read = `${rows}SELECT ${picked} FROM ora__j ${alias} ${p.text(where, t.length)}`;
+      const picks = `${rows}SELECT ${picked} FROM ora__j ${alias} ${p.text(where, t.length)}`;
       let source;
       try {
-        source = this.translate(read, null, schema);
+        source = this.translate(picks, null, schema);
         this.sql(`CREATE TEMP TABLE ora__upd AS ${source}`);
       } catch (e) {
         if (!(e instanceof SessionError) || e.interrupted) throw e;
@@ -1173,7 +1209,7 @@ export class Session {
             : `(SELECT ora__v${at} FROM ora__upd WHERE ora__r = ${quote(table.name)}.rowid)`}`;
         });
         run(`UPDATE ${quote(table.name)} SET ${assigned.join(", ")} WHERE rowid IN (SELECT ora__r FROM ora__upd)`);
-        this.verifyChecks([...join.tables[rank].checks, ...(view.check ? [{ view, rows: join.rows, width: view.cols.length + rank }] : [])],
+        this.verifyChecks([...join.tables[rank].checks, ...(view.check ? [{ view, rows: join.rows, width: view.cols.length + rank, size: view.cols.length + join.tables.length }] : [])],
           "SELECT ora__r FROM ora__upd");
       }
       this.sql("DROP TABLE temp.ora__upd");
@@ -1182,14 +1218,14 @@ export class Session {
     return null;
   }
 
-  // Vues WITH CHECK OPTION traversées par un LMD (checks : { view, rows, width }, rows rendant les
-  // colonnes de la vue, au nombre de width, puis le rowid de la table) : chaque ligne écrite
+  // Vues WITH CHECK OPTION traversées par un LMD (checks : { view, rows, width, size }, rows rendant size
+  // colonnes, celle de rang width étant le rowid de la table) : chaque ligne écrite
   // (written : requête de leurs rowid) doit y rester visible.
   verifyChecks(checks, written) {
-    for (const { view, rows, width } of checks) {
+    for (const { view, rows, width, size } of checks) {
       const schema = schemaOf(this.db);
       schema[TYPES] = this.oracleTypes(schema);
-      const names = Array.from({ length: new Parser(rows).selectAt(0).items.length }, (_, i) => `ora__c${i}`);
+      const names = Array.from({ length: size }, (_, i) => `ora__c${i}`);
       const visible = this.translate(`WITH ora__v (${names.join(", ")}) AS (${rows}) SELECT ora__c${width} FROM ora__v`, null, schema);
       const [[lost]] = this.rows(`WITH ora__n (ora__k) AS (${written}) SELECT COUNT(*) FROM ora__n WHERE ora__k NOT IN (${visible})`);
       if (lost) {
@@ -1199,16 +1235,12 @@ export class Session {
     }
   }
 
-  // Vue dont le FROM lit une vue ou une sous-requête sans regroupement, DISTINCT ni opération
-  // ensembliste : Oracle la fusionne et peut la modifier.
-  nestedView(view) {
-    const p = new Parser(view.text);
-    if (view.locked || p.t.some((t, m) => p.isWord(m, "GROUP", "HAVING", "DISTINCT", "UNIQUE", "FETCH", "CONNECT", "WITH") ||
-        (t[0] === "id" && AGGREGATES.has(t[1].toUpperCase()) && p.isOp(m + 1, "(")))) return false;
-    const { relations } = p.reading();
-    const read = relations.map((rel) => (rel.table === null ? null : find(this.views, unquote(p.t[rel.table][1]))));
-    return relations.some((rel, i) => rel.table === null || read[i]) &&
-      read.every((v) => !v || v.base || this.joinView(v.text) !== null || this.nestedView(v));
+  // Nombre de colonnes de la requête d'un INSERT … SELECT ; null avec * ou une forme non lue.
+  selected(text) {
+    const p = new Parser(bareQuery(text));
+    const main = p.isWord(0, "WITH") ? this.withQueries(p, new Map()) : 0;
+    const sel = main !== null && p.isWord(main, "SELECT") ? p.selectAt(main) : null;
+    return !sel || sel.items.some(([, b]) => p.isOp(b - 1, "*")) ? null : sel.items.length;
   }
 
   // Fin, dans [a, b[, des éléments d'un SET ou d'un VALUES : WHERE ou RETURNING de premier niveau.
@@ -2718,9 +2750,12 @@ export class Session {
     }
     const bases = simple && simple.cols.length === names.length ? simple.cols : null;
     const setOp = this.setOperation(p.sub(a, b));
-    // Jointure lue par joinView : elle sait de quelle table vient la colonne commune de USING.
-    const read = simple ? null : this.joinView(p.text(a, b));
-    const joined = read?.full.size ? null : read;     // FULL JOIN : selectOrigins en type la colonne commune
+    // Lecture de la vue : d'où vient chaque colonne, donc son type et son NOT NULL.
+    const lecture = simple ? null : this.readView(p.text(a, b), heads.map((h) => h.toUpperCase()));
+    const read = lecture?.closed ? null : lecture;
+    const types = lecture?.types?.length === names.length ? lecture.types : [];
+    // FULL JOIN : selectOrigins en type la colonne commune. Vue de plusieurs tables dans le FROM : lui aussi.
+    const joined = read?.flat && !read.full.size ? read : null;
     const origins = joined?.origins.length === names.length
       ? joined.origins.map((o) => o && [joined.tables[o[0]].table, o[1]])
       : this.selectOrigins(p.sub(a, b), names.length, joinStarColumns(p.text(a, b), this.catalogColumns()));
@@ -2733,7 +2768,8 @@ export class Session {
       // Opération ensembliste : Oracle déclare ses colonnes nullables.
       // Côté complété de NULL d'une jointure externe : colonne nullable.
       const padded = joined?.origins[i] ? joined.nullable.has(joined.origins[i][0]) : outer.has(origin?.[0].key);
-      if (origin) col = { ...origin[1], notNull: !setOp && !padded && this.notNull(origin[0], origin[1].key) };
+      if (types[i]) col = { ...types[i].col, notNull: types[i].notNull };
+      else if (origin) col = { ...origin[1], notNull: !setOp && !padded && this.notNull(origin[0], origin[1].key) };
       // Expression qui rend une date (MAX(d), TRUNC(d), d + 1…) : DATE, comme Oracle.
       else if (dates?.length === names.length && dates[i]) col = { type: "DATE", size: null, precision: null, scale: null };
       // Sans colonne d'origine : type déduit de la 1re ligne (deduced : ignoré par oracleTypes).
@@ -2787,42 +2823,56 @@ export class Session {
     return out;
   }
 
-  // Vue de requête text, lue à chaque LMD (les clés ont pu changer) : { tables (table de base et
-  // nom de chaque relation du FROM), preserved (rangs préservés par la clé : toute autre table
-  // y est reliée par l'égalité de toutes les colonnes d'une de ses clés, et n'est pas du côté
-  // complété de NULL d'une jointure externe), nullable (rangs de ce côté), full (rangs des tables d'un FULL JOIN), bound (colonnes de
-  // jointure, par rang), origins ([rang, colonne de base] de chaque colonne, null pour une
-  // expression), grouped (GROUP BY ou HAVING : INSERT seul), ordered, rows (la requête, suivie du
-  // rowid de chaque table) }. Une relation du FROM peut être une vue ou une sous-requête d'une seule
-  // table (viewRelation). keys : colonnes de la vue, pour * avec USING ou NATURAL. null si la forme
-  // n'est pas lue (DISTINCT sans la clé primaire, agrégat sans GROUP BY, fenêtre…).
-  joinView(text, keys = null) {
-    const whole = new Parser(text);
-    let [first, last] = [0, whole.t.length];
-    while (whole.isOp(first, "(") && whole.matchParen(first, last) === last - 1) { first++; last--; }
-    const p = new Parser(whole.text(first, last));
-    if (!p.isWord(0, "SELECT") || this.setOperation(p.sub(0, p.t.length))) return null;
-    const sel = p.selectAt(0);
-    if (!sel || !sel.from.length || ["FETCH", "OFFSET", "CONNECT", "START"].some((c) => sel.clauses[c] !== undefined)) return null;
-    if (p.isWord(1, "DISTINCT", "UNIQUE") && !this.distinctKept(p, sel)) return null;
+  // Vue de requête text, lue à chaque LMD (les clés ont pu changer) : { tables (feuilles : tables de
+  // base que la vue lit, à travers les vues et les sous-requêtes que leur relation laisse voir),
+  // preserved (rangs préservés par la clé : de cette table, on atteint toutes les autres par
+  // l'égalité de toutes les colonnes d'une de leurs clés, et elle n'est pas du côté complété de NULL
+  // d'une jointure externe), nullable (rangs de ce côté), full (rangs des feuilles d'un FULL JOIN),
+  // apart (rang → vue de plusieurs tables ? : relation de ce côté qui n'est pas
+  // une table, qu'Oracle ne tient pas pour jointe sur sa clé), selecting (preserved d'un INSERT … SELECT), edges
+  // (égalités [rang, colonne, rang, colonne] des jointures), origins ([rang, colonne de base, son
+  // nom] de chaque colonne, colonne null pour une feuille opaque ; null pour une expression), grouped (GROUP
+  // BY : INSERT seul), sealed (lit une seule relation, elle-même regroupée), groupKeys (rangs des
+  // colonnes de la vue qui en sont les clés de regroupement), ordered, distinct (DISTINCT sur une vue : INSERT seul), flat (ses relations sont des
+  // tables, ou des vues d'une table), rows (la requête, suivie du rowid de chaque feuille) }.
+  // types ({ col, notNull } de chaque colonne qui en reprend une autre, null pour une expression).
+  // { closed, offset, types } : requête dont Oracle ne modifie rien (agrégat, fenêtre, DISTINCT, opération
+  // ensembliste, FETCH, CONNECT BY ; offset : OFFSET sans FETCH). null si la forme n'est pas lue.
+  // keys : colonnes de la vue, pour * avec USING ou NATURAL ; ctes : requêtes WITH visibles.
+  readView(text, keys = null, ctes = new Map()) {
+    const p = new Parser(bareQuery(text));
+    const main = p.isWord(0, "WITH") ? this.withQueries(p, ctes = new Map(ctes)) : 0;
+    if (main === null || !p.isWord(main, "SELECT")) return null;
+    const sel = p.selectAt(main);
+    if (!sel || !sel.from.length) return null;
+    const union = this.setOperation(p.sub(main, p.t.length));
     const grouped = sel.clauses.GROUP !== undefined;
-    if (this.aggregated(p, sel, grouped)) return null;
+    let closed = union || this.aggregated(p, sel, grouped) || ["FETCH", "OFFSET", "CONNECT", "START"].some((c) => sel.clauses[c] !== undefined);
+    const offset = !union && sel.clauses.OFFSET !== undefined && sel.clauses.FETCH === undefined;
+    const distinct = p.isWord(main + 1, "DISTINCT", "UNIQUE") && !this.distinctKept(p, sel, ctes);
     const key = (m) => unquote(p.t[m][1]).toUpperCase();
     const column = (o, col) => o.cols.find((c) => c.key === col);
     const has = (o, col) => column(o, col) !== undefined;
-    const tables = [], nullable = new Set(), bound = [];
+    const unread = () => (closed ? { closed, offset, types: null } : null);
+    const relations = [], tables = [], nullable = new Set(), apart = new Map(), edges = [];
     const merged = new Map();                      // colonne de USING ou NATURAL → rang de sa table
-    const sides = new Set();                       // rangs des tables d'un FULL JOIN
+    const sides = new Set();                       // rangs des feuilles d'un FULL JOIN
     const computed = new Set();                    // colonnes communes d'un FULL JOIN
-    const bind = (i, col) => {
-      const base = column(tables[i], col)?.col;
-      if (base) bound[i].add(base.key);
+    const link = (i, a, j, b) => {                 // relation i, colonne a = relation j, colonne b
+      const [x, y] = [column(relations[i], a), column(relations[j], b)];
+      if (x && y && x.leaf !== null && y.leaf !== null) edges.push([x.leaf, x.base, y.leaf, y.base]);
     };
     for (const [i, item] of sel.from.entries()) {
-      const relation = this.viewRelation(p, item, i);
-      if (!relation) return null;
-      tables.push(relation);
-      bound.push(new Set());
+      const relation = this.viewRelation(p, item, i, ctes);
+      if (!relation) return unread();
+      relation.at = tables.length;                 // rang de sa première feuille
+      for (const c of relation.cols) if (c.leaf !== null) c.leaf += relation.at;
+      edges.push(...relation.edges.map(([a, x, b, y]) => [a + relation.at, x, b + relation.at, y]));
+      for (const j of relation.nullable) nullable.add(j + relation.at);
+      for (const j of relation.full) sides.add(j + relation.at);
+      for (const [j, whole] of relation.apart) apart.set(j + relation.at, whole);
+      tables.push(...relation.leaves);
+      relations.push(relation);
       if (i === 0) continue;
       let natural = false, left = false, right = false, full = false;
       for (let m = sel.from[i - 1].after; m < item.start; m++) {
@@ -2834,9 +2884,19 @@ export class Session {
           if (p.isWord(m, "FULL")) full = true;
         }
       }
-      if (full) for (let j = 0; j <= i; j++) { nullable.add(j); sides.add(j); }
-      if (left) nullable.add(i);
-      if (right) for (let j = 0; j < i; j++) nullable.add(j);
+      // Côté complété de NULL : une vue de plusieurs tables y reste entière, et une relation qui
+      // n'est pas une table n'y compte pas comme jointe sur sa clé (sauf regroupée).
+      const pad = (o) => o.leaves.forEach((leaf, n) => {
+        nullable.add(o.at + n);
+        if (o.leaves.length > 1 || (!o.plain && !leaf.keys)) apart.set(o.at + n, o.leaves.length > 1);
+      });
+      if (full) {
+        for (const o of relations) o.leaves.forEach((_, n) => sides.add(o.at + n));
+        relations.forEach(pad);
+      }
+      for (const o of relations) if (full || (o === relation ? left : right)) o.padded = true;
+      if (left) pad(relation);
+      if (right) relations.slice(0, i).forEach(pad);
       const using = [item.after, item.after + 1].find((m) => p.isWord(m, "USING"));
       let shared = [];
       if (using !== undefined) {
@@ -2844,25 +2904,25 @@ export class Session {
         if (close === null) return null;
         shared = p.splitTop(using + 2, close).map(([a]) => key(a));
       } else if (natural) {
-        shared = relation.cols.map((c) => c.key).filter((c) => tables.slice(0, i).some((o) => has(o, c)));
+        shared = relation.cols.map((c) => c.key).filter((c) => relations.slice(0, i).some((o) => has(o, c)));
       }
       for (const col of shared) {
         // Oracle attribue la colonne commune à la dernière table, à celle de gauche après LEFT.
-        const before = merged.get(col) ?? tables.findIndex((o) => has(o, col));
-        for (let j = 0; j <= i; j++) bind(j, col);
+        const before = merged.get(col) ?? relations.findIndex((o) => has(o, col));
+        for (let j = 0; j < i; j++) link(j, col, i, col);
         merged.set(col, left ? before : i);
         if (full) computed.add(col);               // ni d'une table ni de l'autre : calculée
       }
     }
     const ref = (a, b) => {
       if (b - a === 3 && p.isOp(a + 1, ".")) {
-        const i = tables.findIndex((o) => o.name === key(a));
-        return i >= 0 && has(tables[i], key(a + 2)) ? [i, key(a + 2)] : null;
+        const i = relations.findIndex((o) => o.name === key(a));
+        return i >= 0 && has(relations[i], key(a + 2)) ? [i, key(a + 2)] : null;
       }
       if (b - a !== 1 || !["id", "qid"].includes(p.t[a][0])) return null;
       const col = key(a);
       if (merged.has(col)) return [merged.get(col), col, true];
-      const owners = tables.flatMap((o, i) => (has(o, col) ? [i] : []));
+      const owners = relations.flatMap((o, i) => (has(o, col) ? [i] : []));
       return owners.length === 1 ? [owners[0], col] : null;
     };
     // Colonnes de chaque table égalées à une colonne d'une autre table (ON et WHERE, conjonctions).
@@ -2896,112 +2956,243 @@ export class Session {
         if (eq < 0) continue;
         const left = ref(s, s + eq), right = ref(s + eq + 1, e);
         if (!left || !right || left[0] === right[0]) continue;
-        bind(...left);
-        bind(...right);
+        link(left[0], left[1], right[0], right[1]);
       }
     }
-    const origins = [], items = [];                // items : la liste du SELECT, * développé
+    const origins = [], items = [], read = [], types = [];   // items : la liste du SELECT, * développé
     const add = (found, text) => {
       const virtual = !found || (found[2] && computed.has(found[1]));
-      const col = virtual ? null : column(tables[found[0]], found[1]).col;
-      origins.push(col ? [found[0], col] : null);
+      const col = virtual ? null : column(relations[found[0]], found[1]);
+      origins.push(!col || col.leaf === null ? null : [col.leaf, col.col, col.base]);
+      read.push(found);
+      types.push(!virtual && col.info ? { ...col.info, notNull: col.info.notNull && !relations[found[0]].padded && !union } : null);
       items.push(text);
     };
     for (const [a, b] of sel.items) {
       if (p.isOp(b - 1, "*") && (b - a === 1 || p.isOp(b - 2, "."))) {
         if (merged.size) {
-          if (!keys || b - a !== 1 || sel.items.length > 1) return null;
+          if (!keys || b - a !== 1 || sel.items.length > 1) return unread();
           // Colonnes de *, dans l'ordre d'Oracle ; null si deux portent le même nom.
           const names = joinStarColumns(p.src, this.catalogColumns())?.map((c) => c.name.toUpperCase());
-          if (!names || names.length !== keys.length || new Set(names).size < names.length) return null;
+          if (!names || names.length !== keys.length || new Set(names).size < names.length) return unread();
           for (const k of names) {
-            const owner = merged.get(k) ?? tables.findIndex((o) => has(o, k));
-            if (owner < 0) return null;
+            const owner = merged.get(k) ?? relations.findIndex((o) => has(o, k));
+            if (owner < 0) return unread();
             add([owner, k, merged.has(k)], quote(k));
           }
           continue;
         }
-        tables.forEach((o, i) => {
+        relations.forEach((o, i) => {
           if (b - a === 1 || o.name === key(a)) for (const c of o.cols) add([i, c.key], `${o.text}.${quote(c.key)}`);
         });
         continue;
       }
       add(ref(a, b), p.text(a, b));
     }
-    const keyed = tables.map((o, i) => (o.table.cons ?? [])
-      .some((c) => (c.type === "P" || c.type === "U") && c.cols.every((k) => bound[i].has(k))));
-    const preserved = tables.map((_, i) => i)
-      .filter((i) => !nullable.has(i) && !tables[i].ordered && !tables[i].grouped && keyed.every((ok, j) => ok || j === i));
-    // FROM, chaque vue ou sous-requête remplacée par sa requête suivie du rowid de sa table.
+    if (distinct) {
+      // DISTINCT sur une vue qui garde la clé primaire : INSERT accepté ; UPDATE et DELETE, selon
+      // l'instruction (« non simulé »), comme une vue qui la lit.
+      const pk = tables.length === 1 && tables[0].table?.cons.find((c) => c.type === "P");
+      if (!pk || !pk.cols.every((k) => origins.some((o) => o?.[1]?.key === k))) closed = true;
+    }
+    if (closed) return { closed, offset, types: union ? this.unionTypes(p, main, keys, ctes) ?? types : types };
+    const preserved = this.preservedBy(tables, edges, nullable, apart);
+    const selecting = this.preservedBy(tables, edges, nullable, new Map([...apart].filter(([, whole]) => whole)));
+    const [only] = relations;
+    const sealed = relations.length === 1 && (only.grouped || only.sealed);
+    // Clés de regroupement : celles du GROUP BY, ou de la relation regroupée lue seule.
+    let groupKeys = null;
+    const same = (x, y) => x && y && x[0] === y[0] && x[1] === y[1];
+    const ranks = (found) => {
+      const at = found.map((x) => read.findIndex((y) => same(x, y)));
+      return at.length && !at.includes(-1) ? at : null;
+    };
+    if (grouped) {
+      const [from, to] = sel.region("GROUP", 2);
+      groupKeys = ranks(p.splitTop(from, to).map(([a, b]) => ref(a, b)));
+    } else if (sealed && only.groupKeys) groupKeys = ranks(only.groupKeys.map((k) => [0, k]));
+    // FROM, chaque vue ou sous-requête remplacée par sa requête suivie des rowid de ses tables.
     let from = "", at = sel.clauses.FROM;
     for (const [i, item] of sel.from.entries()) {
-      if (!tables[i].source) continue;
-      from += `${p.text(at, item.start)} (${tables[i].source}) ${tables[i].text} `;
+      const { source, text, plain } = relations[i];
+      if (!source && (plain || item.open === null || item.alias !== null)) continue;
+      from += `${p.text(at, item.start)} ${source ? `(${source})` : p.text(item.start, item.after)} ${text} `;
       at = item.alias !== null ? item.alias + 1 : item.after;
     }
     from += p.text(at, p.t.length);
-    const rows = `SELECT ${[...items, ...tables.map((o) => o.rowid)].join(", ")} ${from}`;
-    return { tables, preserved, nullable, full: sides, bound, origins, grouped, ordered: sel.clauses.ORDER !== undefined, rows };
+    const rows = `${p.text(0, main)} SELECT ${[...items, ...relations.flatMap((o) => o.rowids)].join(", ")} ${from}`;
+    return { tables, preserved: sealed ? only.preserved : preserved, selecting: sealed ? only.preserved : selecting, nullable, full: sides, apart, edges, origins, types,
+      grouped, sealed, groupKeys, ordered: sel.clauses.ORDER !== undefined,
+      distinct, flat: main === 0 && !distinct && relations.every((o) => o.plain || (o.leaves.length === 1 && o.leaves[0].table)), rows };
   }
 
-  // Relation item du FROM d'une vue (joinView) : { table (de base), name, text (écriture), cols
-  // ([{ key, col }], col : colonne de base, null pour une expression), rowid, source (requête d'une vue
-  // ou d'une sous-requête, null pour une table), checks (requêtes des vues WITH CHECK OPTION
-  // traversées), readOnly, grouped, ordered (triée : Oracle n'en modifie plus aucune colonne) }.
-  // null pour une vue ou une sous-requête de plusieurs tables, ou que joinView ne lit pas.
-  viewRelation(p, item, rank) {
+  // Types des colonnes d'une opération ensembliste, relevés sous Oracle : un nombre ne garde que la
+  // précision commune à toutes les branches, un texte prend la plus grande taille (CHAR si toutes
+  // ont le même). null si une branche n'est pas lue.
+  unionTypes(p, main, keys, ctes) {
+    const cuts = [main];
+    for (let m = main, depth = 0; m < p.t.length; m++) {
+      if (p.isOp(m, "(")) depth++;
+      else if (p.isOp(m, ")")) depth--;
+      else if (depth === 0 && p.isWord(m, "UNION", "INTERSECT", "MINUS", "EXCEPT")) cuts.push(p.isWord(m + 1, "ALL") ? m + 2 : m + 1);
+    }
+    const ends = cuts.slice(1).map((m) => (p.isWord(m - 1, "ALL") ? m - 2 : m - 1));
+    const branches = cuts.map((a, i) => this.readView(p.text(a, ends[i] ?? p.t.length), keys, ctes)?.types);
+    if (branches.some((b) => b?.length !== branches[0]?.length || !b)) return null;
+    return branches[0].map((first, i) => {
+      const cols = branches.map((b) => b[i]?.col);
+      const text = (c) => /CHAR/.test(c.type);
+      if (!first || cols.some((c) => !c || text(c) !== text(first.col))) return first;
+      const same = cols.every((c) => c.type === first.col.type && c.size === first.col.size && c.precision === first.col.precision && c.scale === first.col.scale);
+      if (same) return { col: first.col, notNull: false };
+      if (first.col.type === "NUMBER") return { col: { ...first.col, precision: null, scale: null }, notNull: false };
+      if (first.col.size === null || cols.some((c) => c.size === null)) return first;
+      return { col: { ...first.col, type: "VARCHAR2", size: Math.max(...cols.map((c) => c.size)) }, notNull: false };
+    });
+  }
+
+  // Requêtes WITH d'une vue, lues dans ctes (nom → { body, keys, ctes } : chacune voit les
+  // précédentes) ; rang du SELECT principal, null si la forme n'est pas lue.
+  withQueries(p, ctes) {
+    let k = 1;
+    for (;;) {
+      if (!["id", "qid"].includes(p.t[k]?.[0])) return null;
+      const name = unquote(p.t[k++][1]).toUpperCase();
+      let keys = null;
+      if (p.isOp(k, "(")) {
+        const close = p.matchParen(k, p.t.length);
+        if (close === null) return null;
+        keys = p.splitTop(k + 1, close).map(([a]) => unquote(p.t[a][1]).toUpperCase());
+        k = close + 1;
+      }
+      const close = p.isWord(k, "AS") && p.isOp(k + 1, "(") ? p.matchParen(k + 1, p.t.length) : null;
+      if (close === null) return null;
+      const seen = new Map(ctes);
+      ctes.set(name, { body: p.text(k + 2, close), keys, ctes: seen });
+      k = close + 1;
+      if (!p.isOp(k, ",")) return k;
+      k++;
+    }
+  }
+
+  // Feuilles préservées par la clé : d'elles, on atteint toutes les autres par des égalités sur
+  // toutes les colonnes d'une clé.
+  preservedBy(tables, edges, nullable, apart) {
+    const keysOf = (leaf) => (leaf.table ? (leaf.table.cons ?? []).filter((c) => c.type === "P" || c.type === "U").map((c) => c.cols)
+      : leaf.keys ? [leaf.keys] : []);
+    const joined = (j, col, seen) => edges.some(([a, x, b, y]) => (a === j && x === col && seen.has(b)) || (b === j && y === col && seen.has(a)));
+    const reaches = (i) => {
+      const seen = new Set([i]);
+      for (let more = true; more;) {
+        more = false;
+        tables.forEach((leaf, j) => {
+          if (seen.has(j) || apart.has(j) || !keysOf(leaf).some((cols) => cols.every((col) => joined(j, col, seen)))) return;
+          seen.add(j);
+          more = true;
+        });
+      }
+      return seen.size === tables.length;
+    };
+    return tables.map((_, i) => i).filter((i) => !nullable.has(i) && reaches(i));
+  }
+
+  // Relation item du FROM d'une vue (readView) : { name, text (écriture), plain (table), leaves
+  // (ses feuilles : { table de base, checks (vues WITH CHECK OPTION traversées), fixed (colonnes de
+  // jointure d'une telle vue), blocked (lue par une telle vue de jointure), readOnly, why }, table
+  // null et keys pour une feuille opaque, dont Oracle ne modifie aucune colonne : triée,
+  // dédoublonnée, agrégée, regroupée dans une jointure…), cols ([{ key, leaf (rang dans leaves,
+  // null pour une expression), col (colonne de base), base (son nom, pour les égalités), info (voir types) }]),
+  // rowids, source (requête d'une vue ou d'une sous-requête, null si laissée telle quelle) }, et les
+  // nullable, full, apart, edges, preserved, grouped, sealed de sa requête. null si elle n'est pas lue.
+  viewRelation(p, item, rank, ctes) {
     const open = item.open !== null && item.open !== undefined;
     const label = item.alias ?? item.table;
     const name = label === null ? `ORA__S${rank}` : unquote(p.t[label][1]).toUpperCase();
     const text = label === null ? name : p.t[label][1];
-    if (!open) {
-      const table = find(this.tables, unquote(p.t[item.table][1]));
-      if (table) {
-        return { table, name, text, cols: table.cols.map((col) => ({ key: col.key, col })), rowid: `${text}.rowid`,
-          source: null, checks: [], readOnly: false, grouped: false, ordered: false };
-      }
+    const written = open ? null : unquote(p.t[item.table][1]);
+    const none = { nullable: [], full: [], apart: [], edges: [], preserved: [0], grouped: false, sealed: false, groupKeys: null };
+    const cte = open || item.schema !== null ? undefined : ctes.get(written.toUpperCase());
+    const table = open || cte ? null : find(this.tables, written);
+    if (table) {
+      return { ...none, name, text, plain: true, leaves: [{ table, checks: [], fixed: [], blocked: false, readOnly: false }],
+        cols: table.cols.map((col) => ({ key: col.key, leaf: 0, col, base: col.key, info: { col, notNull: this.notNull(table, col.key) } })), rowids: [`${text}.rowid`], source: null };
     }
-    const view = open ? null : find(this.views, unquote(p.t[item.table][1]));
-    if (!open && !view) return null;
-    const body = open ? p.text(item.open + 1, item.after - 1) : view.text;
-    const keys = open ? this.itemNames(body) : view.cols.map((c) => c.key);
-    const inner = this.joinView(body, keys);
-    if (!inner || !keys || inner.tables.length !== 1 || inner.origins.length !== keys.length) return null;
-    const [base] = inner.tables;
-    const ordered = inner.ordered || base.ordered;
-    const cte = `ora__w${rank} (${keys.map(quote).join(", ")}, ora__rid) AS (${inner.rows})`;
+    const view = open || cte ? null : find(this.views, written);
+    if (!open && !view && !cte) return null;
+    const body = open ? p.text(item.open + 1, item.after - 1) : cte ? cte.body : view.text;
+    const visible = open ? ctes : cte ? cte.ctes : new Map();
+    const keys = view ? view.cols.map((c) => c.key) : cte?.keys ?? this.itemNames(body, visible);
+    if (!keys) return null;
+    const inner = this.readView(body, keys, visible);
+    if (!inner || inner.distinct) return null;
+    const info = (i) => (view ? { col: view.cols[i], notNull: view.cols[i].notNull } : inner.types?.[i] ?? null);
+    // Une relation triée, fermée, ou regroupée dans une jointure (ses clés : celles du regroupement).
+    const many = p.reading().selectOf(item.start)?.from.length !== 1;
+    const regrouped = !inner.closed && (inner.grouped || inner.sealed);
+    if (inner.closed || inner.ordered || (regrouped && many)) {
+      const why = inner.closed ? "qui ne désigne pas les lignes d'une table (agrégat, DISTINCT, opération ensembliste, FETCH…)"
+        : inner.ordered ? "triée (ORDER BY)" : "regroupée (GROUP BY)";
+      const groupKeys = !inner.closed && !inner.ordered ? inner.groupKeys?.map((i) => keys[i]) ?? null : null;
+      return { ...none, name, text, plain: false, leaves: [{ table: null, keys: groupKeys, why, checks: [], fixed: [], blocked: false,
+        readOnly: Boolean(view?.readOnly) || Boolean(inner.tables?.some((o) => o.readOnly)) }],
+      cols: keys.map((k, i) => ({ key: k, leaf: 0, col: null, base: k, info: info(i) })), rowids: ["NULL"], source: null };
+    }
+    if (inner.origins.length !== keys.length) return null;
+    const rowids = inner.tables.map((_, j) => `ora__rid${j}`);
+    const size = keys.length + rowids.length;
+    const joined = (j) => inner.edges.flatMap(([a, x, b, y]) => [...(a === j ? [x] : []), ...(b === j ? [y] : [])]);
+    const leaves = inner.tables.map((leaf, j) => ({
+      ...leaf,
+      checks: [...leaf.checks, ...(view?.check ? [{ view, rows: inner.rows, width: keys.length + j, size }] : [])],
+      fixed: [...leaf.fixed, ...(view?.check ? joined(j) : [])],
+      blocked: leaf.blocked || Boolean(view?.check && inner.tables.length > 1),
+      readOnly: leaf.readOnly || Boolean(view?.readOnly),
+    }));
     return {
-      table: base.table, name, text, rowid: `${text}.ora__rid`, source: `WITH ${cte} SELECT * FROM ora__w${rank}`,
-      cols: keys.map((k, i) => ({ key: k, col: ordered ? null : inner.origins[i]?.[1] ?? null })),
-      checks: [...base.checks, ...(view?.check ? [{ view, rows: inner.rows, width: keys.length }] : [])],
-      readOnly: base.readOnly || Boolean(view?.readOnly), grouped: inner.grouped || base.grouped, ordered,
+      name, text, plain: false, leaves, source: `WITH ora__w${rank} (${[...keys.map(quote), ...rowids].join(", ")}) AS (${inner.rows}) SELECT * FROM ora__w${rank}`,
+      cols: keys.map((k, i) => {
+        const [leaf, col, base] = inner.origins[i] ?? [null, null, k];
+        return { key: k, leaf, col, base, info: info(i) };
+      }),
+      rowids: rowids.map((r) => `${text}.${r}`), nullable: [...inner.nullable], full: [...inner.full], apart: [...inner.apart], edges: inner.edges,
+      preserved: inner.preserved, grouped: inner.grouped, sealed: inner.sealed, groupKeys: inner.groupKeys?.map((i) => keys[i]) ?? null,
     };
   }
 
   // Noms (en majuscules) des colonnes d'une sous-requête du FROM ; null si l'un manque.
-  itemNames(text) {
+  itemNames(text, ctes) {
     const p = new Parser(text);
-    const sel = p.isWord(0, "SELECT") ? p.selectAt(0) : null;
+    const main = p.isWord(0, "WITH") ? this.withQueries(p, ctes = new Map(ctes)) : 0;
+    const sel = main !== null && p.isWord(main, "SELECT") ? p.selectAt(main) : null;
     if (!sel) return null;
+    const columns = (item) => {
+      if (item.table === null) return this.itemNames(p.text(item.open + 1, item.after - 1), ctes);
+      const name = unquote(p.t[item.table][1]);
+      const cte = item.schema === null ? ctes.get(name.toUpperCase()) : undefined;
+      if (cte) return cte.keys ?? this.itemNames(cte.body, cte.ctes);
+      return (find(this.tables, name) ?? find(this.views, name))?.cols.map((c) => c.key) ?? null;
+    };
     const out = [];
     for (const [a, b, alias] of sel.items) {
       if (p.isOp(b - 1, "*")) {
-        const [item] = sel.from;
-        const table = sel.from.length === 1 && item.table !== null
-          ? find(this.tables, unquote(p.t[item.table][1])) ?? find(this.views, unquote(p.t[item.table][1])) : null;
-        if (!table) return null;
-        out.push(...table.cols.map((c) => c.key));
+        const shared = joinStarColumns(p.src, this.catalogColumns());
+        if (shared && (b - a > 1 || sel.items.length > 1)) return null;
+        const names = shared ? shared.map((c) => c.name.toUpperCase())
+          : sel.from.filter((item) => b - a === 1 || unquote(p.t[item.alias ?? item.table]?.[1] ?? "").toUpperCase() === unquote(p.t[a][1]).toUpperCase())
+            .map(columns);
+        if (names.includes(null)) return null;
+        out.push(...names.flat());
       } else if (alias) out.push(unquote(alias).toUpperCase());
       else if (["id", "qid"].includes(p.t[b - 1][0])) out.push(unquote(p.t[b - 1][1]).toUpperCase());
       else return null;
     }
-    return out;
+    return new Set(out).size === out.length ? out : null;
   }
 
   // SELECT DISTINCT d'une seule table qui garde sa clé primaire : une ligne de la vue est une
   // ligne de la table, la vue reste modifiable (Oracle 23ai).
-  distinctKept(p, sel) {
-    if (sel.from.length !== 1 || sel.from[0].table === null) return false;
+  distinctKept(p, sel, ctes) {
+    if (sel.from.length !== 1 || sel.from[0].table === null || ctes.has(unquote(p.t[sel.from[0].table][1]).toUpperCase())) return false;
     const table = find(this.tables, unquote(p.t[sel.from[0].table][1]));
     const pk = table?.cons.find((c) => c.type === "P");
     if (!pk) return false;
@@ -3031,60 +3222,69 @@ export class Session {
   // Erreur d'Oracle pour un INSERT, un UPDATE ou un DELETE qui vise les colonnes cols (rangs) d'une
   // vue de jointure, null s'il l'accepte. Oracle 23ai : l'UPDATE d'une table non préservée par la
   // clé n'est vérifié qu'à l'exécution (ORA-30926).
-  joinMessage(view, join, verb, cols) {
-    const name = (i) => join.tables[i].table.key;
-    const tables = join.preserved.map(name).join(", ") || "aucune";
-    const sealed = join.tables.find((o) => o.ordered || o.grouped);
-    const why = sealed && `la vue lit une vue ou une sous-requête ${sealed.ordered ? "triée (ORDER BY)" : "regroupée (GROUP BY)"}, ` +
-      `dont Oracle ne modifie pas les colonnes : modifiez ${sealed.table.key} elle-même.`;
+  joinMessage(view, join, verb, cols, selecting = false) {
+    const name = (i) => (join.tables[i].table ? join.tables[i].table.key : "la relation");
+    const preserved = selecting ? join.selecting : join.preserved;
+    const writable = preserved.filter((i) => join.tables[i].table);
+    const tables = writable.map(name).join(", ") || "aucune";
+    const virtual = (why) => `ORA-01733: virtual column not allowed here - ${why}`;
+    const readOnly = "ORA-42399: cannot perform a DML operation on a read-only view";
+    const closed = (leaf) => `la vue lit une vue ou une sous-requête ${leaf.why}, ` +
+      "dont Oracle ne modifie pas les colonnes : modifiez la table elle-même.";
+    const regrouped = "la vue lit une vue ou une sous-requête regroupée (GROUP BY), dont Oracle ne modifie pas les colonnes : " +
+      "modifiez la table elle-même.";
     if (verb !== "INSERT" && join.grouped) {
       return "ORA-01732: data manipulation operation not legal on this view - une ligne de cette vue (GROUP BY) " +
         "regroupe plusieurs lignes : modifiez la table elle-même.";
     }
     if (verb === "DELETE") {
-      if (!join.preserved.length && sealed) return `ORA-01752: cannot delete from view without exactly one key-preserved table - ${why}`;
-      return join.preserved.length ? null : "ORA-01752: cannot delete from view without exactly one key-preserved table - " +
-        "aucune table de la jointure n'y est préservée par sa clé (chaque autre table doit y être jointe " +
-        "sur toute sa clé primaire) : supprimez dans la table elle-même.";
+      if (writable.length && !join.sealed) return join.tables[writable[0]].readOnly ? readOnly : null;
+      const leaf = join.tables.find((o) => o.why);
+      return "ORA-01752: cannot delete from view without exactly one key-preserved table - " +
+        (join.sealed ? regrouped : leaf ? closed(leaf) : "aucune table de la jointure n'y est préservée par sa clé (chaque autre table doit y être jointe " +
+        "sur toute sa clé primaire) : supprimez dans la table elle-même.");
     }
-    const virtual = cols.find((i) => join.origins[i] === null);
-    if (virtual === undefined && verb === "UPDATE" && join.tables[join.origins[cols[0]][0]].grouped) {
-      return `ORA-01733: virtual column not allowed here - ${why}`;
-    }
-    if (virtual !== undefined) {
-      if (sealed?.ordered) return `ORA-01733: virtual column not allowed here - ${why}`;
-      return `ORA-01733: virtual column not allowed here - ${view.cols[virtual].key} est calculée par la vue : ` +
-        "elle ne correspond à aucune colonne d'une table.";
-    }
-    const used = [...new Set(cols.map((i) => join.origins[i][0]))];
+    if (verb === "UPDATE" && join.sealed) return virtual(regrouped);
+    const used = [...new Set(cols.map((i) => join.origins[i]?.[0] ?? null))];
     if ((verb === "INSERT" || used.length > 1) && used.some((i) => join.full.has(i))) {
-      return "ORA-01733: virtual column not allowed here - une vue FULL JOIN ne se modifie pas ainsi : modifiez la table elle-même.";
+      return virtual("une vue FULL JOIN ne se modifie pas ainsi : modifiez la table elle-même.");
     }
-    if (verb === "INSERT" && view.check && join.tables.length > 1 && join.preserved.includes(used[0])) {
-      return "ORA-01733: virtual column not allowed here - une vue de jointure WITH CHECK OPTION " +
-        `n'accepte pas d'INSERT : insérez dans ${name(used[0])} elle-même.`;
-    }
-    if (used.length > 1 && !(verb === "INSERT" && !join.preserved.includes(used[0]))) {
-      return "ORA-01776: cannot modify more than one base table through a join view - les colonnes " +
-        `visées viennent de ${used.map(name).join(" et ")} : une instruction ne modifie qu'une table de la jointure.`;
-    }
-    const [target] = used;
-    if (verb === "UPDATE") {
-      if (join.nullable.has(target)) {
-        return `ORA-01763: update or delete involves outer joined table - ${name(target)} est du côté complété de NULL ` +
+    let target = null;
+    for (const i of cols) {                        // dans l'ordre écrit, comme Oracle
+      if (!join.origins[i]) {
+        return virtual(`${view.cols[i].key} est calculée par la vue : elle ne correspond à aucune colonne d'une table.`);
+      }
+      const [rank, col] = join.origins[i];
+      const leaf = join.tables[rank];
+      if (target !== null && rank !== target) {
+        return "ORA-01776: cannot modify more than one base table through a join view - les colonnes " +
+          `visées viennent de ${[target, rank].map(name).join(" et ")} : une instruction ne modifie qu'une table de la jointure.`;
+      }
+      if (target !== null) continue;
+      target = rank;
+      if (verb === "INSERT" && join.tables.length > 1 && !preserved.includes(rank)) {
+        return "ORA-01779: cannot modify a column which maps to a non key-preserved table - une ligne de " +
+          `${name(rank)} peut apparaître plusieurs fois dans la vue (l'autre table n'est pas jointe sur toute ` +
+          `sa clé primaire) ; tables préservées par la clé : ${tables}. Insérez dans ${leaf.table ? name(rank) : "la table"} elle-même.`;
+      }
+      if (!col && !(verb === "UPDATE" && join.nullable.has(rank) && !join.full.has(rank))) return virtual(closed(leaf));
+      if (verb === "UPDATE" && join.nullable.has(rank) && !join.apart.get(rank)) {
+        return `ORA-01763: update or delete involves outer joined table - ${name(rank)} est du côté complété de NULL ` +
           "de la jointure externe : modifiez la table elle-même.";
       }
-      const bound = view.check && cols.find((i) => join.bound[target].has(join.origins[i][1].key));
-      return bound === false || bound === undefined ? null : "ORA-01733: virtual column not allowed here - " +
-        `${view.cols[bound].key} sert à la jointure d'une vue WITH CHECK OPTION : elle ne s'y modifie pas.`;
+      if (leaf.readOnly) return readOnly;
+      if (verb === "INSERT" && (leaf.blocked || (view.check && join.tables.length > 1))) {
+        return virtual(`une vue de jointure WITH CHECK OPTION n'accepte pas d'INSERT : insérez dans ${name(rank)} elle-même.`);
+      }
     }
-    if (join.tables.length === 1) return null;
-    if (!join.preserved.includes(target)) {
-      return "ORA-01779: cannot modify a column which maps to a non key-preserved table - une ligne de " +
-        `${name(target)} peut apparaître plusieurs fois dans la vue (l'autre table n'est pas jointe sur toute ` +
-        `sa clé primaire) ; tables préservées par la clé : ${tables}. Insérez dans ${name(target)} elle-même.`;
+    if (verb === "INSERT") return null;
+    if (join.full.has(target) && join.apart.get(target)) {
+      return virtual("une vue FULL JOIN ne se modifie pas ainsi : modifiez la table elle-même.");
     }
-    return null;
+    const linked = (key) => join.tables[target].fixed.includes(key) ||
+      (view.check && join.edges.some(([a, x, b, y]) => (a === target && x === key) || (b === target && y === key)));
+    const bound = cols.find((i) => linked(join.origins[i][1].key));
+    return bound === undefined ? null : virtual(`${view.cols[bound].key} sert à la jointure d'une vue WITH CHECK OPTION : elle ne s'y modifie pas.`);
   }
 
   // Requête que DISTINCT ou une opération ensembliste rend non modifiable (ORA-01732, même en
