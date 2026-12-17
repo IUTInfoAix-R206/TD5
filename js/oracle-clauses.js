@@ -173,7 +173,7 @@ const LIMIT_HINT = "Oracle n'a pas de LIMIT (MySQL, PostgreSQL, SQLite) : pour g
 
 // SELECT [DISTINCT] TOP n … (SQL Server) : ORA-00923. … LIMIT n (ou ALL) : ORA-03049 sur LIMIT ;
 // juste après une table du FROM, Oracle lit LIMIT comme son alias et refuse le nombre
-// (ORA-03047) ; entre parenthèses, il attend la « ) » (ORA-00907). Après START WITH et
+// (ORA-03047), et de même comme une colonne après WHERE, ORDER BY… ; entre parenthèses, il attend la « ) » (ORA-00907). Après START WITH et
 // CONNECT BY (sans ORDER BY ensuite), Oracle cite le premier mot de ces clauses (« '...START' »).
 function limitClause(r, reading, sel) {
   const t = r.t;
@@ -192,6 +192,11 @@ function limitClause(r, reading, sel) {
     const what = num ? `ORA-03047: number '${t[k + 1][1]}'` : "ORA-03048: SQL reserved word '('";
     return `${what} is not syntactically valid following '${r.before(k + 1)}' - ` +
       `Oracle lit LIMIT comme un alias de la table. ${LIMIT_HINT}`;
+  }
+  // WHERE LIMIT 1, ORDER BY LIMIT 1 : une expression est attendue, Oracle lit LIMIT comme une colonne.
+  if (num && r.isWord(k - 1, "WHERE", "AND", "OR", "NOT", "HAVING", "BY", "ON")) {
+    return `ORA-03047: number '${t[k + 1][1]}' is not syntactically valid following '${r.before(k + 1)}' - ` +
+      `Oracle lit LIMIT comme une colonne. ${LIMIT_HINT}`;
   }
   const c = sel.clauses;
   let cited = r.before(k);
