@@ -7,6 +7,8 @@
 // T3 USING (c)), il ne la trouve plus : ORA-00904 "T1"."C". La jointure la plus extérieure qui
 // fusionne la colonne décide. SQLite, lui, accepte ces colonnes qualifiées.
 //   checkJoins (contrôle strict, appelé par checkOracle ; schéma requis pour NATURAL).
+// USING (c) : c absente d'un côté → ORA-00904 "T2"."C" ; deux fois à gauche → ORA-00918.
+// Ordre des colonnes de * : Headers.joinColumns (oracle-compat.js).
 // Tests : scripts/test-oracle-joins.mjs ; sous Oracle, sonde « USING et NATURAL ».
 import { rewriteNestedJoins } from "./oracle-types.js";
 
@@ -16,11 +18,29 @@ function nameAt(r, k) {
   return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
 }
 
+// Refus d'Oracle pour la colonne c de USING : [message] ou []. Côté droit d'abord, comme Oracle ;
+// une colonne présente trois fois ou plus à gauche est acceptée (relevé sous Oracle 23ai).
+function usingError(c, chain, left, right, own, columns) {
+  const has = (cols) => cols.some((x) => x.toUpperCase() === c.toUpperCase());
+  const absent = (who, shown) => [`ORA-00904: ${who}"${c}": invalid identifier - USING (${c}) demande une colonne ${c} ` +
+    `des deux côtés de la jointure, et ${shown} n'en a pas : si les colonnes ont des noms différents, écrivez ` +
+    "JOIN … ON a.col1 = b.col2."];
+  if (!has(own)) return absent(`"${right.name}".`, right.name);
+  if (!has(left)) return chain.length === 1 ? absent(`"${chain[0].name}".`, chain[0].name) : absent("", "la partie gauche");
+  if (left.filter((x) => x === c).length !== 2) return [];
+  const owners = chain.filter((rel) => columns(rel.table).includes(c));
+  const where = owners.length === 2 ? ` - appears in ${owners[0].table} and ${owners[1].table}` : "";
+  return [`ORA-00918: ${c}: column ambiguously specified${where} - la partie gauche de la jointure a déjà deux colonnes ` +
+    `${c}, USING (${c}) ne sait pas laquelle prendre : écrivez JOIN ${right.name} ON … avec la table voulue devant ${c}, ` +
+    "ou reliez aussi les premières tables par USING."];
+}
+
 // Jointures USING ou NATURAL d'une requête : { using, merged (noms), left (relations de
 // l'opérande gauche), right (relation de droite), from (début de la jointure) }. Une relation
 // est { name (alias, sinon nom de table), table (nom de table ou null), item }. Colonnes d'une
-// jointure NATURAL inconnues (table hors schéma, table dérivée) : jointure ignorée.
-function joinsOf(r, sel, columns) {
+// jointure NATURAL inconnues (table hors schéma, table dérivée) : jointure ignorée. errors reçoit
+// le refus d'un USING dont une colonne manque d'un côté (ORA-00904) ou est double à gauche (ORA-00918).
+function joinsOf(r, sel, columns, errors) {
   const out = [];
   let chain = [], left = null;   // left : colonnes de l'opérande gauche (une fusionnée compte une fois), null si inconnues
   const count = (cols, c) => cols.filter((x) => x === c).length;
@@ -39,6 +59,7 @@ function joinsOf(r, sel, columns) {
     if (r.isWord(after, "USING") && r.isOp(after + 1, "(")) {
       merged = [];
       for (let m = after + 2; m < r.t.length && !r.isOp(m, ")"); m++) if (["id", "qid"].includes(r.t[m][0])) merged.push(nameAt(r, m));
+      if (left && own) for (const c of merged) errors.push(...usingError(c, chain, left, rel, own, columns));
       // Colonne présente deux fois à gauche : USING est ambigu (ORA-00918), jointure ignorée ici.
       if (left && merged.some((c) => count(left, c) > 1)) merged = null;
     } else if (natural && left && own) {
@@ -109,7 +130,8 @@ export function checkJoins(r, schema) {
   const columns = (table) => (ctes.has(table) ? null : tables[table] ?? null);
   const t = r.t;
   for (const sel of reading.selects) {
-    const joins = joinsOf(r, sel, columns);
+    const errors = [];
+    const joins = joinsOf(r, sel, columns, errors);
     // Jointures entre parenthèses du FROM : mêmes règles, relations du groupe.
     const groups = [], ons = [...sel.ons];
     for (const item of sel.from) {
@@ -118,7 +140,8 @@ export function checkJoins(r, schema) {
       const g = close >= 0 ? groupItems(r, item.open, close) : null;
       if (g) { groups.push(...g.groups, g.items); ons.push(...g.ons); }
     }
-    for (const from of groups) joins.push(...joinsOf(r, { from }, columns));
+    for (const from of groups) joins.push(...joinsOf(r, { from }, columns, errors));
+    if (errors.length) return errors[0];
     if (!joins.length) continue;
     const names = new Set([...sel.from, ...groups.flat()].map((i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null)));
     for (let m = 0; m < t.length - 2; m++) {

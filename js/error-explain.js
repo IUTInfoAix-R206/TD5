@@ -807,6 +807,10 @@ function explain(sql, message, schema) {
   let m;
   if ((m = /ambiguous column name: (\S+)/i.exec(message))) return ambiguous(q, db(), m[1], sql);
   if ((m = /no such column: (\S+)/i.exec(message))) return noColumn(q, db(), m[1], sql);
+  if ((m = /cannot join using column (.+?) - column not present/i.exec(message))) {
+    return `ORA-00904: "${up(m[1])}": invalid identifier - USING (${m[1]}) demande une colonne ${m[1]} des deux côtés de la ` +
+      "jointure : si les colonnes ont des noms différents, écrivez JOIN … ON a.col1 = b.col2.";
+  }
   if ((m = /has no column named (\S+)/i.exec(message))) return noColumn(q, db(), m[1], sql);
   if ((m = /no such table: (\S+)/i.exec(message))) return noTable(db(), m[1]);
   if ((m = /misuse of aggregate(?: function)?:? (\w+)\(\)/i.exec(message))) return misusedAggregate(q, m[1]);

@@ -15,7 +15,7 @@
 // la base dont elle est la copie (registerOracleFunctions suffit alors).
 
 import {
-  checkOracle, translateOracle, oracleHeaders, sqliteColumns, scalarMessage, untranslatedHierarchy,
+  checkOracle, translateOracle, expandJoinStars, oracleHeaders, sqliteColumns, scalarMessage, untranslatedHierarchy,
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
@@ -55,11 +55,13 @@ export function runOracle(db, statement, {
     // après la traduction, qui a déjà traité les heures (ORA_HOUR_TEXT) et '' (NULL).
     // Valeurs CHAR comparées complétées par des blancs (rewriteBlankPadded) : littéraux, et colonnes
     // CHAR de la session (chars : Map(relation → Map(colonne → CHAR ?))).
-    translated = rewriteBlankPadded(rewriteDateOperands(rewriteTextLiterals(translateOracle(prepared),
+    // * d'une jointure USING ou NATURAL : colonnes dans l'ordre d'Oracle (expandJoinStars).
+    const columnsOf = columns ?? sqliteColumns(db);
+    translated = rewriteBlankPadded(rewriteDateOperands(rewriteTextLiterals(translateOracle(expandJoinStars(prepared, columnsOf)),
       numericColumns(schema())), schema()), chars ? chars() : null);
     const last = executeAll(db, translated, map, spent);
     if (!last) return { cols: [], rows: [], empty: true, translated };
-    return { cols: oracleHeaders(statement, last.cols, columns ?? sqliteColumns(db)), rows: last.rows, translated };
+    return { cols: oracleHeaders(statement, last.cols, columnsOf), rows: last.rows, translated };
   } catch (e) {
     if (e.interrupted) return { error: e.message, interrupted: true };
     const message = scalarMessage(String(e.message ?? e), statement);

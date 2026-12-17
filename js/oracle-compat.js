@@ -2979,6 +2979,131 @@ class Headers extends Checker {
     return out;
   }
 
+  // Colonnes de * pour le FROM [a, b[, dans l'ordre d'Oracle : { cols: [{ name, expr, source,
+  // merged }], fused, aliases }, ou null si une relation n'est pas lue avec certitude. Chaque
+  // jointure donne d'abord ses colonnes fusionnées (ordre de USING, ou de la gauche pour NATURAL),
+  // puis le reste de la gauche, puis le reste de la droite ; fused : une jointure USING ou NATURAL
+  // a été lue. expr : expression qui rend la colonne ; source : relation (alias, sinon nom) dont
+  // elle a le type, la droite pour une colonne fusionnée, la gauche après LEFT JOIN ;
+  // full : l'autre relation d'une colonne fusionnée par FULL JOIN. aliases :
+  // [[« ) » d'une table dérivée sans alias, alias interne qu'elle doit recevoir]].
+  joinColumns([a, b]) {
+    const isName = (m) => m < b && ["id", "qid"].includes(this.t[m][0]) &&
+      !this.isWord(m, "ON", "USING", "NATURAL", "LATERAL", "AS", ...JOIN_WORDS);
+    let fused = false;
+    const aliases = [];
+    // Relation, table dérivée ou jointure entre parenthèses en m : { cols, next }.
+    const operand = (m) => {
+      let names, qualifier = null, next;
+      if (this.isOp(m, "(")) {
+        const close = this.matchParen(m, b);
+        if (close === null) return null;
+        next = close + 1;
+        if (!this.isWord(m + 1, "SELECT", "WITH")) {
+          const group = this.joinColumns([m + 1, close]);
+          if (!group || isName(next)) return null;
+          fused ||= group.fused;
+          aliases.push(...group.aliases);
+          return { cols: group.cols, next };
+        }
+        names = this.query(m + 1);
+      } else if (isName(m)) {
+        while (this.isOp(m + 1, ".") && isName(m + 2)) m += 2;
+        const name = unquoteId(this.t[m][1]);
+        const cte = this.ctes.get(name);
+        names = cte ? cte() : this.columnsOf?.(name) ?? null;
+        qualifier = this.t[m][1];
+        next = m + 1;
+      } else return null;
+      if (isName(next)) qualifier = this.t[next++][1];
+      else if (qualifier === null) aliases.push([next - 1, qualifier = `"ora_d${m}"`]);
+      if (!names || new Set(names).size !== names.length || names.some((n) => n.includes('"'))) return null;
+      const cols = names.map((name) => ({
+        name, expr: `${qualifier}."${name}"`, source: unquoteId(qualifier), merged: false,
+      }));
+      return { cols, next };
+    };
+    const out = [];
+    let m = a;
+    while (m < b) {
+      const first = operand(m);
+      if (!first) return null;
+      let left = first.cols;
+      m = first.next;
+      while (m < b && !this.isOp(m, ",")) {
+        const from = m;
+        while (m < b && this.isWord(m, "NATURAL", ...JOIN_WORDS)) m++;
+        if (m === from || !this.isWord(m - 1, "JOIN")) return null;
+        // Mots de cette jointure, pas ceux d'une jointure entre parenthèses de son opérande.
+        const words = this.t.slice(from, m).map(([, text]) => text.toUpperCase());
+        const has = (w) => words.includes(w);
+        const right = operand(m);
+        if (!right) return null;
+        m = right.next;
+        const count = (cols, name) => cols.filter((c) => c.name === name).length;
+        let common = [];
+        if (has("NATURAL")) {
+          fused = true;
+          common = [...new Set(left.map((c) => c.name))].filter((n) => count(right.cols, n));
+        } else if (this.isWord(m, "USING")) {
+          const close = this.isOp(m + 1, "(") ? this.matchParen(m + 1, b) : null;
+          if (close === null) return null;
+          fused = true;
+          common = this.splitTop(m + 2, close).map(([x, y]) => (y === x + 1 ? unquoteId(this.t[x][1]) : null));
+          m = close + 1;
+        } else if (this.isWord(m, "ON")) {
+          let depth = 0;
+          for (m++; m < b; m++) {
+            if (this.isOp(m, "(")) depth++;
+            else if (this.isOp(m, ")")) depth--;
+            else if (depth === 0 && (this.isOp(m, ",") || this.isWord(m, "NATURAL", ...JOIN_WORDS))) break;
+          }
+        } else if (!has("CROSS")) return null;
+        // Colonne commune absente ou en double : Oracle refuse ou SQLite joint autrement.
+        if (common.some((n) => count(left, n) !== 1 || count(right.cols, n) !== 1)) return null;
+        const merged = common.map((name) => {
+          const l = left.find((c) => c.name === name), r = right.cols.find((c) => c.name === name);
+          const expr = has("FULL") ? `COALESCE(${l.expr}, ${r.expr})` : has("RIGHT") ? r.expr : l.expr;
+          return { name, expr, source: (has("LEFT") ? l : r).source, merged: true, full: has("FULL") ? l.source : null };
+        });
+        const rest = (cols) => cols.filter((c) => !common.includes(c.name));
+        left = [...merged, ...rest(left), ...rest(right.cols)];
+      }
+      out.push(...left);
+      if (m < b) { m++; if (m >= b) return null; }
+    }
+    return { cols: out, fused, aliases };
+  }
+
+  // * d'un SELECT dont le FROM a une jointure USING ou NATURAL, écrit colonne par colonne dans
+  // l'ordre d'Oracle (SQLite laisse la colonne fusionnée à sa place dans la table de gauche).
+  // Une liste qui n'est pas sûre reste *.
+  expandStars() {
+    for (const cte of this.reading().ctes) {
+      if (this.isWord(cte.name - 1, "WITH")) this.queryStart(cte.name - 1);
+    }
+    const edits = [];
+    for (const { k } of this.reading().selects) {
+      const list = this.items(k);
+      if (!list?.from) continue;
+      const stars = list.items.filter(([s, e]) => e - s === 1 && this.isOp(s, "*"));
+      if (!stars.length) continue;
+      const found = this.joinColumns(list.from);
+      if (!found?.fused) continue;
+      const single = (c) => found.cols.filter((x) => x.name.toUpperCase() === c.name.toUpperCase()).length === 1;
+      // Fusionnée et seule de son nom : SQLite la lit sans qualificatif, comme Oracle.
+      const text = found.cols.map((c) => (c.merged ? `${single(c) ? `"${c.name}"` : c.expr} AS "${c.name}"` : c.expr)).join(", ");
+      for (const [s] of stars) edits.push([this.t[s][2], this.t[s][3], text]);
+      for (const [close, alias] of found.aliases) edits.push([this.t[close][3], this.t[close][3], ` ${alias}`]);
+    }
+    let out = "", at = 0;
+    for (const [from, to, text] of edits.sort((x, y) => x[0] - y[0])) {
+      out += this.src.slice(at, from) + text;
+      at = to;
+    }
+    return out + this.src.slice(at);
+  }
+
   // En-têtes du SELECT au jeton k, * développés d'après le FROM ; null si une source est inconnue.
   select(k) {
     const list = this.items(k);
@@ -2987,6 +3112,10 @@ class Headers extends Checker {
     const out = [];
     for (const item of list.items) {
       if (!this.isStar(item)) { out.push(this.header(...item)); continue; }
+      if (item[1] - item[0] === 1 && list.from) {
+        const joined = this.joinColumns(list.from);
+        if (joined?.fused) { out.push(...joined.cols.map((c) => c.name)); continue; }
+      }
       sources ??= list.from ? this.sources(list.from) : null;
       if (!sources) return null;
       let picked = sources;
@@ -3060,6 +3189,32 @@ export function oracleHeaders(sql, names, columnsOf = null) {
     return new Headers(sql, columnsOf).headers(names) ?? names.map(scalarHeader);
   } catch {
     return names.map(scalarHeader);
+  }
+}
+
+// Colonnes de * (Headers.joinColumns : [{ name, source, merged, full }]) de la requête sql quand son FROM
+// a une jointure USING ou NATURAL ; null sinon, ou si elles ne sont pas sûres.
+export function joinStarColumns(sql, columnsOf) {
+  if (!/\b(USING|NATURAL)\b/i.test(sql)) return null;
+  try {
+    const headers = new Headers(rewriteNestedJoins(sql), columnsOf);
+    const k = headers.queryStart(0);
+    const from = k === null ? null : headers.selectAt(k).region("FROM");
+    const found = from && headers.joinColumns(from);
+    return found?.fused ? found.cols : null;
+  } catch {
+    return null;
+  }
+}
+
+// SELECT * sur une jointure USING ou NATURAL, à appliquer avant translateOracle : voir
+// Headers.expandStars ; columnsOf comme pour oracleHeaders.
+export function expandJoinStars(sql, columnsOf) {
+  if (!/\b(USING|NATURAL)\b/i.test(sql) || !sql.includes("*")) return sql;
+  try {
+    return new Headers(rewriteNestedJoins(sql), columnsOf).expandStars();
+  } catch {
+    return sql;
   }
 }
 

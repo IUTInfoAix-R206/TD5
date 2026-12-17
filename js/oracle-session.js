@@ -32,7 +32,7 @@
 //   session.close();
 
 import {
-  Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle,
+  Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle, expandJoinStars, joinStarColumns,
   scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
 } from "./oracle-compat.js";
 import { runOracle } from "./oracle-run.js";
@@ -1576,7 +1576,8 @@ export class Session {
   // valeurs CHAR comparées comme Oracle.
   // schema (avec ses TYPES) : conversions implicites des dates aussi (rewriteDateOperands).
   translate(sql, table = null, schema = null) {
-    const translated = schema ? rewriteDateOperands(translateOracle(sql), schema) : translateOracle(sql);
+    const oracle = translateOracle(expandJoinStars(sql, this.catalogColumns()));
+    const translated = schema ? rewriteDateOperands(oracle, schema) : oracle;
     return rewriteBlankPadded(translated, this.charColumns(table ? [table] : undefined));
   }
 
@@ -2650,7 +2651,8 @@ export class Session {
     // Jointure lue par joinView : elle sait de quelle table vient la colonne commune de USING.
     const joined = simple ? null : this.joinView(p.text(a, b));
     const origins = joined?.origins.length === names.length
-      ? joined.origins.map((o) => o && [joined.tables[o[0]].table, o[1]]) : this.selectOrigins(p.sub(a, b), names.length);
+      ? joined.origins.map((o) => o && [joined.tables[o[0]].table, o[1]])
+      : this.selectOrigins(p.sub(a, b), names.length, joinStarColumns(p.text(a, b), this.catalogColumns()));
     const outer = this.outerTables(p.text(a, b));
     const dates = dateItems(query, schema);
     const cols = names.map((colName, i) => {
@@ -2895,8 +2897,9 @@ export class Session {
   }
 
   // [table, colonne] d'où vient chaque colonne d'un SELECT, null pour une expression :
-  // Oracle en reporte le type dans User_Tab_Columns.
-  selectOrigins(p, count) {
+  // Oracle en reporte le type dans User_Tab_Columns. joined : colonnes de * d'une jointure USING ou
+  // NATURAL (joinStarColumns), dont chacune dit de quelle relation elle a le type.
+  selectOrigins(p, count, joined = null) {
     const none = new Array(count).fill(null);
     const select = p.k;
     if (!p.accept("SELECT")) return none;
@@ -2927,10 +2930,31 @@ export class Session {
         }
       }
     }
+    // Colonne d'une jointure USING ou NATURAL. Fusionnée par FULL JOIN, elle est calculée (relevé
+    // sous Oracle) : un nombre perd sa précision, un texte est un VARCHAR2 de la plus grande
+    // taille, sauf deux CHAR de même taille.
+    const joinOrigin = ({ name, source, full }) => {
+      const columnOf = (relation) => {
+        const table = sources.find(([x]) => x === relation.toUpperCase())?.[1];
+        const col = table && find(table.cols, name);
+        return col ? [table, col] : null;
+      };
+      const origin = columnOf(source);
+      const other = origin && full ? columnOf(full) : null;
+      if (!other) return full ? null : origin;
+      const [table, col] = origin, left = other[1];
+      if (col.type === "NUMBER") return [table, { ...col, precision: null, scale: null }];
+      if (col.size === null || (col.type === left.type && col.size === left.size)) return origin;
+      return [table, { ...col, type: "VARCHAR2", size: Math.max(col.size, left.size ?? 0) }];
+    };
     // * et t.* : une origine par colonne de la table (de chaque table du FROM pour *).
     const expanded = [];
     for (const [a, b] of items) {
       if (b - a === 1 && p.isOp(a, "*")) {
+        if (joined) {
+          for (const c of joined) expanded.push(joinOrigin(c));
+          continue;
+        }
         for (const table of occurrences) for (const col of table.cols) expanded.push([table, col]);
       } else if (b - a === 3 && p.isOp(a + 1, ".") && p.isOp(a + 2, "*")) {
         const owner = sources.find(([name]) => name === unquote(p.t[a][1]).toUpperCase());
@@ -2941,7 +2965,9 @@ export class Session {
       }
     }
     if (expanded.length !== count) return none;
-    return expanded.map(([start, b]) => {
+    return expanded.map((item) => {
+      if (!item) return null;   // colonne de * dont la relation n'est pas une table de la session
+      const [start, b] = item;
       if (typeof start !== "number") return [start, b];   // colonne d'un * développé
       let a = start;
       let qualifier = null;
@@ -2952,6 +2978,9 @@ export class Session {
       const rest = b - a;
       if (rest === 1 || (rest === 2 && ["id", "qid"].includes(p.t[a + 1][0])) ||
           (rest === 3 && p.isWord(a + 1, "AS"))) {
+        // Colonne fusionnée : type de la relation qui la donne.
+        const merged = qualifier === null && joined?.find((c) => c.merged && c.name.toUpperCase() === unquote(p.t[a][1]).toUpperCase());
+        if (merged) return joinOrigin(merged);
         for (const [name, table] of sources) {
           const col = find(table.cols, unquote(p.t[a][1]));
           if (col && (qualifier === null || qualifier === name)) return [table, col];
