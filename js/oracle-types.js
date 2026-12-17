@@ -159,7 +159,7 @@ export function dateItems(sql, schema) {
 const TEXT_FIRST = ["ORA_SUBSTR", "LENGTH", "UPPER", "LOWER", "ORA_UPPER", "ORA_LOWER", "ORA_INSTR", "REPLACE",
   "ORA_LPAD", "ORA_RPAD", "ORA_INITCAP", "INITCAP", "ORA_TO_DATE"];
 const DATE_CALLS = ["ORA_SYSDATE", "ORA_TO_DATE", "ORA_ADD_MONTHS", "ORA_LAST_DAY", "NEXT_DAY", "ORA_NEXT_DAY", "ORA_CAST_DATE"];
-const DATE_OF_FIRST = ["ORA_TRUNC", "ORA_ROUND", "MIN", "MAX", "ORA_NVL", "COALESCE", "ORA_AS_DATE"];
+const DATE_OF_FIRST = ["ORA_TRUNC", "ORA_ROUND", "MIN", "MAX", "MEDIAN", "ORA_NVL", "COALESCE", "ORA_AS_DATE"];
 const DATE_ARG_FIRST = ["ORA_ADD_MONTHS", "ORA_LAST_DAY", "NEXT_DAY", "ORA_NEXT_DAY"];
 const ISO_DATE = /^'\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?'$/;
 export function rewriteDateOperands(sql, schema) {
@@ -321,6 +321,12 @@ export function rewriteTextLiterals(sql, numeric) {
       if (isText(r, k - 1) && !r.isOp(k - 2, ".")) {
         const right = columnStartingAt(r, k + 1);
         if (right) wrap(k - 1, right);
+      } else if (r.isOp(k - 1, ")")) {
+        // 'a' || 'b' = colonne : concaténation de textes constants à gauche.
+        let o = k - 2;
+        for (let depth = 1; o > 0 && depth; o--) depth += (r.isOp(o, ")") ? 1 : 0) - (r.isOp(o, "(") ? 1 : 0);
+        const right = constantText(r, o)?.end === k && !r.isOp(o - 1, "||", "+", "-", "*", "/") && columnStartingAt(r, k + 1);
+        if (right) wrap(o, right);
       }
     } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(")) {
       const left = columnEndingAt(r, k > 0 && r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
@@ -723,9 +729,11 @@ export function checkTypes(r, schema) {
   const t = r.t;
   const joins = joinChecks(r, reading);
   if (joins) return joins;
-  const { types, ctes, relation, owner } = resolver(r, reading, schema);
+  const { types, ctes, relation, owner, family: familyOf } = resolver(r, reading, schema);
   // Type d'une expression [a, b[ : { family, text } ou null (inconnu, ou NULL).
   const typeOf = (a, b) => {
+    // Unité d'un INTERVAL '2' DAY [TO SECOND], pas une colonne DAY.
+    if (a > 0 && (t[a - 1][0] === "str" || (r.isWord(a - 1, "TO") && r.isWord(a, "MONTH", "HOUR", "MINUTE", "SECOND")))) return null;
     if (b - a === 1) {
       const [kind, text] = t[a];
       if (kind === "num") return { family: "NUMBER", text };
@@ -741,7 +749,7 @@ export function checkTypes(r, schema) {
       return { family: "NUMBER", text: t.slice(a, b).map((x) => x[1]).join("").toUpperCase() };
     }
     // MIN(colonne), MAX(colonne) : type de la colonne ; SUM, AVG : nombre.
-    if (r.isWord(a, "MIN", "MAX", "SUM", "AVG") && r.isOp(a + 1, "(") && reading.match(a + 1) === b - 1) {
+    if (r.isWord(a, "MIN", "MAX", "SUM", "AVG", "MEDIAN") && r.isOp(a + 1, "(") && reading.match(a + 1) === b - 1) {
       const text = t.slice(a, b).map((x) => x[1]).join("").toUpperCase();
       if (r.isWord(a, "SUM", "AVG")) return { family: "NUMBER", text };
       const inner = typeOf(a + 2, b - 1);
@@ -762,7 +770,10 @@ export function checkTypes(r, schema) {
     const c = nameAt(r, col[1]);
     const rel = col[0] !== null ? relation(sel, nameAt(r, col[0])) : owner(sel, c);
     const family = rel && types[rel.table]?.[c];
-    return family ? { family, text: `"${rel.name}"."${c}"` } : null;
+    if (family) return { family, text: `"${rel.name}"."${c}"` };
+    // Colonne d'une table dérivée ou d'un WITH : famille de la colonne qu'elle projette.
+    const projected = rel ? null : familyOf(a, b);
+    return projected ? { family: projected, text: col[0] !== null ? `"${nameAt(r, col[0])}"."${c}"` : `"${c}"` } : null;
   };
   const clash = (x, y) => x && y && x.family !== y.family;
   const numDate = (x, y) => clash(x, y) && [x.family, y.family].includes("DATE") && [x.family, y.family].includes("NUMBER");
@@ -791,6 +802,8 @@ export function checkTypes(r, schema) {
   };
   const ends = (x, k) => x && (x[1] >= k || !(r.isOp(x[1], "+", "-", "*", "/", "||")));
 
+  const interval = intervalChecks(r, schema);
+  if (interval) return interval;
   for (let k = 1; k < t.length - 1; k++) {
     // a = (x, y) : ORA-01797
     if (t[k][0] === "op" && COMPARE.includes(t[k][1]) && r.isOp(k + 1, "(") && !r.isWord(k + 2, "SELECT", "WITH")) {
@@ -806,6 +819,18 @@ export function checkTypes(r, schema) {
       }
     }
     if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
+      // d > ANY (SELECT nombre …), d = ANY (1, 2) : chaque valeur comparée a le type de l'opérande.
+      if (r.isWord(k + 1, "ANY", "ALL", "SOME") && r.isOp(k + 2, "(")) {
+        const l = before(k);
+        const x = l && !(l[0] > 0 && r.isOp(l[0] - 1, "+", "-", "*", "/", "||")) ? typeOf(...l) : null;
+        const sub = r.isWord(k + 3, "SELECT") ? reading.selects.find((s) => s.k === k + 3) : null;
+        const values = sub ? (sub.items.length === 1 ? [sub.items[0]] : []) : r.isWord(k + 3, "SELECT", "WITH") ? [] : r.splitTop(k + 3, reading.match(k + 2));
+        for (const [s, e] of x ? values : []) {
+          const y = typeOf(s, e);
+          if (numDate(x, y)) return inconsistent(y, x.family) + HINT_DATE;
+        }
+        continue;
+      }
       const l = before(k), rr = after(k + 1);
       if (!l || !rr || (l[0] > 0 && r.isOp(l[0] - 1, "+", "-", "*", "/", "||")) || !ends(rr, t.length)) continue;
       const x = typeOf(...l), y = typeOf(...rr);
@@ -883,27 +908,19 @@ export function checkTypes(r, schema) {
     }
   }
 
-  // Opérations ensemblistes : branches voisines d'une même suite (même bloc).
-  for (const sel of reading.selects) {
-    // Branche entre parenthèses : (SELECT …) UNION (SELECT …).
-    // La « ( » ouvre une branche (début, autre « ( », opérateur ensembliste), pas une sous-requête
-    // (IN (SELECT …), = (SELECT …), EXISTS (SELECT …), FROM (SELECT …)).
-    const opener = sel.k - 2;
-    const wrapped = sel.k > 0 && r.isOp(sel.k - 1, "(") && r.isOp(sel.end, ")") && reading.match(sel.k - 1) === sel.end &&
-      (opener < 0 || r.isOp(opener, "(", ";") || r.isWord(opener, ...SET_OPS) ||
-       (r.isWord(opener, "ALL") && r.isWord(opener - 1, ...SET_OPS)));
-    const op = wrapped ? sel.end + 1 : sel.end;
-    if (!(op < t.length && r.isWord(op, ...SET_OPS))) continue;
-    let next;
-    if (wrapped || (r.isOp(op + 1, "(") && r.isWord(op + 2, "SELECT")) ||
-        (r.isWord(op + 1, "ALL") && r.isOp(op + 2, "(") && r.isWord(op + 3, "SELECT"))) {
-      const first = r.isWord(op + 1, "ALL") ? op + 2 : op + 1;
-      const k = r.isOp(first, "(") ? first + 1 : first;
-      next = reading.selects.find((s) => s.k === k);
-    } else {
-      next = reading.selects.find((s) => s.k > sel.end && reading.blockOf(s.k) === reading.blockOf(sel.k) &&
-        !reading.selects.some((o) => o.k > sel.end && o.k < s.k && reading.blockOf(o.k) === reading.blockOf(sel.k)));
+  // Opérations ensemblistes : les deux opérandes de chaque opérateur, chacun représenté par sa
+  // première requête ((SELECT … UNION SELECT …) MINUS …), dont il a les types.
+  const firstSelect = (k) => {
+    while (r.isOp(k, "(")) k++;
+    return reading.selects.find((s) => s.k === k) ?? null;
+  };
+  for (let op = 1; op < t.length - 1; op++) {
+    if (!r.isWord(op, ...SET_OPS)) continue;
+    let sel = reading.selects.find((s) => s.end === op) ?? null;
+    if (!sel && r.isOp(op - 1, ")")) {
+      for (let k = op - 2; k >= 0 && !sel; k--) if (r.isOp(k, "(") && reading.match(k) === op - 1) { sel = firstSelect(k); break; }
     }
+    const next = sel && firstSelect(r.isWord(op + 1, "ALL") ? op + 2 : op + 1);
     if (!next) continue;
     const width = (s) => {
       let n = 0;
@@ -957,6 +974,53 @@ export function checkTypes(r, schema) {
         }
       }
     }
+  }
+  return null;
+}
+
+// Littéral INTERVAL mal employé : ajouté à un nombre littéral (ORA-30081), ou comparé à autre chose
+// qu'un intervalle (ORA-00932) : sous Oracle, date - date est un nombre de jours. Rien n'est refusé
+// si la comparaison ou le schéma parle de TIMESTAMP, dont la différence est un intervalle.
+function intervalChecks(r, schema) {
+  const t = r.t;
+  if (!t.some((x, k) => r.isWord(k, "INTERVAL") && t[k + 1]?.[0] === "str")) return null;
+  for (const sel of r.reading().selects) {
+    for (const [a, b] of sel.items) {
+      // L'unité (DAY) en fin d'élément est lue comme un alias : elle suit b.
+      const end = r.isWord(a, "INTERVAL") && t[a + 1]?.[0] === "str" ? r.interval(a, t.length)?.nxt : undefined;
+      if (end !== undefined && end >= b) {
+        return "non simulé : l'affichage d'un intervalle (+02 00:00:00). Ajoutez-le à une date (date + INTERVAL '2' DAY), " +
+          "ou affichez un nombre de jours.";
+      }
+    }
+  }
+  const stamps = Object.values(schema?.[TYPES] ?? {}).some((types) => (types ?? []).some((d) => /TIMESTAMP|INTERVAL/i.test(String(d ?? ""))));
+  const STOP = ["AND", "OR", "NOT", "WHERE", "ON", "HAVING", "WHEN", "THEN", "SELECT", "GROUP", "ORDER", "FETCH", "OFFSET"];
+  for (let k = 0; k < t.length; k++) {
+    if (!r.isWord(k, "INTERVAL") || t[k + 1]?.[0] !== "str") continue;
+    const end = r.interval(k, t.length)?.nxt;
+    if (end === undefined) continue;
+    const operator = (m) => t[m]?.[0] === "op" && COMPARE.includes(t[m][1]);
+    if (!r.isOp(k - 1, "+", "-", "*", "/") && r.isOp(end, "+", "-") && t[end + 1]?.[0] === "num" && !r.isOp(end + 2, "*")) {
+      return "ORA-30081: invalid data type for datetime/interval arithmetic - un intervalle s'ajoute à une date ou " +
+        "à un autre intervalle, pas à un nombre : écrivez date + 2, ou date + INTERVAL '2' DAY.";
+    }
+    const left = operator(k - 1) && !r.isOp(end, "+", "-", "*", "/"), right = operator(end) && !r.isOp(k - 1, "+", "-", "*", "/");
+    if (stamps || (!left && !right)) continue;
+    // Autre opérande : jusqu'au mot de liaison, à la virgule ou à la parenthèse qui le borne.
+    let a = left ? k - 2 : end + 1, depth = 0, known = true;
+    const step = left ? -1 : 1, inner = left ? ")" : "(", outer = left ? "(" : ")";
+    for (; a >= 0 && a < t.length; a += step) {
+      if (r.isOp(a, inner)) depth++;
+      else if (r.isOp(a, outer)) { if (depth-- === 0) break; }
+      else if (depth === 0 && (r.isOp(a, ",", ";") || r.isWord(a, ...STOP))) break;
+      if (r.isWord(a, "INTERVAL", "TIMESTAMP", "SYSTIMESTAMP", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP", "SELECT", "CASE", "NULL", "BETWEEN")) known = false;
+    }
+    if (!known) continue;
+    const text = r.src.slice(t[k][2], t[end - 1][3]);
+    return `ORA-00932: expression (${text}) is of data type INTERVAL, which is incompatible with expected data type NUMBER - ` +
+      "sous Oracle, la différence de deux dates est un nombre de jours : comparez-la à un nombre (d2 - d1 > 2), ou " +
+      "comparez des dates (d2 > d1 + INTERVAL '2' DAY).";
   }
   return null;
 }

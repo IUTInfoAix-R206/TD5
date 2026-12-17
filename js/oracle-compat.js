@@ -388,7 +388,8 @@ export class Rewriter {
     if (["CHAR", "NCHAR"].includes(tname)) {
       return `ORA_RPAD(ORA_TO_CHAR(${expr}, NULL), ${params.length ? params[0] : "1"}, ' ')`;
     }
-    if (tname === "DATE") return `ORA_CAST_DATE(${expr})`;
+    // TIMESTAMP : rangé comme une DATE, sans fraction de seconde ni fuseau.
+    if (["DATE", "TIMESTAMP"].includes(tname)) return `ORA_CAST_DATE(${expr})`;
     return null;
   }
 
@@ -423,7 +424,7 @@ export class Rewriter {
       } else if (up === "DATE" && k + 1 < j && this.t[k + 1][0] === "str") {
         // Littéral DATE '…' entre parenthèses : rewriteDateOperands ne le prend pas pour un texte.
         nxt = k + 2; out = `(${this.string(k + 1)})`;
-      } else if (up === "SYSDATE" && !this.isOp(k + 1, "(", ".")) {
+      } else if (CLOCK.includes(up) && !this.isOp(k + 1, "(", ".")) {
         nxt = k + 1; out = "ORA_SYSDATE()";
       } else {
         nxt = k + 1; out = text; callable = true;
@@ -560,7 +561,7 @@ export class Rewriter {
   // Conversion qu'Oracle impose à l'autre opérande d'une comparaison avec [k, nxt) : date
   // (TO_DATE(…), SYSDATE, DATE '…') ou nombre littéral ; null pour toute autre expression.
   conversion(k, nxt) {
-    if (this.isWord(k, "SYSDATE")) return nxt === k + 1 ? "ORA_AS_DATE" : null;
+    if (this.isWord(k, ...CLOCK)) return nxt === k + 1 ? "ORA_AS_DATE" : null;
     if (this.isWord(k, "DATE")) return nxt === k + 2 && this.t[k + 1][0] === "str" ? "ORA_AS_DATE" : null;
     if (this.isWord(k, "TO_DATE")) {
       return this.isOp(k + 1, "(") && this.matchParen(k + 1, nxt) === nxt - 1 ? "ORA_AS_DATE" : null;
@@ -685,6 +686,8 @@ const CONSTANTS = new Set(`
 const PSEUDO_COLUMNS = new Set([...CONSTANTS, "ROWID", "UID", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "ORA_ROWSCN"]);
 // Opérateurs et pseudo-colonnes propres aux requêtes hiérarchiques, avec LEVEL (isLevel).
 const HIER_OPS = ["PRIOR", "CONNECT_BY_ROOT", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "SYS_CONNECT_BY_PATH"];
+// Date et heure courantes : toutes l'heure locale à la seconde (SYSTIMESTAMP sans fraction ni fuseau).
+const CLOCK = ["SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP"];
 const ORA_00979 = (name, where) => `ORA-00979: "${name}": must appear in the GROUP BY clause or be used in an ` +
   `aggregate function - ${where}`;
 
@@ -731,9 +734,13 @@ class Checker extends Rewriter {
     return [...sel.items, ...order].some(([s, e]) => this.aggregateCalls(s, e).some((c) => c.inner.length > 0));
   }
 
-  norm(a, b) {
+  // bare : sans les qualificatifs de table (e.chef + 1 et chef + 1 ont alors le même texte).
+  norm(a, b, bare = false) {
     let s = "";
-    for (let m = a; m < b; m++) s += this.t[m][0] === "str" ? this.t[m][1] : this.t[m][1].toUpperCase();
+    for (let m = a; m < b; m++) {
+      if (bare && m + 2 < b && ["id", "qid"].includes(this.t[m][0]) && this.isOp(m + 1, ".")) { m++; continue; }
+      s += this.t[m][0] === "str" ? this.t[m][1] : this.t[m][1].toUpperCase();
+    }
     return s;
   }
 
@@ -859,7 +866,7 @@ class Checker extends Rewriter {
       if (this.isOp(m, "(")) {
         const g = this.matchParen(m, b);
         if (g === null) return null;
-        if (!this.isSubquery(m) && !keys.has(this.norm(m, g + 1))) {
+        if (!this.isSubquery(m) && !keys.has(this.norm(m, g + 1)) && !keys.has(this.norm(m, g + 1, true))) {
           const found = this.uncovered(m + 1, g, keys, columns);
           if (found) return found;
         }
@@ -875,7 +882,7 @@ class Checker extends Rewriter {
           m = (window !== null ? window : g) + 1;  // fonction de fenêtrage
           continue;
         }
-        if (!AGGREGATES.has(up) && !keys.has(this.norm(m, g + 1))) {
+        if (!AGGREGATES.has(up) && !keys.has(this.norm(m, g + 1)) && !keys.has(this.norm(m, g + 1, true))) {
           const found = this.uncovered(m + 2, g, keys, columns);
           if (found) return found;
         }
@@ -970,7 +977,7 @@ class Checker extends Rewriter {
         }
       }
       for (const [s, e] of exprs) {
-        keys.add(this.norm(s, e));
+        keys.add(this.norm(s, e)).add(this.norm(s, e, true));
         if (e - s === 1 && ["id", "qid"].includes(this.t[s][0])) {
           columns.push([null, this.t[s][1].toUpperCase().replace(/^"|"$/g, "")]);
         } else if (e - s === 3 && this.isOp(s + 1, ".")) {
@@ -979,7 +986,7 @@ class Checker extends Rewriter {
       }
     }
     for (const [s, e, alias] of items) {
-      if (keys.has(this.norm(s, e)) ||
+      if (keys.has(this.norm(s, e)) || keys.has(this.norm(s, e, true)) ||
           (alias && columns.some(([q, n]) => q === null && n === alias.replace(/^"|"$/g, "")))) continue;
       const name = this.uncovered(s, e, keys, columns);
       if (name) {
@@ -996,7 +1003,87 @@ class Checker extends Rewriter {
       const name = this.uncovered(having[0], having[1], keys, columns.concat(aliases));
       if (name) return err(ORA_00979(name, "dans HAVING, une colonne doit être groupée ou agrégée"));
     }
+    const subquery = this.groupedSubqueries(sel, group, having, columns);
+    if (subquery) return subquery;
     return this.distinctOrder(sel);
+  }
+
+  // Sous-requêtes d'une requête qui regroupe. Sans GROUP BY (ou GROUP BY ()), Oracle refuse toute
+  // sous-requête de la liste hors d'un agrégat, même sans corrélation (ORA-00937). Avec GROUP BY,
+  // une sous-requête de la liste, de HAVING ou de l'ORDER BY ne lit de la requête englobante que
+  // des colonnes groupées (ORA-00979). Seules les références sûres sont jugées : colonne
+  // qualifiée par une relation de ce FROM, ou nue et propre à ses tables ; ni dans un agrégat, ni
+  // citée par une expression du GROUP BY (GROUP BY EXTRACT(YEAR FROM d)).
+  groupedSubqueries(sel, group, having, columns) {
+    const t = this.t;
+    const reading = this.reading();
+    // Sous-requêtes [ouvrante, fermante] de [a, b[, hors des arguments d'un agrégat.
+    const inside = (a, b) => {
+      const out = [];
+      for (let m = a; m < b; m++) {
+        const agg = t[m][0] === "id" && AGGREGATES.has(t[m][1].toUpperCase()) && this.isOp(m + 1, "(");
+        if (!agg && !(this.isOp(m, "(") && this.isSubquery(m))) continue;
+        const close = this.matchParen(agg ? m + 1 : m, b);
+        if (close === null) return out;
+        if (!agg) out.push([m, close]);
+        m = close;
+      }
+      return out;
+    };
+    const lists = sel.items.flatMap(([s, e]) => inside(s, e));
+    const empty = group !== null && group[1] - group[0] === 2 && this.isOp(group[0], "(");
+    if ((group === null || empty) && lists.length) {
+      return "ORA-00937: not a single-group group function - sans GROUP BY, un agrégat fait de la table une seule " +
+        "ligne : Oracle refuse une sous-requête à côté de lui dans le SELECT. Calculez l'agrégat dans une autre " +
+        "sous-requête (SELECT (SELECT COUNT(*) FROM …) / (SELECT COUNT(*) FROM …) FROM DUAL), ou placez la " +
+        "sous-requête dans le FROM.";
+    }
+    const bare = (k) => t[k][1].replace(/^"|"$/g, "").toUpperCase();
+    const nameOf = (rel) => (rel.alias !== null ? bare(rel.alias) : rel.table !== null ? bare(rel.table) : null);
+    const grouped = new Set(columns.map(([, n]) => n));
+    for (const [s, e] of group ? this.splitTop(...group) : []) {
+      // GROUP BY alias (Oracle 23ai) : les colonnes de l'élément qu'il nomme.
+      const item = e - s === 1 && sel.items.find(([, , a]) => a && a.replace(/^"|"$/g, "").toUpperCase() === bare(s));
+      for (const [x, y] of item ? [[s, e], item] : [[s, e]]) {
+        for (let m = x; m < y; m++) if (["id", "qid"].includes(t[m][0])) grouped.add(bare(m));
+      }
+    }
+    const schema = new Map(Object.entries(this.schema?.() ?? {}).map(([n, cols]) => [n.toUpperCase(), new Set(cols.map((c) => c.toUpperCase()))]));
+    const ctes = new Set(reading.ctes.map((c) => bare(c.name)));
+    const colsOf = (rel) => (rel.table !== null && rel.schema === null && !ctes.has(bare(rel.table)) ? schema.get(bare(rel.table)) ?? null : null);
+    const named = new Set(reading.relations.flatMap((rel) => [rel.table, rel.alias, rel.schema]));
+    const order = sel.region("ORDER", 2);
+    const subs = [...lists, ...(having ? inside(...having) : []), ...(order ? inside(...order) : [])];
+    for (const [open, close] of subs) {
+      for (let m = open + 1; m < close; m++) {
+        if (t[m][0] === "id" && AGGREGATES.has(t[m][1].toUpperCase()) && this.isOp(m + 1, "(")) {
+          m = this.matchParen(m + 1, close) ?? close;
+          continue;
+        }
+        if (!["id", "qid"].includes(t[m][0]) || named.has(m) || this.isOp(m - 1, ".")) continue;
+        // EXTRACT(YEAR FROM …), INTERVAL '2' DAY TO SECOND : des unités, pas des colonnes.
+        if ((this.isOp(m - 1, "(") && this.isWord(m - 2, "EXTRACT")) || t[m - 1][0] === "str" || this.isWord(m - 1, "TO")) continue;
+        const qualified = this.isOp(m + 1, ".") && ["id", "qid"].includes(t[m + 2]?.[0]) && !this.isOp(m + 3, "(", ".");
+        if (!qualified && (this.isOp(m + 1, "(", ".") || (t[m][0] === "id" && KEYWORDS.has(t[m][1].toUpperCase())))) continue;
+        const column = bare(qualified ? m + 2 : m);
+        if (grouped.has(column) || PSEUDO_COLUMNS.has(column)) continue;
+        // Requêtes traversées, de la sous-requête jusqu'à sel : aucune ne fournit le nom.
+        let hidden = false, s = reading.selectOf(m);
+        for (; s && s !== sel && !hidden; s = reading.selectOf(s.k)) {
+          hidden = qualified ? s.from.some((rel) => nameOf(rel) === bare(m))
+            : s.items.some(([, , a]) => a && a.replace(/^"|"$/g, "").toUpperCase() === column) ||
+              s.from.some((rel) => !colsOf(rel) || colsOf(rel).has(column));
+        }
+        if (hidden || s !== sel) continue;
+        const known = qualified ? sel.from.some((rel) => nameOf(rel) === bare(m)) : sel.from.some((rel) => colsOf(rel)?.has(column));
+        if (!known) continue;
+        const shown = qualified ? `${bare(m)}.${column}` : column;
+        const message = ORA_00979(shown, "une sous-requête placée dans le SELECT, HAVING ou l'ORDER BY d'une requête " +
+          "qui regroupe est évaluée une fois par groupe : elle ne peut y lire que des colonnes du GROUP BY");
+        return qualified ? message.replace(`"${shown}"`, `"${bare(m)}"."${column}"`) : message;
+      }
+    }
+    return null;
   }
 
   // SELECT DISTINCT … ORDER BY : chaque clé de tri doit être une expression de la liste, son
@@ -1462,7 +1549,29 @@ class Checker extends Rewriter {
     const reserved = (m) => RESERVED.has(word(m)) && !STRUCTURE_WORDS.has(word(m));
     const hint = (m) => ` - ${word(m)} est un mot réservé d'Oracle : choisissez un autre nom, ` +
       `ou écrivez-le entre guillemets doubles ("${word(m)}")`;
+    // START et CONNECT ne nomment pas non plus une colonne (sans guillemets).
+    const clauseColumn = (m, name) => (name ? `ORA-03050: invalid identifier: "${word(m)}" is a reserved word` : "ORA-00936: missing expression") +
+      ` - ${word(m)} ouvre la clause ${word(m) === "START" ? "START WITH" : "CONNECT BY"} : Oracle n'en fait pas un nom ` +
+      `de colonne. Choisissez un autre nom (date_debut, debut…), ou écrivez-le partout entre guillemets doubles ("${word(m)}").`;
+    // INSERT INTO t (colonnes), CREATE VIEW v (colonnes) : mot réservé, ORA-03050.
+    const lead = this.isWord(0, "INSERT") && this.isWord(1, "INTO") ? 2
+      : this.isWord(0, "CREATE") ? t.findIndex((x, m) => m < 6 && this.isWord(m, "VIEW")) + 1 : 0;
+    const list = !lead ? -1 : this.isOp(lead + 1, "(") ? lead + 1 : this.isOp(lead + 1, ".") && this.isOp(lead + 3, "(") ? lead + 3 : -1;
+    if (list > 0 && !this.isWord(list + 1, "SELECT", "WITH", "(")) {
+      for (const [a, b] of this.splitTop(list + 1, this.matchParen(list, t.length) ?? list + 1)) {
+        if (b - a === 1 && RESERVED.has(word(a))) {
+          return `ORA-03050: invalid identifier: "${word(a)}" is a reserved word - une colonne de ce nom ne peut ` +
+            `exister qu'entre guillemets doubles ("${word(a)}") : vérifiez le nom de la colonne.`;
+        }
+      }
+    }
     for (let k = 0; k < t.length; k++) {
+      // DELETE … WHERE start = 1 : opérande d'une instruction LMD.
+      if (this.isWord(k, "START", "CONNECT") && this.isWord(k - 1, "WHERE", "AND", "OR", "NOT") &&
+          !this.isWord(k + 1, "WITH", "BY") && !this.reading().selectOf(k)) return clauseColumn(k, false);
+      // Argument ou opérande entre parenthèses : MAX(start), (start) = 5.
+      if (this.isWord(k, "START", "CONNECT") && this.isOp(k - 1, "(") && this.isOp(k + 1, ")", ",") &&
+          this.reading().selectOf(k)) return clauseColumn(k, false);
       // Nom de CTE : WITH nom [(colonnes)] AS (…), puis , nom [(colonnes)] AS (…).
       if (k > 0 && reserved(k) && (this.isWord(k - 1, "WITH", "RECURSIVE") || this.isOp(k - 1, ","))) {
         const after = this.isOp(k + 1, "(") ? this.matchParen(k + 1, t.length) : k;
@@ -1484,8 +1593,13 @@ class Checker extends Rewriter {
         `d'une requête hiérarchique : Oracle ne l'accepte pas comme alias. Choisissez un autre nom, ou écrivez-le ` +
         `entre guillemets doubles ("${word(m)}").`;
       // Alias lu comme l'ouverture d'une clause (« id start », « FROM e connect ») par la lecture.
+      // À la place d'une expression (« SELECT id, start ») : ORA-00936 ; après un point : ORA-03050.
       for (const m of [sel.clauses.START, sel.clauses.CONNECT]) {
-        if (m !== undefined && clause(m)) return `${clause(m)}${clauseHint(m)}`;
+        if (m === undefined || !clause(m)) continue;
+        if (this.isOp(m - 1, ".")) return clauseColumn(m, true);
+        if ((t[m - 1][0] === "op" && !this.isOp(m - 1, ")")) ||
+            this.isWord(m - 1, "SELECT", "DISTINCT", "UNIQUE", "WHERE", "AND", "OR", "NOT", "BY", "ON", "HAVING")) return clauseColumn(m, false);
+        return `${clause(m)}${clauseHint(m)}`;
       }
       for (const [s, e] of this.splitTop(a, sel.first)) {
         const m = e - 1;
@@ -3868,19 +3982,32 @@ export function oraWindowAvgDistinct(json) {
   return values.length ? significant(values.reduce((a, b) => a + b, 0) / values.length) : null;
 }
 export function oraWindowMedian(json) {
-  const raw = windowValues(json);
-  if (raw.some((v) => typeof v !== "number")) {
+  return median(windowValues(json));
+}
+
+// MEDIAN de nombres, ou de dates (texte ISO) : Oracle fait la moyenne des deux valeurs du milieu,
+// à la seconde pour des dates. Autre texte : ORA-30495.
+function median(raw) {
+  if (!raw.length) return null;
+  const dates = raw.every((v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?$/.test(v));
+  if (!dates && raw.some((v) => typeof v !== "number")) {
     throw "ORA-30495: The argument should be of numeric or date/datetime type. - MEDIAN calcule la valeur " +
-      "du milieu de nombres : la page ne la calcule pas sur du texte ou des dates.";
+      "du milieu de nombres ou de dates, pas de textes.";
   }
-  const values = raw.sort((a, b) => a - b);
-  if (!values.length) return null;
+  const values = (dates ? raw.map((v) => Date.parse(`${v.length > 10 ? v.replace(" ", "T") : v + "T00:00"}Z`) / 1000) : [...raw]).sort((a, b) => a - b);
   const mid = values.length >> 1;
-  return significant(values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2);
+  const value = values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+  if (!dates) return significant(value);
+  return new Date(Math.floor(value) * 1000).toISOString().slice(0, 19).replace("T", " ").replace(" 00:00:00", "");
+}
+
+// FETCH FIRST p PERCENT ROWS : nombre de lignes gardées sur n (arrondi au-dessus).
+export function oraPercent(p, n) {
+  return p === null ? 0 : Math.max(0, Math.min(n, Math.ceil(Number((Number(p) * n / 100).toPrecision(12)))));
 }
 
 export const ORACLE_FUNCTIONS = {
-  ORA_YM: oraYm, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
+  ORA_YM: oraYm, ORA_PERCENT: oraPercent, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
   ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian,
   ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,
@@ -3899,6 +4026,12 @@ export const ORACLE_FUNCTIONS = {
 export function registerOracleFunctions(db) {
   for (const [name, fn] of Object.entries(ORACLE_FUNCTIONS)) db.create_function(name, fn);
   db.create_function("ORA_SYSDATE", oraSysdate);
+  // Remplace la fonction median de sql.js, qui lit une date comme un nombre (2024).
+  db.create_aggregate("median", {
+    init: () => [],
+    step: (values, v) => { if (v !== null) values.push(v); return values; },
+    finalize: median,
+  });
   db.run("PRAGMA case_sensitive_like = ON");
 }
 

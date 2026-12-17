@@ -117,6 +117,12 @@ export function checkRecursive(r) {
         "l'étape récursive par UNION ALL (ni UNION, ni INTERSECT, ni MINUS) : la récursion s'arrête d'elle-même " +
         "quand l'étape ne produit plus de ligne.";
     }
+    const limited = ["FETCH", "OFFSET"].find((x) => x in (c.branches.at(-1).sel?.clauses ?? {}));
+    if (limited) {
+      return `ORA-32040: missing UNION ALL in ${element} - ${limited} termine le corps de ce WITH : Oracle n'y ` +
+        "admet pas de limite. Arrêtez la récursion par une condition dans l'étape (WHERE niveau < n), ou limitez " +
+        "les lignes dans la requête qui lit le WITH.";
+    }
     if (c.ops.length > 1) {
       return `ORA-32041: UNION ALL operation in ${element} must have only two branches. - un WITH récursif ` +
         "a exactement deux branches : l'initialisation UNION ALL l'étape récursive (pour partir de plusieurs " +
@@ -282,7 +288,7 @@ function checkClauses(r, cte, clauses) {
 // profondeur, clé du parent suivie des valeurs du BY ; en largeur, niveau puis valeurs).
 // Un élément non récursif garde son corps, ses clauses (ignorées par Oracle) sont retirées.
 // Non réécrit (laissé à SQLite) : * dans l'étape, ou dans l'initialisation avec SEARCH ou CYCLE,
-// étape qui a d'autres clauses que FROM et WHERE.
+// étape qui a d'autres clauses que FROM, WHERE et ORDER BY.
 // Longueur gardée du chemin : large pour parcourir un graphe ou une hiérarchie (l'étape joint
 // une table, ou CYCLE), courte pour un compteur, qui peut avoir 100 000 niveaux.
 const PATH_LENGTH = 4000, COUNTER_LENGTH = 400;
@@ -323,7 +329,7 @@ function expandRecursive(sql) {
     const star = (sel) => sel.items.some(([a, b]) => r.isOp(b - 1, "*"));
     const n = cte.columns.length;
     if (star(step.sel) || step.sel.items.length !== n) return null;
-    if (Object.keys(step.sel.clauses).some((k) => !["FROM", "WHERE"].includes(k))) return null;
+    if (Object.keys(step.sel.clauses).some((k) => !["FROM", "WHERE", "ORDER"].includes(k))) return null;
     if ((clauses?.search || clauses?.cycle) && (star(anchor.sel) || anchor.sel.items.length !== n)) return null;
     // Marques booléennes (TRUE, FALSE) : type BOOLEAN d'Oracle 23ai, non simulé.
     if (clauses?.cycle && [clauses.cycle.yes, clauses.cycle.no].some((v) => v[0] === "id")) return null;
@@ -383,7 +389,10 @@ function expandRecursive(sql) {
       [before(step.sel), before(step.sel), `, ${path}, ${search?.breadth ? `${A}.ora__level + 1` : "0"}, ${key}, ${mark}`],
       [t[rel.table][2], t[rel.table][3], rel.alias !== null ? inner : `${inner} ${A}`],
     ];
-    const last = t[step.end - 1][3];
+    // ORDER BY du corps, sans effet (admis par Oracle) : retiré.
+    const stop = step.sel.clauses.ORDER ?? step.end;
+    const last = t[stop - 1][3];
+    if (stop < step.end) edits.push([t[stop][2], t[step.end - 1][3], ""]);
     // Ligne marquée par CYCLE : plus développée. Sans CYCLE, aucune ligne n'est marquée.
     if (cyc && "WHERE" in step.sel.clauses) {
       const w = t[step.sel.clauses.WHERE][3];

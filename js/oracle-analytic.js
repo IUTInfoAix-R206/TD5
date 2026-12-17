@@ -50,12 +50,34 @@ export function rewriteAnalytic(sql) {
 function rewriteTies(sql) {
   for (let done = new Set(); ;) {
     const r = new Rewriter(sql);
-    const found = r.reading().selects.map((sel) => ties(r, sel)).find((x) => x && !done.has(x.at));
+    const found = r.reading().selects.map((sel) => percent(r, sel) ?? ties(r, sel)).find((x) => x && !done.has(x.at));
     if (!found) return sql;
     if (found.text === null) { done.add(found.at); continue; }
     sql = sql.slice(0, found.from) + found.text + sql.slice(found.to);
     done = new Set();
   }
+}
+
+// FETCH FIRST p PERCENT ROWS … de la requête sel : p PERCENT devient le nombre de lignes
+// correspondant, ORA_PERCENT(p, (SELECT COUNT(*) FROM (requête sans ORDER BY, OFFSET ni FETCH))),
+// compté avant OFFSET comme Oracle. Même résultat que ties ; non simulée si sel est corrélée.
+function percent(r, sel) {
+  const t = r.t;
+  const f = sel.clauses.FETCH;
+  if (f === undefined || !r.isWord(f + 1, "FIRST", "NEXT")) return null;
+  let p = f + 2;
+  for (let depth = 0; p < sel.end && !(depth === 0 && r.isWord(p, "ROW", "ROWS", "PERCENT")); p++) {
+    depth += (r.isOp(p, "(") ? 1 : 0) - (r.isOp(p, ")") ? 1 : 0);
+  }
+  if (p === f + 2 || !r.isWord(p, "PERCENT") || !r.isWord(p + 1, "ROW", "ROWS") || !r.isWord(p + 2, "ONLY", "WITH")) return null;
+  const at = t[f][2];
+  const compound = r.reading().afterSetOp(sel.k) || (sel.k > 0 && r.isWord(sel.k - 1, ...SET_OPS, "ALL"));
+  const start = compound ? compoundStart(r, sel) : sel.k;
+  if (correlated(r, sel) || start < 0) return { at, from: at, to: at, text: null };
+  const stop = Math.min(...["ORDER", "OFFSET", "FETCH"].filter((c) => c in sel.clauses).map((c) => sel.clauses[c]));
+  const rows = r.src.slice(t[start][2], t[stop - 1][3]);
+  return { at, from: t[f + 2][2], to: t[p][3],
+    text: `ORA_PERCENT(${r.src.slice(t[f + 2][2], t[p - 1][3])}, (SELECT COUNT(*) FROM (${rows}) ora__n))` };
 }
 
 // Clause FETCH … WITH TIES de la requête sel : { at, from, to, text } (text null : non simulée,
@@ -166,13 +188,7 @@ function compoundRanking(r, sel) {
   const t = r.t;
   const reading = r.reading();
   const src = (a, b) => (a < b ? r.src.slice(t[a][2], t[b - 1][3]) : "");
-  const B = reading.blockOf(sel.k);
-  const block = reading.blocks[B];
-  let start = -1;
-  for (let m = block.kind === "top" ? block.open : block.open + 1; m < sel.k && start < 0; m++) {
-    if (reading.blockOf(m) !== B) continue;
-    if (r.isWord(m, "SELECT") || (r.isOp(m, "(") && reading.blocks.some((x) => x.open === m && x.kind === "branch"))) start = m;
-  }
+  const start = compoundStart(r, sel);
   if (start < 0) return null;
   const first = reading.selects.find((s) => s.k >= start);
   if (!first || first.items.some(([x, y]) => r.isOp(y - 1, "*"))) return null;
@@ -193,6 +209,18 @@ function compoundRanking(r, sel) {
   const cols = names.map((_, i) => `ora__c${i + 1}`).join(", ");
   return `WITH ora__u (${cols}) AS (${src(start, sel.clauses.ORDER)}) ` +
     `SELECT RANK() OVER (ORDER BY ${keys.join(", ")}) AS ora__rk FROM ora__u`;
+}
+
+// Premier jeton de l'opération ensembliste dont sel est la dernière branche, -1 sinon.
+function compoundStart(r, sel) {
+  const reading = r.reading();
+  const B = reading.blockOf(sel.k);
+  const block = reading.blocks[B];
+  for (let m = block.kind === "top" ? block.open : block.open + 1; m < sel.k; m++) {
+    if (reading.blockOf(m) !== B) continue;
+    if (r.isWord(m, "SELECT") || (r.isOp(m, "(") && reading.blocks.some((x) => x.open === m && x.kind === "branch"))) return m;
+  }
+  return -1;
 }
 
 // La requête sel cite-t-elle (nom.colonne) une relation de la requête qui l'englobe, sans en
@@ -304,9 +332,22 @@ export function checkWindows(r) {
       return "ORA-30484: missing OVER clause, or invalid identifier found for window function - " +
         `${name} est une fonction analytique : elle s'écrit ${FUNCTIONS[name].usage}.`;
     }
+    if (name === "MEDIAN" && r.isWord(k + 2, "DISTINCT", "UNIQUE")) {
+      return "ORA-30482: DISTINCT option not allowed for this function - MEDIAN porte sur toutes les " +
+        "valeurs : retirez DISTINCT.";
+    }
     if (!over) continue;
     const end = r.matchParen(close + 2, t.length);
     if (end === null) continue;
+    // Fonction analytique dans les arguments ou la fenêtre d'une autre.
+    for (let m = k + 2; m < end; m++) {
+      if (r.isOp(m, "(") && r.isWord(m + 1, "SELECT", "WITH")) { m = r.matchParen(m, end) ?? end; continue; }
+      if (m !== close + 1 && r.isOp(m - 1, ")") && r.isWord(m, "OVER") && r.isOp(m + 1, "(")) {
+        return "ORA-30483: window  functions are not allowed here - une fonction analytique ne peut être ni " +
+          `l'argument ni dans la fenêtre d'une autre (${name}) : calculez la première dans une sous-requête du ` +
+          "FROM, puis l'autre au-dessus.";
+      }
+    }
     const top = (frame, ...words) => {
       for (let m = close + 3, depth = 0; m < end; m++) {
         if (r.isOp(m, "(")) depth++;
@@ -317,10 +358,6 @@ export function checkWindows(r) {
       return false;
     };
     const order = top(false, "ORDER");
-    if (name === "MEDIAN" && r.isWord(k + 2, "DISTINCT", "UNIQUE")) {
-      return "ORA-30482: DISTINCT option not allowed for this function - MEDIAN porte sur toutes les " +
-        "valeurs de la fenêtre : retirez DISTINCT.";
-    }
     if (order && (name === "RATIO_TO_REPORT" || name === "MEDIAN" || r.isWord(k + 2, "DISTINCT", "UNIQUE"))) {
       const what = name === "RATIO_TO_REPORT" || name === "MEDIAN" ? name : `${name}(DISTINCT …)`;
       return `ORA-30487: ORDER BY not allowed here - la fenêtre de ${what} porte sur toute la ` +
