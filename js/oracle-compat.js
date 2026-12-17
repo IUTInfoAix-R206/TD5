@@ -991,9 +991,11 @@ class Checker extends Rewriter {
       if (keys.has(this.norm(s, e))) continue;        // l'expression même de la liste
       const name = this.uncovered(s, e, keys, columns);
       if (name) {
-        return `ORA-01791: not a SELECTed expression - avec SELECT DISTINCT, le tri ne peut porter que sur ` +
+        // Colonne qui n'existe nulle part : Oracle dit d'abord ORA-00904.
+        const message = `ORA-01791: not a SELECTed expression - avec SELECT DISTINCT, le tri ne peut porter que sur ` +
           `ce que la liste du SELECT rend : « ${name} » n'y est pas. Ajoutez-le à la liste (au risque de ` +
           "changer les doublons éliminés) ou triez sur une colonne affichée.";
+        return this.unknownColumn(message) ?? message;
       }
     }
     return null;
