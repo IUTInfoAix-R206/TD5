@@ -15,7 +15,7 @@
 import { Rewriter, KEYWORDS } from "./oracle-compat.js";
 import { FUNCTIONS, AGGREGATES, distance, closest, argumentsError, functionError } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
-import { TYPES } from "./oracle-types.js";
+import { FOREIGN, TYPES } from "./oracle-types.js";
 
 // ── Schéma ───────────────────────────────────────────────────────────────────
 
@@ -31,6 +31,7 @@ export function schemaOf(db) {
   // Tables temporaires (le dictionnaire de la session) : absentes des listes proposées à l'étudiant.
   const temporary = new Set();
   out[TEMPORARY] = temporary;
+  out[FOREIGN] = () => foreignKeys(db, Object.keys(types));
   try {
     const res = db.exec("SELECT name, temp FROM (SELECT name, type, 0 AS temp FROM sqlite_master UNION ALL" +
       " SELECT name, type, 1 FROM sqlite_temp_master) WHERE type IN ('table', 'view')" +
@@ -47,6 +48,22 @@ export function schemaOf(db) {
     }
   } catch {
     // Base fermée ou illisible : explication sans schéma.
+  }
+  return out;
+}
+
+// Clés étrangères d'une colonne des tables names. key null : clé primaire de la table parente.
+function foreignKeys(db, names) {
+  const out = [];
+  for (const table of names) {
+    let rows = [];
+    try {
+      rows = db.exec(`PRAGMA foreign_key_list("${table.replace(/"/g, '""')}")`)[0]?.values ?? [];
+    } catch { /* vue invalide : pas de clé */ }
+    for (const [id, , parent, column, key] of rows) {
+      if (rows.filter((r) => r[0] === id).length > 1) continue;
+      out.push({ table: up(table), column: up(column), parent: up(parent), key: key === null ? null : up(key) });
+    }
   }
   return out;
 }

@@ -40,8 +40,8 @@ import { rewriteRecursive, checkRecursive, oraRecursiveCycle, oraSearchKey } fro
 import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
 import { checkSyntax } from "./oracle-syntax.js";
-import { checkTypes, rewriteCommaJoins, rewriteNestedJoins, oraNumText } from "./oracle-types.js";
-import { emptyGrouping, flattenGrouping, rewriteGrouping } from "./oracle-grouping.js";
+import { checkTypes, FOREIGN, rewriteCommaJoins, rewriteNestedJoins, oraNumText } from "./oracle-types.js";
+import { emptyGrouping, flattenGrouping, rewriteGrouping, unwrapGroupBy } from "./oracle-grouping.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -687,6 +687,8 @@ const PSEUDO_COLUMNS = new Set([...CONSTANTS, "ROWID", "UID", "CONNECT_BY_ISLEAF
 // Opérateurs et pseudo-colonnes propres aux requêtes hiérarchiques, avec LEVEL (isLevel).
 const HIER_OPS = ["PRIOR", "CONNECT_BY_ROOT", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "SYS_CONNECT_BY_PATH"];
 // Date et heure courantes : toutes l'heure locale à la seconde (SYSTIMESTAMP sans fraction ni fuseau).
+// Deux colonnes peuvent-elles venir de la même relation (null : relation inconnue) ?
+const sameRelation = (a, b) => a === null || a === undefined || b === null || b === undefined || a === b;
 const CLOCK = ["SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP"];
 const ORA_00979 = (name, where) => `ORA-00979: "${name}": must appear in the GROUP BY clause or be used in an ` +
   `aggregate function - ${where}`;
@@ -850,6 +852,7 @@ class Checker extends Rewriter {
   notColumn(m, b) {
     const [kind, text] = this.t[m];
     const up = text.toUpperCase();
+    if (up === "NULLS" && this.isWord(m + 1, "FIRST", "LAST")) return m + 2;
     if ((kind === "id" && (KEYWORDS.has(up) || CONSTANTS.has(up) || up === "CASE")) || this.isWord(m - 1, "AS")) return m + 1;
     if (["DATE", "TIMESTAMP"].includes(up) && m + 1 < b && this.t[m + 1][0] === "str") return m + 2;
     if (EXTRACT_FIELDS.includes(up) && this.isWord(m + 1, "FROM")) return m + 1;
@@ -861,12 +864,14 @@ class Checker extends Rewriter {
   uncovered(a, b, keys, columns) {
     let m = a;
     while (m < b) {
+      const part = this.groupedPart(a, m, b, keys);
+      if (part !== null) { m = part; continue; }
       const [kind, text] = this.t[m];
       const up = text.toUpperCase();
       if (this.isOp(m, "(")) {
         const g = this.matchParen(m, b);
         if (g === null) return null;
-        if (!this.isSubquery(m) && !keys.has(this.norm(m, g + 1)) && !keys.has(this.norm(m, g + 1, true))) {
+        if (!this.isSubquery(m) && !this.isKey(keys, m, g + 1)) {
           const found = this.uncovered(m + 1, g, keys, columns);
           if (found) return found;
         }
@@ -878,11 +883,15 @@ class Checker extends Rewriter {
         if (g === null) return null;
         let nxt = g + 1;
         if (this.isWord(nxt, "OVER") && this.isOp(nxt + 1, "(")) {
+          // Fonction de fenêtrage : calculée sur les groupes, arguments et fenêtre compris.
           const window = this.matchParen(nxt + 1, b);
-          m = (window !== null ? window : g) + 1;  // fonction de fenêtrage
+          const found = this.uncovered(m + 2, g, keys, columns) ??
+            (window !== null ? this.uncovered(nxt + 2, this.frameStart(nxt + 2, window), keys, columns) : null);
+          if (found) return found;
+          m = (window !== null ? window : g) + 1;
           continue;
         }
-        if (!AGGREGATES.has(up) && !keys.has(this.norm(m, g + 1)) && !keys.has(this.norm(m, g + 1, true))) {
+        if (!AGGREGATES.has(up) && !this.isKey(keys, m, g + 1)) {
           const found = this.uncovered(m + 2, g, keys, columns);
           if (found) return found;
         }
@@ -904,9 +913,9 @@ class Checker extends Rewriter {
           qual = up; name = this.t[m + 2][1].toUpperCase(); end = m + 3;
         }
         if (name.startsWith('"')) name = name.slice(1, -1);
-        // Le qualificatif de table n'est pas comparé : Oracle accepte P.numPil quand le
-        // GROUP BY porte sur V.numPil (colonnes égalées par la jointure).
-        const covered = keys.has(this.norm(m, end)) || columns.some(([, n]) => n === name);
+        const rel = this.relationOf(keys.scope, qual, name);
+        const covered = this.isKey(keys, m, end) || columns.some(([, n, from]) => (n === name && sameRelation(from, rel)) ||
+          this.equated(keys.scope, rel, name, from, n));
         if (!covered) return name;
         m = end;
         continue;
@@ -914,6 +923,148 @@ class Checker extends Rewriter {
       m++;
     }
     return null;
+  }
+
+  // Début de la clause ROWS / RANGE / GROUPS d'une fenêtre [a, b[ (b s'il n'y en a pas).
+  frameStart(a, b) {
+    for (let m = a; m < b; m++) {
+      if (this.isOp(m, "(")) m = this.matchParen(m, b) ?? b;
+      else if (this.isWord(m, "ROWS", "RANGE", "GROUPS") && this.isWord(m + 1, "BETWEEN", "UNBOUNDED", "CURRENT")) return m;
+    }
+    return b;
+  }
+
+  // FROM de la requête sel, pour savoir de quelle relation vient une colonne : { sel, merged (USING
+  // ou NATURAL : colonne commune sans relation propre), equal }. equal : égalités « clé étrangère =
+  // clé » du WHERE d'une jointure par virgule, quand la requête ne lit que la clé de la table
+  // parente. Oracle élimine alors cette table, et l'une vaut l'autre dans le GROUP BY ; jamais avec
+  // JOIN … ON, ni sans clé étrangère, ni si une autre colonne de la table parente est lue.
+  groupScope(sel) {
+    const scope = { sel, merged: false, equal: [] };
+    const frm = sel.region("FROM"), where = sel.region("WHERE");
+    let joined = false;
+    for (let m = frm ? frm[0] : 0; frm && m < frm[1]; m++) {
+      if (this.isWord(m, "USING", "NATURAL")) scope.merged = true;
+      if (this.isWord(m, "JOIN")) joined = true;
+    }
+    const column = (m) => ["id", "qid"].includes(this.t[m]?.[0]);
+    const bare = (m) => this.t[m][1].replace(/^"|"$/g, "").toUpperCase();
+    for (let m = where ? where[0] : 0; where && !joined && m < where[1]; m++) {
+      if (!this.isOp(m, "=") || !column(m - 1) || !column(m + 1) || this.isOp(m + 2, "(")) continue;
+      const left = this.isOp(m - 2, ".") ? [bare(m - 3), bare(m - 1)] : [null, bare(m - 1)];
+      const right = this.isOp(m + 2, ".") ? [bare(m + 1), bare(m + 3)] : [null, bare(m + 1)];
+      const a = this.relationOf(scope, ...left), b = this.relationOf(scope, ...right);
+      if (a === null || b === null || a === b) continue;
+      if (this.parentKey(scope, b, right[1], a, left[1]) || this.parentKey(scope, a, left[1], b, right[1])) {
+        scope.equal.push([a, left[1], b, right[1]]);
+      }
+    }
+    return scope;
+  }
+
+  // La colonne x de la relation child référence-t-elle la clé y de la relation parent, dont la
+  // requête ne lit aucune autre colonne ?
+  parentKey(scope, child, x, parent, y) {
+    const { sel } = scope;
+    const bare = (m) => this.t[m][1].replace(/^"|"$/g, "").toUpperCase();
+    const table = (i) => (sel.from[i].table !== null ? bare(sel.from[i].table) : null);
+    const foreign = this.schema?.()[FOREIGN]?.();
+    if (!foreign) return true;   // clés inconnues : dans le doute, pas de refus
+    if (!foreign.some((f) => f.table === table(child) && f.column === x &&
+        f.parent === table(parent) && (f.key === null || f.key === y))) return false;
+    const [from, to] = sel.region("FROM");
+    for (let m = sel.k + 1; m < sel.end; m++) {
+      if (m >= from && m < to) continue;
+      if (!["id", "qid"].includes(this.t[m][0]) || this.isOp(m - 1, ".") || this.isWord(m - 1, "AS")) continue;
+      const qual = this.isOp(m + 1, ".") ? bare(m) : null;
+      const name = qual !== null ? (this.isOp(m + 2, "*") ? "*" : bare(m + 2)) : bare(m);
+      if (name !== y && this.relationOf(scope, qual, name) === parent) return false;
+    }
+    return true;
+  }
+
+  // Rang dans le FROM de la relation de la colonne q.name (q null : sans qualificatif), null si
+  // ce n'est pas sûr (table dérivée, WITH, table absente du schéma, USING, NATURAL).
+  relationOf(scope, q, name) {
+    if (!scope) return null;
+    const bare = (k) => this.t[k][1].replace(/^"|"$/g, "").toUpperCase();
+    const from = scope.sel.from;
+    if (q !== null) {
+      const i = from.findIndex((rel) => (rel.alias !== null ? bare(rel.alias) : rel.table !== null ? bare(rel.table) : null) === q.replace(/^"|"$/g, ""));
+      return i < 0 ? null : i;
+    }
+    if (scope.merged || !this.schema) return null;
+    scope.columns ??= (() => {
+      const schema = new Map(Object.entries(this.schema() ?? {}).map(([n, cols]) => [n.toUpperCase(), new Set(cols.map((c) => c.toUpperCase()))]));
+      const ctes = new Set(this.reading().ctes.map((c) => bare(c.name)));
+      return from.map((rel) => (rel.table !== null && rel.schema === null && !ctes.has(bare(rel.table)) ? schema.get(bare(rel.table)) ?? null : null));
+    })();
+    if (scope.columns.some((c) => c === null)) return null;
+    const hits = scope.columns.flatMap((c, i) => (c.has(name) ? [i] : []));
+    return hits.length === 1 ? hits[0] : null;
+  }
+
+  equated(scope, a, x, b, y) {
+    return a !== null && b !== null && b !== undefined && !!scope?.equal.some(([i, c, j, d]) =>
+      (i === a && c === x && j === b && d === y) || (i === b && c === y && j === a && d === x));
+  }
+
+  // Relations des noms de colonnes de [a, b[, dans l'ordre du texte.
+  originsOf(scope, a, b) {
+    const out = [];
+    for (let m = a; m < b; m++) {
+      if (!["id", "qid"].includes(this.t[m][0])) continue;
+      if (this.isOp(m + 1, ".") && m + 2 < b) { out.push(this.relationOf(scope, this.t[m][1].toUpperCase(), this.t[m + 2][1].replace(/^"|"$/g, "").toUpperCase())); m += 2; continue; }
+      out.push(this.relationOf(scope, null, this.t[m][1].replace(/^"|"$/g, "").toUpperCase()));
+    }
+    return out;
+  }
+
+  // [a, b[ est-elle une expression du GROUP BY (keys) ? Les qualificatifs peuvent manquer d'un
+  // côté, pas désigner deux relations différentes (a.x + 1 et b.x + 1).
+  isKey(keys, a, b) {
+    const bare = this.norm(a, b, true);
+    if (!keys.has(this.norm(a, b)) && !keys.has(bare)) return false;
+    const origins = keys.origins?.get(bare);
+    if (!origins || keys.scope.equal.length) return true;
+    const mine = this.originsOf(keys.scope, a, b);
+    return origins.some((list) => list.length !== mine.length || list.every((rel, i) => sameRelation(rel, mine[i])));
+  }
+
+  // Priorité de l'opérateur le moins prioritaire de [a, b[, hors parenthèses et CASE : 1 pour
+  // + - ||, 2 pour * /, 3 sans opérateur à deux opérandes.
+  weakest(a, b) {
+    let depth = 0, low = 3;
+    for (let m = a; m < b; m++) {
+      if (this.isOp(m, "(") || this.isWord(m, "CASE")) depth++;
+      else if (this.isOp(m, ")") || this.isWord(m, "END")) depth--;
+      else if (depth === 0 && m > a && this.isOp(m, "+", "-", "||", "*", "/")) low = Math.min(low, this.isOp(m, "*", "/") ? 2 : 1);
+    }
+    return low;
+  }
+
+  // Fin de l'expression du GROUP BY (keys) reprise à partir de m dans [a, b[, null sans elle :
+  // g + 1 est un opérande de g + 1 + COUNT(*), mais pas de 1 + g + 1, ni de g + 1 * 2 (Oracle
+  // compare des sous-expressions, lues de gauche à droite avec la priorité des opérateurs).
+  groupedPart(a, m, b, keys) {
+    if (!keys.size) return null;
+    const before = m > a && this.isOp(m - 1, "+", "-", "||", "*", "/");
+    let text = "", end = null;
+    for (let e = m; e < b; e++) {
+      text += this.norm(e, e + 1);
+      const bare = this.norm(m, e + 1, true);
+      if (![...keys].some((k) => k.startsWith(text) || k.startsWith(bare) || k.startsWith(bare + "."))) {
+        // « e . » : le qualificatif n'est retiré qu'une fois le nom de colonne lu.
+        if (!this.isOp(e, ".") && !this.isOp(e + 1, ".")) break;
+        continue;
+      }
+      if (e === m || !this.isKey(keys, m, e + 1) || this.isOp(e + 1, ".")) continue;
+      const low = this.weakest(m, e + 1);
+      if (before && (this.isOp(m - 1, "*", "/") ? low < 3 : low < 2)) continue;
+      if (this.isOp(e + 1, "*", "/") && low < 2) continue;
+      end = e + 1;
+    }
+    return end;
   }
 
   checkBlock(k) {
@@ -964,6 +1115,9 @@ class Checker extends Rewriter {
       }
     }
     const keys = new Set(), columns = [];
+    keys.scope = this.groupScope(sel);
+    keys.origins = new Map();
+    const origin = (text, rels) => keys.origins.set(text, [...(keys.origins.get(text) ?? []), rels]);
     if (group) {
       let exprs = [];
       for (const [s, e] of this.splitTop(group[0], group[1])) {
@@ -978,15 +1132,29 @@ class Checker extends Rewriter {
       }
       for (const [s, e] of exprs) {
         keys.add(this.norm(s, e)).add(this.norm(s, e, true));
+        origin(this.norm(s, e, true), this.originsOf(keys.scope, s, e));
+        // a + b et b + a, a * b et b * a : la même expression pour Oracle.
+        const signs = [];
+        for (let m = s + 1, depth = 0; m < e; m++) {
+          depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
+          if (depth === 0 && this.isOp(m, "+", "-", "||", "*", "/")) signs.push(m);
+        }
+        if (signs.length === 1 && this.isOp(signs[0], "+", "*")) {
+          const swapped = this.norm(signs[0] + 1, e, true) + this.t[signs[0]][1] + this.norm(s, signs[0], true);
+          keys.add(swapped);
+          origin(swapped, [...this.originsOf(keys.scope, signs[0] + 1, e), ...this.originsOf(keys.scope, s, signs[0])]);
+        }
         if (e - s === 1 && ["id", "qid"].includes(this.t[s][0])) {
-          columns.push([null, this.t[s][1].toUpperCase().replace(/^"|"$/g, "")]);
+          const name = this.t[s][1].toUpperCase().replace(/^"|"$/g, "");
+          columns.push([null, name, this.relationOf(keys.scope, null, name)]);
         } else if (e - s === 3 && this.isOp(s + 1, ".")) {
-          columns.push([this.t[s][1].toUpperCase(), this.t[s + 2][1].toUpperCase().replace(/^"|"$/g, "")]);
+          const qual = this.t[s][1].toUpperCase(), name = this.t[s + 2][1].toUpperCase().replace(/^"|"$/g, "");
+          columns.push([qual, name, this.relationOf(keys.scope, qual, name)]);
         }
       }
     }
     for (const [s, e, alias] of items) {
-      if (keys.has(this.norm(s, e)) || keys.has(this.norm(s, e, true)) ||
+      if (this.isKey(keys, s, e) ||
           (alias && columns.some(([q, n]) => q === null && n === alias.replace(/^"|"$/g, "")))) continue;
       const name = this.uncovered(s, e, keys, columns);
       if (name) {
@@ -1000,12 +1168,36 @@ class Checker extends Rewriter {
     if (having) {
       // Oracle 23ai admet dans HAVING les alias de colonne du SELECT (« HAVING nb > 1 »).
       const aliases = items.filter(([, , a]) => a).map(([, , a]) => [null, a.replace(/^"|"$/g, "")]);
-      const name = this.uncovered(having[0], having[1], keys, columns.concat(aliases));
+      // Une fonction analytique dans HAVING : ORA-30483, donnée à l'exécution (error-explain.js).
+      const window = this.t.slice(...having).some((t, i) => this.isWord(having[0] + i, "OVER"));
+      const name = window ? null : this.uncovered(having[0], having[1], keys, columns.concat(aliases));
       if (name) return err(ORA_00979(name, "dans HAVING, une colonne doit être groupée ou agrégée"));
     }
     const subquery = this.groupedSubqueries(sel, group, having, columns);
     if (subquery) return subquery;
-    return this.distinctOrder(sel);
+    const distinct = this.distinctOrder(sel);
+    if (distinct || !group) return distinct;
+    // Tri d'une requête qui regroupe : numéro, alias du SELECT, expression groupée ou agrégat.
+    const aliases = items.filter(([, , a]) => a).map(([, , a]) => [null, a.replace(/^"|"$/g, "").toUpperCase()]);
+    for (const [s, e] of this.sortKeys(sel)) {
+      const name = this.uncovered(s, e, keys, columns.concat(aliases));
+      if (name) return err(ORA_00979(name, "ORDER BY trie les groupes : il ne lit que des colonnes du GROUP BY, des agrégats ou des alias du SELECT"));
+    }
+    return null;
+  }
+
+  // Clés de tri [a, b[ de la requête sel, sans ASC, DESC ni NULLS FIRST / LAST. Aucune après une
+  // opération ensembliste : le tri est celui de l'ensemble.
+  sortKeys(sel) {
+    const order = sel.region("ORDER", 2);
+    if (!order) return [];
+    const setOp = (m) => m >= 0 && this.isWord(m, ...SET_OPS, "ALL");
+    if (setOp(sel.end) || setOp(sel.k - 1) || (sel.k > 0 && this.isOp(sel.k - 1, "(") && setOp(sel.k - 2))) return [];
+    return this.splitTop(...order).map(([s, e]) => {
+      if (this.isWord(e - 2, "NULLS") && this.isWord(e - 1, "FIRST", "LAST")) e -= 2;
+      if (this.isWord(e - 1, "ASC", "DESC")) e--;
+      return [s, e];
+    });
   }
 
   // Sous-requêtes d'une requête qui regroupe. Sans GROUP BY (ou GROUP BY ()), Oracle refuse toute
@@ -1091,10 +1283,7 @@ class Checker extends Rewriter {
   // opération ensembliste (le tri est celui de l'ensemble), ni avec * ou une sous-requête.
   distinctOrder(sel) {
     if (!this.isWord(sel.k + 1, "DISTINCT", "UNIQUE")) return null;
-    const order = sel.region("ORDER", 2);
-    if (!order) return null;
-    const setOp = (m) => m >= 0 && this.isWord(m, ...SET_OPS);
-    if (setOp(sel.end) || setOp(sel.k - 1) || (sel.k > 0 && this.isOp(sel.k - 1, "(") && setOp(sel.k - 2))) return null;
+    const order = this.sortKeys(sel);
     const items = sel.items;
     if (items.some(([, e]) => this.isOp(e - 1, "*"))) return null;
     const keys = new Set(items.map(([s, e]) => this.norm(s, e)));
@@ -1106,9 +1295,7 @@ class Checker extends Rewriter {
         columns.push([null, this.t[last][1].toUpperCase().replace(/^"|"$/g, "")]);
       }
     }
-    for (let [s, e] of this.splitTop(...order)) {
-      if (this.isWord(e - 2, "NULLS") && this.isWord(e - 1, "FIRST", "LAST")) e -= 2;
-      if (this.isWord(e - 1, "ASC", "DESC")) e--;
+    for (const [s, e] of order) {
       if (e - s === 1 && this.t[s][0] === "num") continue;
       if (this.t.slice(s, e).some((t) => t[0] === "id" && t[1].toUpperCase() === "SELECT")) continue;
       if (keys.has(this.norm(s, e))) continue;        // l'expression même de la liste
@@ -1931,7 +2118,7 @@ export function checkOracle(sql, known = null, schema = null) {
   // ROLLUP, CUBE, GROUPING SETS : contrôlés sur la liste de leurs expressions (oracle-grouping.js).
   const empty = emptyGrouping(sql);
   if (empty) return empty;
-  const checker = new Checker(flattenGrouping(sql));
+  const checker = new Checker(flattenGrouping(unwrapGroupBy(sql)));
   checker.known = known instanceof Set ? known : null;
   checker.schema = typeof schema === "function" ? schema : null;
   return checker.runChecks();
@@ -2378,7 +2565,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(sql))))))))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(sql)))))))))))))));
 }
 
 // Alias de colonne ou de table et noms de WITH qu'Oracle admet mais qui sont des mots-clés de

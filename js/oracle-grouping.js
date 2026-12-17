@@ -77,6 +77,29 @@ function members(r, [s, e]) {
   return [[s, e]];
 }
 
+// GROUP BY (a, b), (c) : Oracle lit a, b, c ; SQLite refuse une liste entre parenthèses, et les
+// contrôles comparent les expressions sans elles. Laissés tels quels : () et ((a, b)), qu'Oracle refuse.
+export function unwrapGroupBy(sql) {
+  if (!/\bGROUP\s+BY\b[^;]*\(/i.test(sql)) return sql;
+  const r = new Rewriter(sql);
+  const cuts = [];
+  for (const sel of r.reading().selects) {
+    const g = sel.region("GROUP", 2);
+    for (let [s, e] of g ? r.splitTop(...g) : []) {
+      for (let depth = 0; e - s > 2 && r.isOp(s, "(") && r.matchParen(s, e) === e - 1 && !r.isWord(s + 1, "SELECT", "WITH"); depth++) {
+        const list = r.splitTop(s + 1, e - 1).length > 1;
+        if (list && depth > 0) break;
+        cuts.push(r.t[s], r.t[e - 1]);
+        if (list) break;
+        s++; e--;
+      }
+    }
+  }
+  let out = sql;
+  for (const [, , a, b] of cuts.sort((x, y) => y[2] - x[2])) out = `${out.slice(0, a)} ${out.slice(b)}`;
+  return out;
+}
+
 export function flattenGrouping(sql) {
   if (!has(sql)) return sql;
   const r = new Rewriter(sql);

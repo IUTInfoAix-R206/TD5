@@ -113,6 +113,16 @@ export function checkClauses(r) {
   for (const sel of reading.selects) {
     const limit = limitClause(r, reading, sel);
     if (limit) return limit;
+    // WHERE après GROUP BY ou HAVING : ORA-03048, avant tout contrôle du regroupement.
+    const late = Math.min(sel.clauses.GROUP ?? Infinity, sel.clauses.HAVING ?? Infinity);
+    const hierarchy = "START" in sel.clauses || "CONNECT" in sel.clauses;   // voir hierarchyOrder
+    for (let m = late + 1, depth = 0; !hierarchy && m < sel.end; m++) {
+      depth += (r.isOp(m, "(") ? 1 : 0) - (r.isOp(m, ")") ? 1 : 0);
+      if (depth === 0 && r.isWord(m, "WHERE")) {
+        return `${r.notValid(m).split(" - ")[0]} - WHERE s'écrit avant GROUP BY : il choisit les lignes avant le ` +
+          "regroupement (une condition sur les groupes s'écrit dans HAVING).";
+      }
+    }
     // Clause écrite deux fois au premier niveau du bloc.
     const seen = new Set();
     for (let m = sel.k + 1, depth = 0; m < sel.end; m++) {

@@ -24,6 +24,9 @@ import { Rewriter } from "./oracle-compat.js";
 // Clé symbole : la forme { table: [colonnes] } ne change pas, et une table nommée types ne la masque pas.
 export const TYPES = Symbol("types déclarés");
 
+// Clés étrangères d'une colonne : schema[FOREIGN] = () => [{ table, column, parent, key }] (majuscules).
+export const FOREIGN = Symbol("clés étrangères");
+
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 const COMPARE = ["=", "<>", "!=", "^=", "<", ">", "<=", ">="];
 const JOIN_HEAD = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "CROSS"];
