@@ -40,6 +40,7 @@ import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
 import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
 import { checkTypes, rewriteCommaJoins, oraNumText } from "./oracle-types.js";
+import { emptyGrouping, flattenGrouping, rewriteGrouping } from "./oracle-grouping.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
 export { FUNCTIONS, AGGREGATES };
@@ -1508,7 +1509,10 @@ export function schemaPrefixError(schema, name, created) {
 // colonne d'une vraie colonne ; sans elle, l'emploi des alias hors de leurs clauses n'est pas
 // contrôlé.
 export function checkOracle(sql, known = null, schema = null) {
-  const checker = new Checker(sql);
+  // ROLLUP, CUBE, GROUPING SETS : contrôlés sur la liste de leurs expressions (oracle-grouping.js).
+  const empty = emptyGrouping(sql);
+  if (empty) return empty;
+  const checker = new Checker(flattenGrouping(sql));
   checker.known = known instanceof Set ? known : null;
   checker.schema = typeof schema === "function" ? schema : null;
   return checker.runChecks();
@@ -1955,7 +1959,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteClauseOrder(rewriteCommaJoins(sql)))))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(rewriteClauseOrder(rewriteCommaJoins(sql))))))))))));
 }
 
 // DROP TABLE|VIEW IF EXISTS S.T : la page n'a pas d'autre schéma, Oracle ne fait rien.
