@@ -611,6 +611,8 @@ function strictFirst(sql, strict, schema) {
   const q = new Query(sql);
   const lexical = lexicalError(q);
   if (lexical) return lexical;
+  // JOIN absent ou mal écrit après INNER, LEFT… : l'erreur d'Oracle le dit déjà (oracle-syntax.js).
+  if (/^ORA-(?:02000: missing JOIN|00905)/.test(strict)) return strict;
   const typo = misspelledKeyword(q, schema() ?? {});
   return typo ?? strict;
 }
@@ -800,6 +802,14 @@ function explain(sql, message, schema) {
   if ((m = /sub-select returns (\d+) columns - expected 1/i.exec(message))) {
     return `ORA-00913: too many values - la sous-requête renvoie ${m[1]} colonnes alors qu'il n'en faut ` +
       "qu'une ici : gardez une seule colonne dans son SELECT, ou comparez une liste, (a, b) IN (SELECT a, b …).";
+  }
+  if ((m = /IN\(\.\.\.\) element has (\d+) terms? - expected (\d+)/i.exec(message))) {
+    // Oracle lit un élément sans parenthèses de liste comme une valeur seule.
+    return +m[1] === 1
+      ? `ORA-00906: missing left parenthesis - chaque élément de la liste compare ${m[2]} valeurs : ` +
+        `écrivez-le entre parenthèses, (a, b) IN ((1, 'x'), (2, 'y')).`
+      : `${+m[1] < +m[2] ? "ORA-00947: not enough values" : "ORA-00913: too many values"} - chaque élément ` +
+        `de la liste doit avoir ${m[2]} valeurs, comme la liste comparée.`;
   }
   if (/row value misused/i.test(message)) {
     return "ORA-00913: too many values - une sous-requête comparée par =, <, > … doit renvoyer une seule " +

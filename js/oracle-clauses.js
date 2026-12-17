@@ -23,7 +23,49 @@ const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 // ── HAVING avant GROUP BY ────────────────────────────────────────────────────
 
 export function rewriteClauseOrder(sql) {
-  return reorder(rewriteUnique(sql));
+  return reorder(rewriteLoneHaving(rewriteGroupConstants(rewriteUnique(sql))));
+}
+
+// HAVING sans GROUP BY ni agrégat dans le bloc : Oracle le lit comme un WHERE (les contrôles
+// stricts ont refusé toute colonne qu'il lirait, ORA-00979) ; SQLite le refuse.
+function rewriteLoneHaving(sql) {
+  if (!/\bHAVING\b/i.test(sql)) return sql;
+  const r = new Rewriter(sql);
+  const q = r.reading();
+  const edits = [];
+  for (const sel of q.selects) {
+    const having = sel.region("HAVING");
+    if (!having || sel.region("GROUP", 2)) continue;
+    let counted = false;
+    for (let m = sel.k + 1; m < having[1]; m++) {
+      if (q.selectOf(m) === sel && r.isWord(m, ...AGGREGATES) && r.isOp(m + 1, "(")) counted = true;
+    }
+    if (counted) continue;
+    const at = sel.clauses.HAVING;
+    const where = sel.region("WHERE");
+    if (where) {
+      edits.push([r.t[at][2], r.t[at][3], ") AND"], [r.t[where[0]][2], r.t[where[0]][2], "("]);
+    } else {
+      edits.push([r.t[at][2], r.t[at][3], "WHERE"]);
+    }
+  }
+  for (const [a, b, text] of edits.sort((x, y) => y[0] - x[0])) sql = sql.slice(0, a) + text + sql.slice(b);
+  return sql;
+}
+
+// Nombre seul dans GROUP BY : Oracle regroupe par cette constante (GROUP BY 1 : un seul groupe),
+// SQLite par la colonne de ce rang ; « 1+0 » est une constante pour les deux.
+function rewriteGroupConstants(sql) {
+  if (!/\bGROUP\s+BY\b/i.test(sql)) return sql;
+  const r = new Rewriter(sql);
+  const ends = [];
+  for (const sel of r.reading().selects) {
+    const group = sel.region("GROUP", 2);
+    if (!group) continue;
+    for (const [a, b] of r.splitTop(...group)) if (b - a === 1 && r.t[a][0] === "num") ends.push(r.t[a][3]);
+  }
+  for (const end of ends.sort((x, y) => y - x)) sql = `${sql.slice(0, end)}+0${sql.slice(end)}`;
+  return sql;
 }
 
 // UNIQUE après SELECT, ou en tête des arguments d'un agrégat (COUNT(UNIQUE x)) : DISTINCT.

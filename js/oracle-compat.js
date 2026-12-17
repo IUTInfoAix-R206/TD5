@@ -39,6 +39,7 @@ import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
 import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
 import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
+import { checkSyntax } from "./oracle-syntax.js";
 import { checkTypes, rewriteCommaJoins, oraNumText } from "./oracle-types.js";
 import { emptyGrouping, flattenGrouping, rewriteGrouping } from "./oracle-grouping.js";
 
@@ -200,7 +201,7 @@ export class Rewriter {
     const [kind, text] = this.t[k];
     const word = text.toUpperCase();
     const what = kind === "num" ? `ORA-03047: number '${text}'`
-      : kind === "id" && !KEYWORDS.has(word) ? `ORA-03049: SQL keyword '${word}'`
+      : kind === "id" && !RESERVED.has(word) ? `ORA-03049: SQL keyword '${word}'`
         : `ORA-03048: SQL reserved word '${kind === "id" ? word : text}'`;
     return `${what} is not syntactically valid following '${this.before(k)}'`;
   }
@@ -642,8 +643,10 @@ export class Rewriter {
 
 const CONSTANTS = new Set(`
   NULL TRUE FALSE SYSDATE SYSTIMESTAMP CURRENT_DATE CURRENT_TIMESTAMP USER LEVEL ROWNUM
-  LEADING TRAILING BOTH INTERVAL
+  LEADING TRAILING BOTH INTERVAL LOCALTIMESTAMP DBTIMEZONE SESSIONTIMEZONE
 `.split(/\s+/).filter(Boolean));
+// Pseudo-colonnes : jamais une colonne inconnue (unknownColumn).
+const PSEUDO_COLUMNS = new Set([...CONSTANTS, "ROWID", "UID", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "ORA_ROWSCN"]);
 // Opérateurs et pseudo-colonnes propres aux requêtes hiérarchiques, avec LEVEL (isLevel).
 const HIER_OPS = ["PRIOR", "CONNECT_BY_ROOT", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "SYS_CONNECT_BY_PATH"];
 const ORA_00979 = (name, where) => `ORA-00979: "${name}": must appear in the GROUP BY clause or be used in an ` +
@@ -888,8 +891,35 @@ class Checker extends Rewriter {
     const having = sel.region("HAVING");
     const nested = this.nestedChecks(sel, group, having);
     if (nested !== undefined) return nested;
-    const aggregated = group !== null || items.some(([s, e]) => this.hasAggregate(s, e));
+    // GROUP BY : un agrégat, ou l'alias d'un agrégat du SELECT (Oracle 23ai lit les alias dans
+    // GROUP BY) : ORA-00934.
+    for (const [s, e] of group ? this.splitTop(...group) : []) {
+      const alias = e - s === 1 && items.find(([, , a]) => a && a.replace(/^"|"$/g, "").toUpperCase() ===
+        this.t[s][1].replace(/^"|"$/g, "").toUpperCase());
+      if (this.hasAggregate(s, e) || (alias && this.hasAggregate(alias[0], alias[1]))) {
+        return "ORA-00934: group function is not allowed here - GROUP BY définit les groupes avant " +
+          "tout calcul : il porte sur des colonnes, pas sur COUNT, SUM… (ni sur l'alias d'un agrégat).";
+      }
+    }
+    // Un HAVING sans GROUP BY fait de la table un seul groupe.
+    const aggregated = group !== null || having !== null || items.some(([s, e]) => this.hasAggregate(s, e));
     if (!aggregated) return null;
+    // GROUP BY 1 : Oracle regroupe par la constante, et le dit par ORA-03162 au lieu d'ORA-00979.
+    const positional = group !== null && this.splitTop(...group).some(([s, e]) => e - s === 1 && this.t[s][0] === "num");
+    const err = (message) => this.unknownColumn(message) ??
+      (positional ? message.replace(/^ORA-00979/, "ORA-03162") : message);
+    if (!group && having) {
+      const name = this.uncovered(having[0], having[1], new Set(), []);
+      if (name) return err(ORA_00979(name, "un HAVING sans GROUP BY fait de la table un seul groupe : " +
+        "une colonne n'y est lue que dans un agrégat (ou ajoutez GROUP BY)"));
+      const counted = items.some(([s, e]) => this.hasAggregate(s, e)) || this.hasAggregate(having[0], having[1]);
+      if (!counted) return null;
+      const star = items.find(([s, e]) => this.isOp(e - 1, "*"));
+      if (star) {
+        return "ORA-00937: not a single-group group function - avec un HAVING sans GROUP BY, le résultat " +
+          "est une seule ligne : SELECT * n'y a pas de sens ; nommez des agrégats (COUNT(*), MAX(…)).";
+      }
+    }
     const keys = new Set(), columns = [];
     if (group) {
       let exprs = [];
@@ -918,19 +948,47 @@ class Checker extends Rewriter {
       const name = this.uncovered(s, e, keys, columns);
       if (name) {
         if (group === null) {
-          return `ORA-00937: not a single-group group function - « ${name} » n'est pas agrégé : ` +
-            "ajoutez un GROUP BY sur cette colonne ou retirez-la du SELECT";
+          return err(`ORA-00937: not a single-group group function - « ${name} » n'est pas agrégé : ` +
+            "ajoutez un GROUP BY sur cette colonne ou retirez-la du SELECT");
         }
-        return ORA_00979(name, "toute colonne du SELECT hors fonction d'agrégat doit figurer dans le GROUP BY");
+        return err(ORA_00979(name, "toute colonne du SELECT hors fonction d'agrégat doit figurer dans le GROUP BY"));
       }
     }
     if (having) {
       // Oracle 23ai admet dans HAVING les alias de colonne du SELECT (« HAVING nb > 1 »).
       const aliases = items.filter(([, , a]) => a).map(([, , a]) => [null, a.replace(/^"|"$/g, "")]);
       const name = this.uncovered(having[0], having[1], keys, columns.concat(aliases));
-      if (name) return ORA_00979(name, "dans HAVING, une colonne doit être groupée ou agrégée");
+      if (name) return err(ORA_00979(name, "dans HAVING, une colonne doit être groupée ou agrégée"));
     }
     return null;
+  }
+
+  // Colonne d'un refus de regroupement (ORA-00979, 00937) qui n'existe nulle part : Oracle dit
+  // d'abord ORA-00904. Seulement si toutes les tables de l'instruction sont connues du schéma.
+  unknownColumn(message) {
+    const m = /^ORA-\d+: (?:"([^"]+)"|[^«]*« ([^»]+) »)/.exec(message);
+    if (!m || !this.schema) return null;
+    const col = (m[1] ?? m[2]).toUpperCase();
+    if (PSEUDO_COLUMNS.has(col)) return null;
+    const schema = this.schema();
+    const tables = new Map(Object.keys(schema).map((t) => [t.toUpperCase(), schema[t]]));
+    const q = this.reading();
+    const ctes = new Set(q.ctes.map((c) => this.t[c.name][1].replace(/^"|"$/g, "").toUpperCase()));
+    const known = new Set();
+    for (const rel of q.relations) {
+      if (rel.table === null) continue;
+      const table = this.t[rel.table][1].replace(/^"|"$/g, "").toUpperCase();
+      if (ctes.has(table)) continue;
+      if (!tables.has(table)) return null;
+    }
+    for (const cols of tables.values()) for (const c of cols) known.add(c.toUpperCase());
+    for (const sel of q.selects) for (const [, , a] of sel.items) if (a) known.add(a.replace(/^"|"$/g, "").toUpperCase());
+    for (const c of q.ctes) for (const k of c.columns) known.add(this.t[k][1].replace(/^"|"$/g, "").toUpperCase());
+    if (known.has(col)) return null;
+    const hint = /^[0-9]/.test(col)
+      ? `entre guillemets doubles, ${col} est un nom de colonne : un nombre s'écrit sans guillemets (${col})`
+      : `aucune table de la requête n'a de colonne ${col}`;
+    return `ORA-00904: "${col}": invalid identifier - ${hint}.`;
   }
 
   // Agrégats imbriqués (codes d'Oracle 23ai) : trois niveaux ou un agrégat imbriqué dans HAVING
@@ -1353,6 +1411,10 @@ class Checker extends Rewriter {
       }
       // Alias de table : un mot réservé juste après une table ou une table dérivée du FROM.
       const frm = sel.region("FROM");
+      for (const { table } of sel.from) {
+        // TABLE(…) : collection, pas un nom de table.
+        if (table !== null && reserved(table) && !this.isOp(table + 1, "(")) return `ORA-00903: invalid table name${hint(table)}`;
+      }
       for (const { start, after: m } of sel.from) {
         if (m === null || m >= frm[1] || !reserved(m) || this.isWord(m, "ON", "AS") ||
             (this.isWord(m, "WITH") && this.isWord(m + 1, "READ", "CHECK"))) continue;
@@ -1430,7 +1492,7 @@ class Checker extends Rewriter {
   }
 
   runChecks() {
-    const foreign = this.foreignOperators() ?? checkClauses(this) ?? checkRecursive(this);
+    const foreign = checkSyntax(this) ?? this.foreignOperators() ?? checkClauses(this) ?? checkRecursive(this);
     if (foreign) return foreign;
     const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames();
     if (prefixed) return prefixed;
