@@ -19,16 +19,24 @@ import { TYPES } from "./oracle-types.js";
 
 // ── Schéma ───────────────────────────────────────────────────────────────────
 
-// Tables et vues de la base SQLite ouverte (hors tables internes de la simulation).
+// Tables et vues de la base SQLite ouverte (hors tables internes de la simulation), avec ses tables
+// temporaires : le dictionnaire de la session (User_Tables…, Tab) y est.
+const TEMPORARY = Symbol("tables temporaires");
+
 export function schemaOf(db) {
   const out = {};
   // Types déclarés, sous la clé symbole TYPES (oracle-types.js) : { table: [colonnes] } ne change pas.
   const types = {};
   out[TYPES] = types;
+  // Tables temporaires (le dictionnaire de la session) : absentes des listes proposées à l'étudiant.
+  const temporary = new Set();
+  out[TEMPORARY] = temporary;
   try {
-    const res = db.exec("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')" +
+    const res = db.exec("SELECT name, temp FROM (SELECT name, type, 0 AS temp FROM sqlite_master UNION ALL" +
+      " SELECT name, type, 1 FROM sqlite_temp_master) WHERE type IN ('table', 'view')" +
       " AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'ora\\_\\_%' ESCAPE '\\' AND name <> 'DUAL'");
-    for (const [name] of res.length ? res[0].values : []) {
+    for (const [name, temp] of res.length ? res[0].values : []) {
+      if (temp) temporary.add(name);
       try {
         const info = db.exec(`PRAGMA table_info("${String(name).replace(/"/g, '""')}")`);
         out[name] = info.length ? info[0].values.map((r) => r[1]) : [];
@@ -264,9 +272,12 @@ const RECURSIVE_WINDOW = "Une fonction analytique (… OVER (…)) dans l'étape
 const NOT_SIMULATED = [
   [/\bROWNUM\b/i, "ROWNUM n'est pas simulé : utilisez FETCH FIRST n ROWS ONLY (après ORDER BY)."],
   [/\(\s*\+\s*\)/, "La jointure externe (+) n'est pas simulée : utilisez LEFT JOIN … ON …."],
-  [/\b(USER|ALL|DBA)_(TABLES|TAB_COLUMNS|CONSTRAINTS|CONS_COLUMNS|OBJECTS|VIEWS|INDEXES)\b/i,
-    "Les vues du dictionnaire de données Oracle ne sont pas simulées : exécutez cette requête sous Oracle."],
 ];
+// Vue du dictionnaire citée et absente de la base (pages des TD ; ALL_, DBA_ et USER_INDEXES dans la
+// session, qui simule les autres) : l'erreur de SQLite n'en dit rien d'utile.
+const DICTIONARY_VIEW = /\b(?:USER|ALL|DBA)_(?:TABLES|TAB_COLUMNS|CONSTRAINTS|CONS_COLUMNS|OBJECTS|VIEWS|INDEXES)\b/gi;
+const DICTIONARY_NOT_SIMULATED = "Les vues du dictionnaire de données Oracle ne sont pas simulées ici : " +
+  "exécutez cette requête sous Oracle.";
 
 // ── Colonnes et tables ───────────────────────────────────────────────────────
 
@@ -430,9 +441,10 @@ function qualified(q, schema, qualifier, col) {
 function noTable(schema, name) {
   const bare = name.replace(/^(main|temp)\./i, "");
   const head = `ORA-00942: table or view "${up(bare)}" does not exist`;
-  const tables = Object.keys(schema).sort((a, b) => a.localeCompare(b));
-  const near = closest(bare, tables);
+  const names = Object.keys(schema).sort((a, b) => a.localeCompare(b));
+  const near = closest(bare, names);
   if (near) return `${head} - vouliez-vous dire ${near} ?`;
+  const tables = names.filter((n) => !schema[TEMPORARY]?.has(n));
   return tables.length ? `${head} - tables de la base : ${tables.join(", ")}.` : head;
 }
 
@@ -762,6 +774,8 @@ function explain(sql, message, schema) {
       "ou suppression d'une ligne encore référencée.";
   }
   for (const [re, hint] of NOT_SIMULATED) if (re.test(code)) return hint;
+  const present = new Set(Object.keys(db()).map(up));
+  if ((code.match(DICTIONARY_VIEW) ?? []).some((v) => !present.has(up(v)))) return DICTIONARY_NOT_SIMULATED;
   const q = new Query(sql);
   const lexical = lexicalError(q);
   if (lexical) return lexical;

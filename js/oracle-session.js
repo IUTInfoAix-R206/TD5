@@ -74,14 +74,20 @@ const IDENT_RE = /^[A-Za-z_À-ɏ][A-Za-z0-9_$#À-ɏ]*$/;
 export const DICTIONARY = [
   ["User_Tables", ["table_Name", "tablespace_Name"]],
   ["User_Tab_Columns", ["table_Name", "column_Name", "data_Type", "data_Length",
-    "data_Precision", "data_Scale", "nullable", "column_Id"]],
+    "data_Precision", "data_Scale", "nullable", "column_Id", "domain_Owner", "domain_Name"]],
   ["User_Constraints", ["constraint_Name", "constraint_Type", "table_Name", "search_Condition",
     "r_Constraint_Name", "status", "deferrable", "deferred"]],
-  ["User_Cons_Columns", ["constraint_Name", "table_Name", "column_Name", "position"]],
+  // domain_Owner, domain_Name : toujours NULL (pas de domaine), communs aux deux vues comme sous
+  // Oracle 23ai : un NATURAL JOIN de User_Cons_Columns et User_Tab_Columns ne rend aucune ligne.
+  ["User_Cons_Columns", ["constraint_Name", "table_Name", "column_Name", "position", "domain_Owner", "domain_Name"]],
   ["User_Objects", ["object_Name", "object_Type", "status"]],
   ["User_Views", ["view_Name", "text"]],
+  // TAB : tables et vues de l'utilisateur (vue historique d'Oracle).
+  ["Tab", ["tname", "tabtype", "clusterid"]],
 ];
 const DICTIONARY_KEYS = DICTIONARY.map(([name]) => name.toUpperCase());
+// TAB n'est qu'un synonyme public : l'étudiant peut créer sa table ou sa vue TAB, qui le masque.
+const SYNONYMS = ["TAB"];
 
 const [US, RS, GS] = ["\x1f", "\x1e", "\x1d"];   // séparateurs de canon.js
 
@@ -835,7 +841,7 @@ export class Session {
         sql = `${p.src.slice(0, p.t[named][3])} AS ${p.src.slice(p.t[p.k][2])}`;
         if (verb === "DELETE" && named === 1) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;
       }
-      if (DICTIONARY_KEYS.includes(target.toUpperCase())) {
+      if (this.isDictionary(target)) {
         fail("ORA-01031: insufficient privileges - le dictionnaire ne se modifie pas");
       }
       if (!find(this.tables, target) && !find(this.views, target)) {
@@ -885,7 +891,7 @@ export class Session {
     for (const { intos } of branches) {
       for (const { table } of intos) {
         const name = unquote(table.replace(/^.*\./, ""));
-        if (DICTIONARY_KEYS.includes(name.toUpperCase())) {
+        if (this.isDictionary(name)) {
           fail("ORA-01031: insufficient privileges - le dictionnaire ne se modifie pas");
         }
         if (!find(this.tables, name) && !find(this.views, name)) fail(this.noTable(name));
@@ -1197,12 +1203,26 @@ export class Session {
     return find(this.tables, name) ?? fail(this.noTable(name));
   }
 
+  // Vue du dictionnaire (lecture seule), sauf un synonyme que masque un objet de l'étudiant.
+  isDictionary(name) {
+    const key = name.toUpperCase();
+    return DICTIONARY_KEYS.includes(key) && !this.ownSynonym(key);
+  }
+
+  ownSynonym(key) {
+    return SYNONYMS.includes(key) && Boolean(find(this.tables, key) || find(this.views, key));
+  }
+
   checkFreeName(name) {
     const key = name.toUpperCase();
-    if (key === "DUAL" || DICTIONARY_KEYS.includes(key) || key.startsWith("ORA__") || key.startsWith("SQLITE_") ||
+    if (key === "DUAL" || (DICTIONARY_KEYS.includes(key) && !SYNONYMS.includes(key)) || key.startsWith("ORA__") || key.startsWith("SQLITE_") ||
         find(this.tables, name) || find(this.views, name)) {
       fail("ORA-00955: name is already used by an existing object");
     }
+    // Synonyme masqué par l'objet créé : retiré tout de suite (dans la transaction du LDD), sinon
+    // SQLite lirait encore la table temporaire en lisant le nouvel objet.
+    const synonym = DICTIONARY.find(([n]) => n.toUpperCase() === key && SYNONYMS.includes(key));
+    if (synonym) this.sql(`DROP TABLE IF EXISTS temp.${synonym[0]}`);
   }
 
   referencing(table, key = null) {
@@ -2464,14 +2484,15 @@ export class Session {
     for (const [obj, isTable] of [...this.tables.map((t) => [t, true]), ...this.views.map((v) => [v, false])]) {
       const key = obj.key;
       rows.User_Objects.push([key, isTable ? "TABLE" : "VIEW", obj.invalid ? "INVALID" : "VALID"]);
+      rows.Tab.push([key, isTable ? "TABLE" : "VIEW", null]);
       obj.cols.forEach((col, i) => {
         if (obj.undefined) {                      // vue invalide déjà lue : Oracle n'en connaît plus les types
-          rows.User_Tab_Columns.push([key, col.key, "UNDEFINED", 0, null, null, "Y", i + 1]);
+          rows.User_Tab_Columns.push([key, col.key, "UNDEFINED", 0, null, null, "Y", i + 1, null, null]);
           return;
         }
         const required = isTable ? this.notNull(obj, col.key) : col.notNull;
         rows.User_Tab_Columns.push([key, col.key, col.type, dataLength(col),
-          col.precision, col.scale, required ? "N" : "Y", i + 1]);
+          col.precision, col.scale, required ? "N" : "Y", i + 1, null, null]);
       });
       if (!isTable) {
         rows.User_Views.push([key, obj.text]);
@@ -2493,12 +2514,16 @@ export class Session {
         rows.User_Constraints.push([c.key, c.type, key, cond, ref, "ENABLED",
           c.deferrable ? "DEFERRABLE" : "NOT DEFERRABLE", c.deferred ? "DEFERRED" : "IMMEDIATE"]);
         c.cols.forEach((col, i) => {
-          rows.User_Cons_Columns.push([c.key, key, col, c.type === "C" ? null : i + 1]);
+          rows.User_Cons_Columns.push([c.key, key, col, c.type === "C" ? null : i + 1, null, null]);
         });
         if (c.type === "P" || c.type === "U") rows.User_Objects.push([c.key, "INDEX", "VALID"]);
       }
     }
-    for (const [name] of DICTIONARY) {
+    for (const [name, cols] of DICTIONARY) {
+      if (SYNONYMS.includes(name.toUpperCase())) {
+        if (this.ownSynonym(name.toUpperCase())) { this.sql(`DROP TABLE IF EXISTS temp.${name}`); continue; }
+        this.sql(`CREATE TEMP TABLE IF NOT EXISTS ${name} (${cols.map(quote).join(", ")})`);
+      }
       this.sql(`DELETE FROM temp.${name}`);
       for (const row of rows[name]) this.sql(`INSERT INTO temp.${name} VALUES (${row.map(literal).join(", ")})`);
     }

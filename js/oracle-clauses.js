@@ -2,7 +2,8 @@
 //
 //   rewriteClauseOrder (en tête de translateOracle, idempotente) : Oracle admet HAVING avant
 //   GROUP BY (SELECT … FROM … HAVING c GROUP BY g), SQLite non : les deux clauses sont remises
-//   dans l'ordre GROUP BY g HAVING c.
+//   dans l'ordre GROUP BY g HAVING c. SELECT UNIQUE et COUNT(UNIQUE x), synonymes d'Oracle de
+//   DISTINCT, deviennent DISTINCT.
 //   checkClauses (contrôle strict, appelé par checkOracle) refuse comme Oracle :
 //   - une clause GROUP BY ou HAVING écrite deux fois dans un bloc : ORA-01787 ;
 //   - ORDER BY, FETCH ou OFFSET suivis d'une opération ensembliste (… ORDER BY g UNION …) :
@@ -15,13 +16,31 @@
 //   - LIMIT n (MySQL, PostgreSQL, SQLite) : ORA-03049 (ORA-03047, ORA-00907 : limitClause) ;
 //     SELECT TOP n (SQL Server) : ORA-00923.
 // Tests : scripts/test-oracle-clauses.mjs ; sous Oracle, sonde « ordre des clauses ».
-import { Rewriter } from "./oracle-compat.js";
+import { Rewriter, AGGREGATES } from "./oracle-compat.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 
 // ── HAVING avant GROUP BY ────────────────────────────────────────────────────
 
 export function rewriteClauseOrder(sql) {
+  return reorder(rewriteUnique(sql));
+}
+
+// UNIQUE après SELECT, ou en tête des arguments d'un agrégat (COUNT(UNIQUE x)) : DISTINCT.
+function rewriteUnique(sql) {
+  if (!/\bUNIQUE\b/i.test(sql)) return sql;
+  const r = new Rewriter(sql);
+  const t = r.t;
+  let out = sql;
+  for (let k = t.length - 1; k > 0; k--) {
+    if (!r.isWord(k, "UNIQUE")) continue;
+    if (!(r.isWord(k - 1, "SELECT") || (r.isOp(k - 1, "(") && k > 1 && r.isWord(k - 2, ...AGGREGATES)))) continue;
+    out = out.slice(0, t[k][2]) + "DISTINCT" + out.slice(t[k][3]);
+  }
+  return out;
+}
+
+function reorder(sql) {
   for (;;) {
     const r = new Rewriter(sql);
     const sel = r.reading().selects.find((s) => having(r, s));

@@ -20,6 +20,7 @@ import {
 import { explainError, explainStrict, schemaOf, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
 import { numericColumns, rewriteTextLiterals, TYPES } from "./oracle-types.js";
+import { readQuery } from "./query-reading.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
 //   known    noms créés entre guillemets avec des minuscules, connus avec cette casse (session) ;
@@ -43,7 +44,7 @@ export function runOracle(db, statement, {
     if (types) tables[TYPES] = types(tables);
     return tables;
   };
-  const strict = checkOracle(statement, known, schema);
+  const strict = checkOracle(statement, known, schema) ?? internalTable(statement);
   if (strict) return { error: explainStrict(statement, strict, schema) };
   const prepared = prepare ? prepare(statement) : statement;
   let translated = null;
@@ -66,4 +67,27 @@ export function runOracle(db, statement, {
     // Schéma relu : les instructions exécutées avant l'erreur ont pu le changer.
     return { error: explain ? explain(message) : explainError(statement, message, () => schemaOf(db)) };
   }
+}
+
+// Table interne de SQLite (sqlite_master…) ou de la simulation (ora__…) : SQLite la lit, Oracle ne
+// la connaît pas (ORA-00942). Le dictionnaire d'Oracle est dans USER_TABLES, USER_TAB_COLUMNS…
+function internalTable(statement) {
+  const reading = readQuery(statement);
+  const nameAt = (k) => {
+    const [kind, text] = reading.tokens[k];
+    return kind === "qid" ? text.slice(1, -1) : text;
+  };
+  // Un WITH peut porter ce nom : la relation est alors la sienne.
+  const ctes = new Set(reading.ctes.map((c) => nameAt(c.name).toUpperCase()));
+  for (const rel of reading.relations) {
+    if (rel.table === null) continue;
+    const kind = reading.tokens[rel.table][0];
+    const name = nameAt(rel.table);
+    if (!/^(sqlite_|ora__)/i.test(name) || (rel.schema === null && ctes.has(name.toUpperCase()))) continue;
+    const shown = kind === "qid" ? name : name.toUpperCase();
+    return `ORA-00942: table or view "${shown}" does not exist - les noms en ${name.slice(0, name.indexOf("_") + 1).toLowerCase()}… ` +
+      "sont réservés aux tables internes de la simulation, qu'Oracle ne connaît pas : le dictionnaire d'Oracle se lit dans USER_TABLES, " +
+      "USER_TAB_COLUMNS, USER_CONSTRAINTS…";
+  }
+  return null;
 }
