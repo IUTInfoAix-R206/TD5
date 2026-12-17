@@ -36,11 +36,11 @@ import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functio
 import { readQuery, ALIAS_WORDS } from "./query-reading.js";
 import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
 import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
-import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
+import { rewriteRecursive, checkRecursive, oraRecursiveCycle, oraSearchKey } from "./oracle-recursive.js";
 import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
 import { checkSyntax } from "./oracle-syntax.js";
-import { checkTypes, rewriteCommaJoins, oraNumText } from "./oracle-types.js";
+import { checkTypes, rewriteCommaJoins, rewriteNestedJoins, oraNumText } from "./oracle-types.js";
 import { emptyGrouping, flattenGrouping, rewriteGrouping } from "./oracle-grouping.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
@@ -194,6 +194,35 @@ export class Rewriter {
     if (text.length <= 30) return text;
     const tail = text.slice(-30);
     return `...${/[\w$#]/.test(text[text.length - 31]) ? tail.replace(/^[\w$#]*\s*/, "") : tail}`;
+  }
+
+  // Littéral INTERVAL 'v' UNITÉ [(p)] [TO UNITÉ [(p)]] en k (avant j) : { nxt, out }, null s'il ne
+  // se lit pas. Jours à secondes : nombre de jours ; années et mois : ORA_YM(mois), qu'ORA_ADD et
+  // ORA_SUB ajoutent à une date comme Oracle (jour inexistant : ORA-01839).
+  interval(k, j) {
+    const precision = (m) => (this.isOp(m, "(") && this.t[m + 1]?.[0] === "num" && this.isOp(m + 2, ")") ? m + 3 : m);
+    const units = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+    let m = k + 2;
+    if (m >= j || !this.isWord(m, ...units)) return null;
+    const first = units.indexOf(this.t[m][1].toUpperCase());
+    m = precision(m + 1);
+    let last = first;
+    if (this.isWord(m, "TO") && m + 1 < j && this.isWord(m + 1, ...units)) {
+      last = units.indexOf(this.t[m + 1][1].toUpperCase());
+      m = precision(m + 2);
+    }
+    if (last < first || (first < 2) !== (last < 2)) return null;
+    const raw = this.t[k + 1][1].slice(1, -1).replace(/''/g, "'").trim();
+    const sign = raw.startsWith("-") ? -1 : 1;
+    const parts = raw.replace(/^[+-]/, "").split(first < 2 ? "-" : /[\s:]+/);
+    if (parts.length !== last - first + 1 || !parts.every((x) => /^\d+(\.\d+)?$/.test(x))) return null;
+    if (first < 2) {
+      const months = parts.reduce((s, x, i) => s + Number(x) * (first + i === 0 ? 12 : 1), 0);
+      return { nxt: m, out: `ORA_YM(${sign * months})` };
+    }
+    const seconds = [86400, 3600, 60, 1];
+    const total = parts.reduce((s, x, i) => s + Number(x) * seconds[first - 2 + i], 0);
+    return { nxt: m, out: `(${sign * total / 86400})` };
   }
 
   // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03047/03048/03049).
@@ -384,6 +413,11 @@ export class Rewriter {
         const m = this.matchCase(k, j);
         if (m === null) return null;
         nxt = m + 1; out = this.group(k, m);
+      } else if (up === "TIMESTAMP" && k + 1 < j && this.t[k + 1][0] === "str" && timestampLiteral(this.t[k + 1][1]) !== null) {
+        // Littéral TIMESTAMP '…' : texte ISO, minuit réduit à la date (forme des DATE stockées).
+        nxt = k + 2; out = `(${timestampLiteral(this.t[k + 1][1])})`;
+      } else if (up === "INTERVAL" && k + 1 < j && this.t[k + 1][0] === "str" && this.interval(k, j) !== null) {
+        ({ nxt, out } = this.interval(k, j));
       } else if (KEYWORDS.has(up)) {
         return null;
       } else if (up === "DATE" && k + 1 < j && this.t[k + 1][0] === "str") {
@@ -1441,8 +1475,24 @@ class Checker extends Rewriter {
       // Alias de colonne : « expr AS mot » ou « expr mot », mot en dernier dans l'élément.
       let a = k + 1;
       if (this.isWord(a, "DISTINCT", "UNIQUE", "ALL")) a++;
+      // START et CONNECT, non réservés, ouvrent les clauses START WITH et CONNECT BY : Oracle
+      // refuse ces alias (ORA-00970, ORA-00924).
+      const clause = (m) => (this.isWord(m, "START") && !this.isWord(m + 1, "WITH")
+        ? "ORA-00970: missing WITH keyword" : this.isWord(m, "CONNECT") && !this.isWord(m + 1, "BY")
+          ? "ORA-00924: missing BY keyword" : null);
+      const clauseHint = (m) => ` - ${word(m)} ouvre la clause ${word(m) === "START" ? "START WITH" : "CONNECT BY"} ` +
+        `d'une requête hiérarchique : Oracle ne l'accepte pas comme alias. Choisissez un autre nom, ou écrivez-le ` +
+        `entre guillemets doubles ("${word(m)}").`;
+      // Alias lu comme l'ouverture d'une clause (« id start », « FROM e connect ») par la lecture.
+      for (const m of [sel.clauses.START, sel.clauses.CONNECT]) {
+        if (m !== undefined && clause(m)) return `${clause(m)}${clauseHint(m)}`;
+      }
       for (const [s, e] of this.splitTop(a, sel.first)) {
         const m = e - 1;
+        if (e - s >= 2 && clause(m) && (this.isWord(m - 1, "AS") ||
+            (!this.isWord(m - 1, "IS", "NOT") && (t[m - 1][0] !== "op" || this.isOp(m - 1, ")"))))) {
+          return `${clause(m)}${clauseHint(m)}`;
+        }
         if (e - s < 2 || !reserved(m)) continue;
         if (this.isWord(m - 1, "AS") ||
             (!this.isWord(m - 1, "IS", "NOT") && (t[m - 1][0] !== "op" || this.isOp(m - 1, ")")))) {
@@ -1454,6 +1504,9 @@ class Checker extends Rewriter {
       for (const { table } of sel.from) {
         // TABLE(…) : collection, pas un nom de table.
         if (table !== null && reserved(table) && !this.isOp(table + 1, "(")) return `ORA-00903: invalid table name${hint(table)}`;
+      }
+      for (const { after: m } of sel.from) {
+        if (m !== null && m < frm[1] && clause(m)) return `${clause(m)}${clauseHint(m)}`;
       }
       for (const { start, after: m } of sel.from) {
         if (m === null || m >= frm[1] || !reserved(m) || this.isWord(m, "ON", "AS") ||
@@ -2211,7 +2264,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(rewriteClauseOrder(rewriteCommaJoins(quoteAliasWords(sql)))))))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(sql))))))))))))));
 }
 
 // Alias de colonne ou de table et noms de WITH qu'Oracle admet mais qui sont des mots-clés de
@@ -2537,8 +2590,17 @@ class Headers extends Checker {
         const close = this.matchParen(m + 1, this.t.length);
         if (close === null) return null;
         const body = m + 2;
-        this.ctes.set(name, list && !list.includes(null) ? () => list : () => this.query(body));
         k = close + 1;
+        // SEARCH … SET o, CYCLE … SET c TO v DEFAULT v d'un élément récursif : colonnes o, c ajoutées.
+        const recursive = this.t.slice(body, close).some(([kind, x]) => ["id", "qid"].includes(kind) && unquoteId(x) === name);
+        while (list && this.isWord(k, "SEARCH", "CYCLE")) {
+          let set = k;
+          while (set < this.t.length && !this.isWord(set, "SET")) set++;
+          if (set + 1 >= this.t.length) return null;
+          if (recursive) list = [...list, unquoteId(this.t[set + 1][1])];
+          k = this.isWord(k, "CYCLE") ? set + 6 : set + 2;
+        }
+        this.ctes.set(name, list && !list.includes(null) ? () => list : () => this.query(body));
         if (!this.isOp(k, ",")) break;
         k++;
       }
@@ -2767,6 +2829,17 @@ export function oraSingle(n) {
 // message d'erreur SQL (« ORA-01476: divisor is equal to zero »).
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}):(\d{2}))?$/;
+
+// Texte SQL ISO d'un littéral TIMESTAMP '…' ('AAAA-MM-JJ HH:MI:SS', fraction de seconde
+// retirée, minuit réduit à la date), null s'il ne se lit pas.
+function timestampLiteral(quoted) {
+  const m = /^'(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.\d+)?)?)?'$/.exec(quoted.trim());
+  if (!m) return null;
+  const p = (x) => String(Number(x ?? 0)).padStart(2, "0");
+  const day = `${m[1]}-${p(m[2])}-${p(m[3])}`;
+  const time = `${p(m[4])}:${p(m[5])}:${p(m[6])}`;
+  return `'${time === "00:00:00" ? day : `${day} ${time}`}'`;
+}
 const NUM_RE = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 const MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST",
   "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"];
@@ -2940,8 +3013,34 @@ function shift(dt, days) {
   return makeDate(d, total - d * 86400);
 }
 
+// Intervalle d'années et de mois (INTERVAL '1' MONTH) : valeur marquée, lue par ORA_ADD et ORA_SUB.
+const YM = "\u0001YM";
+export function oraYm(n) {
+  return n === null ? null : `${YM}${n}`;
+}
+const ymOf = (v) => (typeof v === "string" && v.startsWith(YM) ? Number(v.slice(YM.length)) : null);
+
+// Date + n mois d'un intervalle : le même jour du mois d'arrivée, qui doit exister (ORA-01839).
+function plusMonths(dt, n) {
+  const [y, mo, d] = parts(dt);
+  const total = y * 12 + mo - 1 + n;
+  const ny = idiv(total, 12), nm = total - idiv(total, 12) * 12 + 1;
+  if (ny < 1 || ny > 9999) throw ERR_YEAR;
+  if (d > monthLen(ny, nm)) {
+    throw "ORA-01839: date not valid for month specified - ajouter un INTERVAL de mois garde le jour : il " +
+      `n'existe pas en ${String(nm).padStart(2, "0")}/${ny}. ADD_MONTHS, lui, ramène au dernier jour du mois.`;
+  }
+  return makeDate(daysFromCivil(ny, nm, d), dt[1]);
+}
+
 export function oraAdd(a, b) {
   if (a === null || b === null) return null;
+  const ya = ymOf(a), yb = ymOf(b);
+  if (ya !== null || yb !== null) {
+    const dt = asDate(ya !== null ? b : a);
+    if (dt === null) throw "Intervalle d'années ou de mois ajouté à autre chose qu'une date : la page ne le simule pas";
+    return plusMonths(dt, ya ?? yb);
+  }
   const da = asDate(a), db = asDate(b);
   if (da !== null && db !== null) throw "ORA-00975: date + date not allowed";
   if (da !== null) return shift(da, num(b));
@@ -2951,6 +3050,8 @@ export function oraAdd(a, b) {
 
 export function oraSub(a, b) {
   if (a === null || b === null) return null;
+  if (ymOf(b) !== null && asDate(a) !== null) return plusMonths(asDate(a), -ymOf(b));
+  if (ymOf(a) !== null || ymOf(b) !== null) throw "Intervalle d'années ou de mois : la page ne simule que date ± intervalle";
   const da = asDate(a), db = asDate(b);
   if (da !== null && db !== null) return ((da[0] * 86400 + da[1]) - (db[0] * 86400 + db[1])) / 86400;
   if (da !== null) return shift(da, -num(b));
@@ -3753,7 +3854,34 @@ export const ORACLE_SETUP_SQL = "CREATE TABLE IF NOT EXISTS DUAL (DUMMY VARCHAR(
   "INSERT INTO DUAL (DUMMY) SELECT 'X' WHERE NOT EXISTS (SELECT * FROM DUAL);\n";
 
 // sql.js déduit l'arité de function.length : chaque fonction déclare ses paramètres.
+// Fenêtres que SQLite ne calcule pas (oracle-analytic.js) : json, tableau JSON des valeurs de
+// la fenêtre (json_group_array). NULL ignoré ; résultat arrondi à 15 chiffres significatifs,
+// comme le calcul décimal d'Oracle sur des sommes de décimaux (0,1 + 0,2 = 0,3).
+const windowValues = (json) => JSON.parse(json).filter((v) => v !== null);
+const significant = (x) => (x === null ? null : Number(x.toPrecision(15)));
+export function oraWindowSumDistinct(json) {
+  const values = [...new Set(windowValues(json).map(Number))];
+  return values.length ? significant(values.reduce((a, b) => a + b, 0)) : null;
+}
+export function oraWindowAvgDistinct(json) {
+  const values = [...new Set(windowValues(json).map(Number))];
+  return values.length ? significant(values.reduce((a, b) => a + b, 0) / values.length) : null;
+}
+export function oraWindowMedian(json) {
+  const raw = windowValues(json);
+  if (raw.some((v) => typeof v !== "number")) {
+    throw "ORA-30495: The argument should be of numeric or date/datetime type. - MEDIAN calcule la valeur " +
+      "du milieu de nombres : la page ne la calcule pas sur du texte ou des dates.";
+  }
+  const values = raw.sort((a, b) => a - b);
+  if (!values.length) return null;
+  const mid = values.length >> 1;
+  return significant(values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2);
+}
+
 export const ORACLE_FUNCTIONS = {
+  ORA_YM: oraYm, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
+  ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian,
   ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,
   ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_UPPER: oraUpper, ORA_LOWER: oraLower, ORA_SUBSTR: oraSubstr,

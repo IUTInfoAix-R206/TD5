@@ -8,6 +8,7 @@
 // fusionne la colonne décide. SQLite, lui, accepte ces colonnes qualifiées.
 //   checkJoins (contrôle strict, appelé par checkOracle ; schéma requis pour NATURAL).
 // Tests : scripts/test-oracle-joins.mjs ; sous Oracle, sonde « USING et NATURAL ».
+import { rewriteNestedJoins } from "./oracle-types.js";
 
 // Nom d'un identifiant tel qu'Oracle le range.
 function nameAt(r, k) {
@@ -51,7 +52,57 @@ function joinsOf(r, sel, columns) {
   return out;
 }
 
+const JOIN_WORDS = ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "NATURAL", "CROSS"];
+const NOT_ALIAS = new Set([...JOIN_WORDS, "ON", "USING", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "MINUS",
+  "INTERSECT", "EXCEPT", "FETCH", "OFFSET", "CONNECT", "START"]);
+
+// Relations d'une jointure entre parenthèses, ( a [x] JOIN b [y] USING (…) … ) : la même forme
+// que sel.from ({ start, schema, table, open, after, alias }), ses groupes imbriqués et ses
+// conditions ON ([début, fin[) ; null si
+// le groupe n'est pas une suite de jointures (table dérivée, autre forme).
+function groupItems(r, open, close) {
+  if (r.isWord(open + 1, "SELECT", "WITH")) return null;
+  const items = [], groups = [], ons = [];
+  let m = open + 1;
+  for (;;) {
+    let item;
+    if (r.isOp(m, "(")) {
+      const c = r.matchParen(m, close);
+      if (c === null) return null;
+      const inner = groupItems(r, m, c);
+      if (!inner) return null;
+      groups.push(...inner.groups, inner.items);
+      ons.push(...inner.ons);
+      item = { start: m, schema: null, table: null, open: m, after: c + 1, alias: null };
+    } else if (["id", "qid"].includes(r.t[m]?.[0]) && !NOT_ALIAS.has(r.t[m][1].toUpperCase())) {
+      let k = m;
+      while (r.isOp(k + 1, ".") && ["id", "qid"].includes(r.t[k + 2]?.[0])) k += 2;
+      item = { start: m, schema: k > m ? k - 2 : null, table: k, open: null, after: k + 1, alias: null };
+    } else return null;
+    const a = item.after;
+    if (["id", "qid"].includes(r.t[a]?.[0]) && !NOT_ALIAS.has(r.t[a][1].toUpperCase())) item.alias = a;
+    items.push(item);
+    // Condition ON ou USING jusqu'au mot de jointure suivant (premier niveau) ou à la fin.
+    const cond = item.alias !== null ? item.alias + 1 : a;
+    let k = cond, depth = 0;
+    for (; k < close; k++) {
+      if (r.isOp(k, "(")) depth++;
+      else if (r.isOp(k, ")")) depth--;
+      else if (depth === 0 && r.isWord(k, ...JOIN_WORDS)) break;
+    }
+    if (r.isWord(cond, "ON")) ons.push([cond + 1, k]);
+    if (k >= close) break;
+    while (k < close && r.isWord(k, ...JOIN_WORDS)) k++;
+    if (k >= close) return null;
+    m = k;
+  }
+  return items.length > 1 ? { items, groups, ons } : null;
+}
+
 export function checkJoins(r, schema) {
+  // a JOIN b JOIN c USING (k) ON … : lu comme a JOIN (b JOIN c USING (k)) ON …, comme Oracle.
+  const nested = rewriteNestedJoins(r.src);
+  if (nested !== r.src) return checkJoins(new r.constructor(nested), schema);
   const reading = r.reading();
   const tables = schema ? Object.fromEntries(Object.entries(schema).map(([n, c]) => [n.toUpperCase(), c.map((x) => x.toUpperCase())])) : {};
   const ctes = new Set(reading.ctes.map((c) => nameAt(r, c.name)));
@@ -59,8 +110,17 @@ export function checkJoins(r, schema) {
   const t = r.t;
   for (const sel of reading.selects) {
     const joins = joinsOf(r, sel, columns);
+    // Jointures entre parenthèses du FROM : mêmes règles, relations du groupe.
+    const groups = [], ons = [...sel.ons];
+    for (const item of sel.from) {
+      if (item.open === null || item.open === undefined) continue;
+      const close = reading.match(item.open);
+      const g = close >= 0 ? groupItems(r, item.open, close) : null;
+      if (g) { groups.push(...g.groups, g.items); ons.push(...g.ons); }
+    }
+    for (const from of groups) joins.push(...joinsOf(r, { from }, columns));
     if (!joins.length) continue;
-    const names = new Set(sel.from.map((i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null)));
+    const names = new Set([...sel.from, ...groups.flat()].map((i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null)));
     for (let m = 0; m < t.length - 2; m++) {
       if (!["id", "qid"].includes(t[m][0]) || !r.isOp(m + 1, ".") || (m > 0 && r.isOp(m - 1, "."))) continue;
       const q = nameAt(r, m);
@@ -76,7 +136,7 @@ export function checkJoins(r, schema) {
       if (!star && !["id", "qid"].includes(t[m + 2][0])) continue;
       const c = star ? null : nameAt(r, m + 2);
       for (const j of [...joins].reverse()) {
-        if (m < j.from && sel.ons.some(([a, b]) => m >= a && m < b)) continue;   // ON d'une jointure antérieure
+        if (m < j.from && ons.some(([a, b]) => m >= a && m < b)) continue;   // ON d'une jointure antérieure
         if (c !== null && !j.merged.includes(c)) continue;
         if (c === null && !j.merged.length) continue;
         const inLeft = j.left.some((x) => x.name === q), inRight = j.right.name === q;

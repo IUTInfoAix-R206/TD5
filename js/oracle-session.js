@@ -671,6 +671,9 @@ export class Session {
       if (p.accept("TABLE")) return this.ddl(() => this.truncate(p));
     } else if (p.peek("DECLARE")) {
       fail(`${NOT_SIMULATED}bloc PL/SQL avec DECLARE`);
+    } else if (p.peek("MERGE")) {
+      fail(`${NOT_SIMULATED}MERGE (hors programme) : écrivez un UPDATE des lignes présentes, puis un ` +
+        "INSERT … SELECT … WHERE NOT EXISTS (…) des autres");
     } else {
       fail(`SP2-0734: unknown command beginning « ${p.t[0][1]} »`);
     }
@@ -856,6 +859,10 @@ export class Session {
         if (!p.accept("FROM")) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;   // FROM est facultatif sous Oracle
       }
       const named = p.k;
+      if (p.atOp("(")) {
+        fail(`${NOT_SIMULATED}LMD sur une requête entre parenthèses (vue en ligne, hors programme) : modifiez la ` +
+          "table elle-même (DELETE FROM t WHERE …), ou créez une vue (CREATE VIEW) et modifiez-la.");
+      }
       target = p.objectName();
       if ((verb === "UPDATE" || verb === "DELETE") && !p.done() && p.t[p.k][0] === "id" &&
           !["SET", "WHERE", "AS", "RETURNING"].includes(p.t[p.k][1].toUpperCase())) {

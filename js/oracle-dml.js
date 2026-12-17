@@ -72,6 +72,11 @@ class DmlReader extends Rewriter {
 
   // Table nommée en k (schema.table permis) : indice du nom, et suivant.
   table(k) {
+    if (this.op(k, "(") && this.isWord(k + 1, "SELECT", "WITH")) {
+      // Oracle modifie une vue en ligne (UPDATE (SELECT …) SET …) ; hors programme, non simulé.
+      fail("non simulé : LMD sur une requête entre parenthèses (vue en ligne, hors programme) : modifiez la " +
+        "table elle-même (UPDATE t SET … WHERE …), ou créez une vue (CREATE VIEW) et modifiez-la.");
+    }
     if (!this.isName(k)) fail("ORA-00903: invalid table name - le nom de la table manque ici.");
     if (this.op(k + 1, ".") && this.isName(k + 2)) return [k + 2, k + 3];
     return [k, k + 1];

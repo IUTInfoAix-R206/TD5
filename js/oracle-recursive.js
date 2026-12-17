@@ -15,6 +15,8 @@
 //   récursive écrite avant l'initialisation et un corps entre doubles parenthèses, SQLite non :
 //   les deux branches sont échangées (ORDER BY, OFFSET, FETCH final restant en place), les
 //   parenthèses en trop retirées.
+//   expandRecursive (à la suite) : détection des cycles (ORA-32044), clauses SEARCH et CYCLE
+//   (voir son commentaire) ; checkClauses refuse leurs fautes avec les codes d'Oracle.
 // Tests : scripts/test-oracle-recursive.mjs ; sous Oracle, sonde « WITH récursif ».
 import { Rewriter } from "./oracle-compat.js";
 import { AGGREGATES } from "./oracle-functions.js";
@@ -147,8 +149,291 @@ export function checkRecursive(r) {
         "n'emploie ni DISTINCT, ni GROUP BY, ni HAVING, ni fonction d'agrégat : elle calcule les lignes d'un niveau " +
         "à partir de celles du précédent. Regroupez ou dédoublonnez dans la requête qui lit le WITH.";
     }
+    // Référence au WITH du côté complété de NULL d'une jointure externe : ORA-32487.
+    const ref = reading.relations.find((x) => x.table !== null && x.schema === null && x.table >= step.start &&
+      x.table < step.end && nameAt(r, x.table) === c.name && reading.selectOf(x.table) === sel);
+    if (ref) {
+      let before = ref.start - 1;
+      if (r.isWord(before, "JOIN")) before--;
+      if (r.isWord(before, "OUTER")) before--;
+      const next = (ref.alias !== null ? ref.alias : ref.table) + 1;
+      if ((r.isWord(ref.start - 1, "JOIN") && r.isWord(before, "LEFT", "FULL")) || r.isWord(next, "RIGHT", "FULL")) {
+        return "ORA-32487: unsupported join in recursive WITH query - dans l'étape récursive, " +
+          `${self} ne peut pas être du côté complété de NULL d'une jointure externe (à droite d'un LEFT JOIN, ` +
+          "à gauche d'un RIGHT JOIN, dans un FULL JOIN) : partez de lui (FROM " + self + " LEFT JOIN t …) ou faites une jointure interne.";
+      }
+    }
+    const clauses = readClauses(r, c.close);
+    const error = clauses && checkClauses(r, cte, clauses);
+    if (error) return error;
   }
   return null;
+}
+
+// ── Clauses SEARCH et CYCLE ──────────────────────────────────────────────────
+
+// Clauses qui suivent le corps d'un élément du WITH (close : sa « ) ») :
+//   SEARCH DEPTH|BREADTH FIRST BY c [ASC|DESC] [NULLS FIRST|LAST], … SET o
+//   CYCLE c, … SET m TO valeur DEFAULT valeur
+// { search: { breadth, keys: [{ name, desc, nullsFirst }], set }, cycle: { cols, set, yes, no },
+// end (jeton qui suit) } ; error : refus d'Oracle ; null sans clause.
+function readClauses(r, close) {
+  const t = r.t;
+  let k = close + 1;
+  if (!r.isWord(k, "SEARCH", "CYCLE")) return null;
+  const ident = (m) => (m < t.length && ["id", "qid"].includes(t[m][0]) ? nameAt(r, m) : null);
+  const fail = (m) => ({ error: m < t.length ? r.notValid(m) : "ORA-00921: unexpected end of SQL command" });
+  const out = { search: null, cycle: null, end: k };
+  if (r.isWord(k, "SEARCH")) {
+    if (!r.isWord(k + 1, "DEPTH", "BREADTH")) return fail(k + 1);
+    if (!r.isWord(k + 2, "FIRST")) return fail(k + 2);
+    if (!r.isWord(k + 3, "BY")) return fail(k + 3);
+    const breadth = r.isWord(k + 1, "BREADTH");
+    const keys = [];
+    for (k += 4; ; k++) {
+      const name = ident(k);
+      if (!name) return fail(k);
+      const desc = r.isWord(k + 1, "DESC");
+      if (r.isWord(k + 1, "ASC", "DESC")) k++;
+      let nullsFirst = desc;
+      if (r.isWord(k + 1, "NULLS") && r.isWord(k + 2, "FIRST", "LAST")) { nullsFirst = r.isWord(k + 2, "FIRST"); k += 2; }
+      keys.push({ name, desc, nullsFirst });
+      if (!r.isOp(k + 1, ",")) break;
+      k++;
+    }
+    if (!r.isWord(k + 1, "SET")) return fail(k + 1);
+    if (!ident(k + 2)) return fail(k + 2);
+    out.search = { breadth, keys, set: ident(k + 2), text: t[k + 2][1] };
+    k += 3;
+  }
+  if (r.isWord(k, "CYCLE")) {
+    const cols = [];
+    for (k++; ; k++) {
+      if (!ident(k)) return fail(k);
+      cols.push(ident(k));
+      if (!r.isOp(k + 1, ",")) break;
+      k++;
+    }
+    if (!r.isWord(k + 1, "SET")) return fail(k + 1);
+    if (!ident(k + 2)) return fail(k + 2);
+    if (!r.isWord(k + 3, "TO")) return fail(k + 3);
+    const value = (m) => (m < t.length && (["str", "num"].includes(t[m][0]) || r.isWord(m, "NULL", "TRUE", "FALSE")) ? t[m] : null);
+    if (!value(k + 4)) return fail(k + 4);
+    if (!r.isWord(k + 5, "DEFAULT")) return fail(k + 5);
+    if (!value(k + 6)) return fail(k + 6);
+    out.cycle = { cols, set: ident(k + 2), text: t[k + 2][1], yes: t[k + 4], no: t[k + 6] };
+    k += 7;
+  }
+  if (r.isWord(k, "SEARCH")) {
+    return { error: "ORA-00928: SELECT keyword missing - la clause SEARCH s'écrit avant la clause CYCLE." };
+  }
+  out.end = k;
+  return out;
+}
+
+// Refus d'Oracle des clauses SEARCH et CYCLE d'un élément récursif, null si elles sont valides.
+function checkClauses(r, cte, clauses) {
+  if (clauses.error) return clauses.error;
+  const cols = cte.columns.map((k) => nameAt(r, k));
+  const { search, cycle } = clauses;
+  for (const key of search?.keys ?? []) {
+    if (!cols.includes(key.name)) {
+      return "ORA-32489: element in sort specification list of SEARCH clause did not appear in the column alias " +
+        `list of the WITH clause element - SEARCH … BY trie sur des colonnes de la liste du WITH (${cols.join(", ")}) : ${key.name} n'en est pas.`;
+    }
+  }
+  if (search && cols.includes(search.set)) {
+    return "ORA-32046: sequence column name for SEARCH clause must not be part of the column alias list - " +
+      `SET ${search.set} crée une nouvelle colonne (le numéro de chaque ligne) : donnez-lui un nom absent de la liste du WITH.`;
+  }
+  for (const col of cycle?.cols ?? []) {
+    if (!cols.includes(col)) {
+      return "ORA-32485: element in cycle column list of CYCLE clause must appear in the column alias list of the " +
+        `WITH clause element - CYCLE repère un cycle sur des colonnes de la liste du WITH (${cols.join(", ")}) : ${col} n'en est pas.`;
+    }
+  }
+  if (cycle && cols.includes(cycle.set)) {
+    return "ORA-32048: cycle mark column name for CYCLE clause must not be part of the column alias list - " +
+      `SET ${cycle.set} crée une nouvelle colonne (la marque de cycle) : donnez-lui un nom absent de la liste du WITH.`;
+  }
+  if (search && cycle && search.set === cycle.set) {
+    return "ORA-32482: sequence column for SEARCH clause must be different from the cycle mark column for CYCLE " +
+      `clause - SEARCH et CYCLE créent chacune une colonne : ${search.set} ne peut nommer les deux.`;
+  }
+  if (cycle) {
+    const one = (v) => (v[0] === "str" ? v[1].length === 3 : v[0] === "num" ? v[1].length === 1 : /^(TRUE|FALSE)$/i.test(v[1]));
+    if (![cycle.yes, cycle.no].every(one)) {
+      return "ORA-32047: cycle mark value and non-cycle mark value must be one byte character string values or " +
+        "boolean constants - les valeurs de TO et DEFAULT font un seul caractère ('Y' et 'N', '1' et '0').";
+    }
+    if (cycle.yes[1] === cycle.no[1]) {
+      return "ORA-32481: cycle value for CYCLE clause must be different from the non-cycle value - TO et DEFAULT " +
+        "distinguent les lignes qui ferment un cycle des autres : deux valeurs différentes.";
+    }
+  }
+  return null;
+}
+
+// WITH récursif réécrit pour SQLite : l'élément P devient ora__rN, qui porte en plus le chemin
+// de chaque ligne (ses ancêtres, ou leurs colonnes de CYCLE), son niveau, sa clé de tri de
+// SEARCH et sa marque de cycle ; P lit ora__rN. Sans CYCLE, une ligne égale à un ancêtre lève
+// ORA-32044 (ORA_RCYCLE) comme Oracle, au lieu de boucler ; avec CYCLE, elle est marquée et
+// n'est plus développée. SEARCH numérote les lignes par ROW_NUMBER sur la clé (ORA_SKEY : en
+// profondeur, clé du parent suivie des valeurs du BY ; en largeur, niveau puis valeurs).
+// Un élément non récursif garde son corps, ses clauses (ignorées par Oracle) sont retirées.
+// Non réécrit (laissé à SQLite) : * dans l'étape, ou dans l'initialisation avec SEARCH ou CYCLE,
+// étape qui a d'autres clauses que FROM et WHERE.
+// Longueur gardée du chemin : large pour parcourir un graphe ou une hiérarchie (l'étape joint
+// une table, ou CYCLE), courte pour un compteur, qui peut avoir 100 000 niveaux.
+const PATH_LENGTH = 4000, COUNTER_LENGTH = 400;
+function expandRecursive(sql) {
+  for (const skip = new Set(); ;) {
+    const r = new Rewriter(sql);
+    const reading = r.reading();
+    const t = r.t;
+    const src = (a, b) => (a < b ? r.src.slice(t[a][2], t[b - 1][3]) : "");
+    const count = reading.ctes.filter((cte) => /^ORA__R\d+$/.test(nameAt(r, cte.name))).length;
+    let edits = null;
+    for (const cte of reading.ctes) {
+      const name = nameAt(r, cte.name);
+      // Éléments engendrés par la traduction (ora__rN, _h1 de CONNECT BY…) : déjà pour SQLite.
+      if (/^(ORA__|_)/.test(name) || skip.has(cte.name)) continue;
+      const c = readCte(r, reading, cte);
+      const clauses = readClauses(r, c.close);
+      if (clauses?.error) { skip.add(cte.name); continue; }
+      if (!c.recursive) {
+        if (clauses) { edits = [[t[c.close][3], t[clauses.end - 1][3], ""]]; break; }
+        continue;
+      }
+      edits = expansion(r, reading, cte, c, clauses, `ora__r${count + 1}`);
+      if (edits) break;
+      skip.add(cte.name);
+    }
+    if (!edits) return sql;
+    for (const [from, to, text] of edits.sort((x, y) => y[0] - x[0])) sql = sql.slice(0, from) + text + sql.slice(to);
+  }
+
+  // Modifications du texte qui réécrivent l'élément récursif cte, null si non réécrit.
+  function expansion(r, reading, cte, c, clauses, inner) {
+    const t = r.t;
+    const src = (a, b) => (a < b ? r.src.slice(t[a][2], t[b - 1][3]) : "");
+    if (!cte.columns.length || c.ops.length !== 1 || c.ops[0] !== "UNION ALL") return null;
+    const [anchor, step] = c.branches;
+    if (anchor.direct || step.direct !== 1 || step.nested || !anchor.sel || !step.sel) return null;
+    const star = (sel) => sel.items.some(([a, b]) => r.isOp(b - 1, "*"));
+    const n = cte.columns.length;
+    if (star(step.sel) || step.sel.items.length !== n) return null;
+    if (Object.keys(step.sel.clauses).some((k) => !["FROM", "WHERE"].includes(k))) return null;
+    if ((clauses?.search || clauses?.cycle) && (star(anchor.sel) || anchor.sel.items.length !== n)) return null;
+    // Marques booléennes (TRUE, FALSE) : type BOOLEAN d'Oracle 23ai, non simulé.
+    if (clauses?.cycle && [clauses.cycle.yes, clauses.cycle.no].some((v) => v[0] === "id")) return null;
+    const rel = reading.relations.find((x) => x.table !== null && x.schema === null && x.table >= step.start &&
+      x.table < step.end && nameAt(r, x.table) === c.name && reading.selectOf(x.table) === step.sel);
+    if (!rel) return null;
+    const cols = cte.columns.map((k) => t[k][1]);
+    const names = cte.columns.map((k) => nameAt(r, k));
+    const A = rel.alias !== null ? t[rel.alias][1] : t[rel.table][1];
+    const item = (sel, i) => src(sel.items[i][0], sel.items[i][1]);
+    const row = (sel, idx) => `json_array(${idx.map((i) => item(sel, i)).join(", ")})`;
+    const parent = (idx) => `json_array(${idx.map((i) => `${A}.${cols[i]}`).join(", ")})`;
+    const all = cols.map((_, i) => i);
+    const { search, cycle } = clauses ?? {};
+    const cyc = cycle ? cycle.cols.map((x) => names.indexOf(x)) : null;
+    // Colonne de SEARCH ou CYCLE absente de la liste : refus d'Oracle (checkClauses), rien à réécrire.
+    if (cyc?.includes(-1) || search?.keys.some((k) => !names.includes(k.name))) return null;
+    // Chemin, calculé par SQLite sans fonction JS : textes JSON (json_array) de lignes, chacun
+    // suivi de char(30), que JSON échappe (aucune valeur ne le contient), réduit à ses
+    // derniers caractères ; la traduction ne touche ni concat, ni substring, ni
+    // [instr] (instr d'Oracle deviendrait ORA_INSTR, || ORA_CONCAT : un appel JS par ligne).
+    // Un cycle plus long que le chemin gardé est arrêté par les garde-fous (lignes, temps).
+    const sep = "char(30)";
+    const kept = cyc || step.sel.from.length > 1 ? PATH_LENGTH : COUNTER_LENGTH;
+    let path, mark = "0";
+    if (cyc) {
+      // CYCLE : colonnes de CYCLE des ancêtres et de la ligne, marquée si elle égale un ancêtre.
+      const prev = `COALESCE(${A}.ora__path, concat(${sep}, ${parent(cyc)}, ${sep}))`;
+      const own = row(step.sel, cyc);
+      path = `substring(concat(${prev}, ${own}, ${sep}), -${kept})`;
+      mark = `CASE [instr](${prev}, concat(${sep}, ${own}, ${sep})) WHEN 0 THEN 0 ELSE 1 END`;
+    } else {
+      // Sans CYCLE : ancêtres de la ligne (toutes colonnes, lues sur le parent A, sans réévaluer
+      // les expressions de l'étape). Le parent égal à l'un des siens lève ORA-32044 quand il est
+      // développé : ses enfants sont ceux de cet ancêtre, la récursion ne s'arrêterait pas.
+      const prev = `COALESCE(${A}.ora__path, ${sep})`;
+      const self = parent(all);
+      path = `CASE [instr](${prev}, concat(${sep}, ${self}, ${sep})) WHEN 0 THEN ` +
+        `substring(concat(${prev}, ${self}, ${sep}), -${kept}) ELSE ORA_RCYCLE(${self}) END`;
+    }
+    let key = "''", start = "''";
+    if (search) {
+      const by = search.keys.map((k) => names.indexOf(k.name));
+      // U (en profondeur) : un numéro propre à la ligne départage les égalités, qui garde
+      // d'un seul tenant le sous-arbre de chaque ligne.
+      const flags = search.keys.map((k) => (k.desc ? "D" : "A") + (k.nullsFirst ? "F" : "L")).join("") +
+        (search.breadth ? "" : "U");
+      const level = (l) => `ORA_SKEY('', 'AL', json_array(${l}))`;
+      key = `ORA_SKEY(${search.breadth ? level(`${A}.ora__level + 1`) : `${A}.ora__key`}, '${flags}', ${row(step.sel, by)})`;
+      start = `ORA_SKEY(${search.breadth ? level(0) : "''"}, '${flags}', ${row(anchor.sel, by)})`;
+    }
+    const before = (sel) => t[sel.first - 1][3];          // fin du dernier élément du SELECT
+    const edits = [
+      [t[cte.name][2], t[cte.body - 2][3], `${inner} (${cols.join(", ")}, ora__path, ora__level, ora__key, ora__cyc)`],
+      [before(anchor.sel), before(anchor.sel), `, NULL, 0, ${start}, 0`],
+      // Niveau lu par SEARCH BREADTH FIRST seulement (+ devient ORA_ADD : un appel JS par ligne).
+      [before(step.sel), before(step.sel), `, ${path}, ${search?.breadth ? `${A}.ora__level + 1` : "0"}, ${key}, ${mark}`],
+      [t[rel.table][2], t[rel.table][3], rel.alias !== null ? inner : `${inner} ${A}`],
+    ];
+    const last = t[step.end - 1][3];
+    // Ligne marquée par CYCLE : plus développée. Sans CYCLE, aucune ligne n'est marquée.
+    if (cyc && "WHERE" in step.sel.clauses) {
+      const w = t[step.sel.clauses.WHERE][3];
+      edits.push([w, w, " ("], [last, last, `) AND ${A}.ora__cyc = 0`]);
+    } else if (cyc) {
+      edits.push([last, last, ` WHERE ${A}.ora__cyc = 0`]);
+    }
+    const literal = (v) => (v[0] === "num" ? `'${v[1]}'` : v[1]);
+    const extra = [], shown = [...cols];
+    if (search) { shown.push(search.text); extra.push("ROW_NUMBER() OVER (ORDER BY ora__key)"); }
+    if (cycle) { shown.push(cycle.text); extra.push(`CASE ora__cyc WHEN 1 THEN ${literal(cycle.yes)} ELSE ${literal(cycle.no)} END`); }
+    const end = clauses ? t[clauses.end - 1][3] : t[c.close][3];
+    edits.push([t[c.close][3], end, `, ${t[cte.name][1]} (${shown.join(", ")}) AS (SELECT ${[...cols, ...extra].join(", ")} FROM ${inner})`]);
+    return edits;
+  }
+}
+
+// ── Exécution (fonctions appelées par SQLite) ────────────────────────────────
+
+// Lève ORA-32044 : une ligne de l'étape récursive égale à l'un de ses ancêtres (row, inutilisé,
+// lie l'appel à la ligne : SQLite ne l'évalue pas comme une constante).
+export function oraRecursiveCycle(row) {
+  throw "ORA-32044: cycle detected while executing recursive WITH query - une ligne de l'étape récursive " +
+    "est égale (sur toutes ses colonnes) à l'une des lignes dont elle descend : la récursion ne s'arrêterait " +
+    "pas. Ajoutez une condition d'arrêt, ou une clause CYCLE colonnes SET marque TO 'O' DEFAULT 'N' après le corps du WITH.";
+}
+
+// Clé de tri de SEARCH : prefix suivi des valeurs (tableau JSON), chacune codée pour que
+// l'ordre des textes soit celui d'Oracle ; flags : A|D et F|L (NULL en premier, en dernier)
+// par valeur. Nombre : 16 chiffres hexadécimaux ordonnés ; texte : 4 chiffres par caractère et
+// 0000 final ; DESC : chiffres inversés. U final dans flags : un numéro unique suit les valeurs.
+let searchRows = 0;
+export function oraSearchKey(prefix, flags, values) {
+  const list = JSON.parse(values);
+  const invert = (s) => s.replace(/[0-9a-f]/g, (d) => (15 - parseInt(d, 16)).toString(16));
+  return (prefix ?? "") + list.map((v, i) => {
+    const desc = flags[2 * i] === "D", nullsFirst = flags[2 * i + 1] === "F";
+    if (v === null) return nullsFirst ? "0" : "2";
+    let body;
+    if (typeof v === "number") {
+      const view = new DataView(new ArrayBuffer(8));
+      view.setFloat64(0, v + 0);
+      let bits = view.getBigUint64(0);
+      bits = bits >> 63n ? ~bits & 0xffffffffffffffffn : bits | (1n << 63n);
+      body = bits.toString(16).padStart(16, "0");
+    } else {
+      body = [...String(v)].map((ch) => ch.codePointAt(0).toString(16).padStart(4, "0")).join("") + "0000";
+    }
+    return "1" + (desc ? invert(body) : body);
+  }).join("") + (flags.endsWith("U") ? (searchRows = (searchRows + 1) % 0x100000000).toString(16).padStart(8, "0") : "");
 }
 
 function columnCount(name, listed, written) {
@@ -174,7 +459,7 @@ export function rewriteRecursive(sql) {
     const swap = reading.ctes.map((cte) => readCte(r, reading, cte)).find((c) =>
       c.recursive && c.ops.length === 1 && c.ops[0] === "UNION ALL" &&
       c.branches[0].direct && !c.branches[1].direct && !c.branches.some((b) => b.nested));
-    if (!swap) return sql;
+    if (!swap) return expandRecursive(sql);
     const t = r.t;
     const [first, second] = swap.branches;
     // ORDER BY, OFFSET ou FETCH qui termine la 2e branche porte sur l'union : il reste à la fin.

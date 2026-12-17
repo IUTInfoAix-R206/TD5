@@ -485,6 +485,66 @@ function inSet(r, k) {
   return false;
 }
 
+// ── a JOIN b JOIN c ON x ON y → a JOIN (b JOIN c ON x) ON y ──────────────────
+// Oracle lie chaque ON (ou USING) à la jointure ouverte la plus récente qui n'a pas encore sa
+// condition, comme des parenthèses ; SQLite refuse deux conditions de suite. Quand une condition
+// ferme une jointure et qu'une autre condition la suit aussitôt, la jointure fermée et
+// l'opérande qui la précède sont mis entre parenthèses.
+export function rewriteNestedJoins(sql) {
+  const r = new Rewriter(sql);
+  const t = r.t;
+  if (!t.some((x, m) => r.isWord(m, "ON") && m > 0)) return sql;
+  const reading = r.reading();
+  const wraps = [];   // [début, fin[ en jetons
+  for (const sel of reading.selects) {
+    const frm = sel.region("FROM");
+    if (!frm) continue;
+    const [a, b] = frm;
+    // Premier niveau du FROM : jointures sans condition (début de l'opérande gauche, de droite).
+    const stack = [];
+    let operand = a;   // début de l'opérande courant (gauche de la prochaine jointure)
+    const condEnd = (k) => {
+      // Fin d'une condition ON … ou USING (…) qui commence en k.
+      if (r.isWord(k, "USING")) { const c = r.matchParen(k + 1, b); return c === null ? null : c + 1; }
+      let m = k + 1, depth = 0;
+      for (; m < b; m++) {
+        if (r.isOp(m, "(")) depth++;
+        else if (r.isOp(m, ")")) depth--;
+        else if (depth === 0 && (r.isWord(m, "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "ON", "USING") || r.isOp(m, ","))) break;
+      }
+      return m;
+    };
+    for (let m = a; m < b; m++) {
+      if (r.isOp(m, "(")) { const c = r.matchParen(m, b); if (c === null) break; m = c; continue; }
+      if (r.isOp(m, ",")) { stack.length = 0; operand = m + 1; continue; }
+      if (r.isWord(m, "NATURAL", "CROSS")) {
+        while (m < b && !r.isWord(m, "JOIN")) m++;
+        continue;
+      }
+      if (r.isWord(m, "JOIN")) { stack.push({ left: operand, right: m + 1 }); continue; }
+      if (r.isWord(m, "ON", "USING")) {
+        const e = condEnd(m);
+        if (e === null) break;
+        const join = stack.pop();
+        if (join && stack.length && r.isWord(e, "ON", "USING")) wraps.push([join.left, e]);
+        // La jointure fermée devient l'opérande gauche de celle qui suit.
+        if (join) operand = join.left;
+        m = e - 1;
+        continue;
+      }
+      // Début d'un opérande : après JOIN, c'est la droite de la jointure en attente.
+      if (stack.length && r.isWord(m - 1, "JOIN")) operand = stack[stack.length - 1].right;
+    }
+  }
+  if (!wraps.length) return sql;
+  const marks = [];
+  for (const [s, e] of wraps) { marks.push([t[s][2], "("]); marks.push([t[e - 1][3], ")"]); }
+  marks.sort((x, y) => x[0] - y[0] || (x[1] === ")" ? -1 : 1));
+  let out = "", at = 0;
+  for (const [pos, text] of marks) { out += sql.slice(at, pos) + text; at = pos; }
+  return out + sql.slice(at);
+}
+
 // ── a, b JOIN c ON … → a, (b JOIN c ON …) ───────────────────────────────────
 
 export function rewriteCommaJoins(sql) {
