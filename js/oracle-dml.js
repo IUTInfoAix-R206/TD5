@@ -230,13 +230,6 @@ class DmlReader extends Rewriter {
           if (!this.op(k + 1, "(")) missingSelect();
           const end = this.close(k + 1);
           values = this.text(k + 2, end);
-          // DEFAULT : Oracle 23ai ne range pas toujours les valeurs suivantes à leur place (NULL,
-          // ou décalées : ORA-01722), selon la table et les autres INTO ; non simulé.
-          if (this.splitTop(k + 2, end).some(([x, y]) => y === x + 1 && this.isWord(x, "DEFAULT"))) {
-            fail("non simulé : DEFAULT dans INSERT ALL ou FIRST - Oracle 23ai n'y range pas toujours les " +
-              "valeurs suivantes à leur place ; ne nommez pas la colonne (elle prend sa valeur par défaut), " +
-              "ou écrivez un INSERT INTO … VALUES (…, DEFAULT, …) séparé.");
-          }
           k = end + 1;
         }
         out.push({ table: this.text(table - (this.op(table - 1, ".") ? 2 : 0), table + 1), columns, values });

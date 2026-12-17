@@ -26,6 +26,17 @@ const OTHER_CLAUSES = ["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT",
 // Mots qui terminent la condition d'une jointure du FROM, et avec elle la liste de relations.
 const JOIN_END = new Set([...AFTER_ON, ...OTHER_CLAUSES]);
 
+// NTH_VALUE(v, n) FROM FIRST | LAST [IGNORE NULLS] OVER (…) : ce FROM n'est pas une clause.
+function nthFrom(rw, m) {
+  if (!rw.isWord(m, "FROM") || !rw.isWord(m + 1, "FIRST", "LAST") || !rw.isOp(m - 1, ")") || !rw.isWord(m + 2, "OVER", "IGNORE", "RESPECT")) return false;
+  let k = m - 1;
+  for (let depth = 0; k >= 0; k--) {
+    depth += (rw.isOp(k, ")") ? 1 : 0) - (rw.isOp(k, "(") ? 1 : 0);
+    if (depth === 0) break;
+  }
+  return k > 0 && rw.isWord(k - 1, "NTH_VALUE");
+}
+
 // readQuery(sql ou Rewriter) → lecture :
 // - tokens : les jetons ([nature, texte, début, fin]) ;
 // - statements : [{ start, end, block }], instructions séparées par « ; » au premier niveau
@@ -149,6 +160,7 @@ export function readQuery(source) {
       frames[0] = { clause: "other", block: blocks.length - 1 };
       continue;
     }
+    if (nthFrom(rw, m)) continue;
     if (rw.isWord(m, "FROM", "JOIN")) set("from");
     else if (rw.isWord(m, "ON", "USING")) set("join");
     else if (rw.isOp(m, ",") && top().clause === "join") set("from");
@@ -229,6 +241,7 @@ function readRelations(rw, statements) {
   let sources = 0;
   for (let k = 0; k < t.length; k++) {
     const w = word(k);
+    if (nthFrom(rw, k)) continue;
     if (!["FROM", "JOIN", "INTO", "UPDATE"].includes(w) && !(w === "DELETE" && heads.has(k) && word(k + 1) !== "FROM")) continue;
     // JOIN : même élément du FROM que la relation qui le précède au même niveau.
     const left = w === "JOIN" ? relations.findLast((r) => depthBetween(rw, r.start, k)) : null;
@@ -281,7 +294,7 @@ function readSelect(rw, k) {
       const up = t[m][1].toUpperCase();
       const alias = ALIAS_WORDS.has(up) && (rw.isWord(m - 1, "AS") || m + 1 >= end ||
         rw.isOp(m + 1, ",", ")", ";") || rw.isWord(m + 1, ...AFTER_ALIAS));
-      if (SELECT_CLAUSES.includes(up) && !alias && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY") ||
+      if (SELECT_CLAUSES.includes(up) && !nthFrom(rw, m) && !alias && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY") ||
           (up === "ORDER" && rw.isWord(m + 1, "SIBLINGS") && rw.isWord(m + 2, "BY")))) {
         clauses[up] = m;
       }

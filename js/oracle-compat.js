@@ -34,7 +34,7 @@
 import { rewriteQuantifiers } from "./sql-quantifiers.js";
 import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
 import { readQuery, ALIAS_WORDS } from "./query-reading.js";
-import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
+import { rewriteAnalytic, rewriteNullTreatment, checkWindows, withoutNullTreatment } from "./oracle-analytic.js";
 import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
 import { rewriteRecursive, checkRecursive, oraRecursiveCycle, oraSearchKey } from "./oracle-recursive.js";
 import { checkJoins } from "./oracle-joins.js";
@@ -2118,7 +2118,7 @@ export function checkOracle(sql, known = null, schema = null) {
   // ROLLUP, CUBE, GROUPING SETS : contrôlés sur la liste de leurs expressions (oracle-grouping.js).
   const empty = emptyGrouping(sql);
   if (empty) return empty;
-  const checker = new Checker(flattenGrouping(unwrapGroupBy(sql)));
+  const checker = new Checker(flattenGrouping(unwrapGroupBy(withoutNullTreatment(sql))));
   checker.known = known instanceof Set ? known : null;
   checker.schema = typeof schema === "function" ? schema : null;
   return checker.runChecks();
@@ -2565,7 +2565,7 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(sql)))))))))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(rewriteNullTreatment(sql))))))))))))))));
 }
 
 // Alias de colonne ou de table et noms de WITH qu'Oracle admet mais qui sont des mots-clés de
@@ -4168,6 +4168,12 @@ export function oraWindowAvgDistinct(json) {
   const values = [...new Set(windowValues(json).map(Number))];
   return values.length ? significant(values.reduce((a, b) => a + b, 0) / values.length) : null;
 }
+// n-ième valeur de la fenêtre (depuis la fin si back, sans les NULL si ignore), fallback sans elle.
+export function oraWindowNth(json, n, back, ignore, fallback) {
+  const values = ignore ? windowValues(json) : JSON.parse(json);
+  if (!(n >= 1)) throw `ORA-01428: Argument ${n ?? "NULL"} is out of range. - le rang cherché part de 1.`;
+  return (back ? values[values.length - n] : values[n - 1]) ?? (n > values.length ? fallback : null);
+}
 export function oraWindowMedian(json) {
   return median(windowValues(json));
 }
@@ -4195,7 +4201,7 @@ export function oraPercent(p, n) {
 
 export const ORACLE_FUNCTIONS = {
   ORA_YM: oraYm, ORA_PERCENT: oraPercent, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
-  ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian,
+  ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian, ORA_W_NTH: oraWindowNth,
   ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,
   ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_UPPER: oraUpper, ORA_LOWER: oraLower, ORA_SUBSTR: oraSubstr,

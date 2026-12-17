@@ -506,7 +506,10 @@ function misusedWindow(q) {
     const name = q.word(k);
     if (!name || !q.isOp(k + 1, "(") || q.isOp(k - 1, ".")) continue;
     const close = q.matchParen(k + 1, q.t.length);
-    if (close === null || q.word(close + 1) !== "OVER") continue;
+    if (close === null) continue;
+    let over = close + 1;                          // IGNORE NULLS, FROM LAST avant OVER
+    while (over < close + 5 && ["IGNORE", "RESPECT", "NULLS", "FROM", "FIRST", "LAST"].includes(q.word(over))) over++;
+    if (q.word(over) !== "OVER") continue;
     let clause = q.info[k].clause;
     const sel = reading.selectOf(k);
     if (sel) {

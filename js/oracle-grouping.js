@@ -78,9 +78,13 @@ function members(r, [s, e]) {
 }
 
 // GROUP BY (a, b), (c) : Oracle lit a, b, c ; SQLite refuse une liste entre parenthèses, et les
-// contrôles comparent les expressions sans elles. Laissés tels quels : () et ((a, b)), qu'Oracle refuse.
+// contrôles comparent les expressions sans elles. Laissé tel quel : ((a, b)), qu'Oracle refuse.
+// GROUP BY () (toute la table) : retiré à côté d'une autre expression ; seul, la clause disparaît
+// si la requête a un agrégat (une ligne même sans donnée), sinon GROUP BY NULL (aucune ligne sans
+// donnée ; un agrégat d'agrégat garde aussi son GROUP BY).
 export function unwrapGroupBy(sql) {
   if (!/\bGROUP\s+BY\b[^;]*\(/i.test(sql)) return sql;
+  sql = dropEmptySets(sql);
   const r = new Rewriter(sql);
   const cuts = [];
   for (const sel of r.reading().selects) {
@@ -98,6 +102,40 @@ export function unwrapGroupBy(sql) {
   let out = sql;
   for (const [, , a, b] of cuts.sort((x, y) => y[2] - x[2])) out = `${out.slice(0, a)} ${out.slice(b)}`;
   return out;
+}
+
+// Éléments () du GROUP BY (unwrapGroupBy) ; avec ROLLUP, CUBE ou GROUPING SETS, rewriteGrouping les lit.
+function dropEmptySets(sql) {
+  const r = new Rewriter(sql);
+  const edits = r.reading().selects.map((sel) => emptySets(r, sel)).filter(Boolean);
+  let out = sql;
+  for (const [a, b, text] of edits.sort((x, y) => y[0] - x[0])) out = out.slice(0, a) + text + out.slice(b);
+  return out;
+}
+
+function emptySets(r, sel) {
+  const g = sel.region("GROUP", 2);
+  const parts = g ? r.splitTop(...g) : [];
+  const empty = ([s, e]) => e - s === 2 && r.isOp(s, "(") && r.isOp(s + 1, ")");
+  if (!parts.some(empty) || parts.some(([s, e]) => e <= s) || groupItems(r, sel)) return null;
+  const kept = parts.filter((p) => !empty(p)).map(([s, e]) => r.src.slice(r.t[s][2], r.t[e - 1][3]));
+  let depth = 0, aggregate = false, nested = false;
+  const inside = [];                             // profondeurs des agrégats ouverts
+  for (const [a, b] of [...sel.items, sel.region("HAVING")].filter(Boolean)) {
+    for (let m = a; m < b; m++) {
+      if (r.isOp(m, "(") && r.isWord(m + 1, "SELECT", "WITH")) m = r.matchParen(m, b) ?? b;   // ses agrégats sont à elle
+      else if (r.isOp(m, "(")) depth++;
+      else if (r.isOp(m, ")")) { depth--; while (inside.length && inside[inside.length - 1] > depth) inside.pop(); }
+      else if (r.t[m][0] === "id" && AGGREGATES.has(r.t[m][1].toUpperCase()) && r.isOp(m + 1, "(")) {
+        if (r.isWord((r.matchParen(m + 1, b) ?? b) + 1, "OVER")) continue;
+        aggregate = true;
+        if (inside.length) nested = true;
+        inside.push(depth + 1);
+      }
+    }
+  }
+  if (!kept.length && aggregate && !nested) return [r.t[g[0] - 2][2], r.t[g[1] - 1][3], ""];
+  return [r.t[g[0]][2], r.t[g[1] - 1][3], kept.join(", ") || "NULL"];
 }
 
 export function flattenGrouping(sql) {

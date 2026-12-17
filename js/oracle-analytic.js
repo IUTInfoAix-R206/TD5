@@ -29,6 +29,11 @@
 //      propres agrégats ; json_group_array(e) OVER (…) recueille les valeurs de la fenêtre et
 //      ORA_W_SUM_DISTINCT, ORA_W_AVG_DISTINCT, ORA_W_MEDIAN (oracle-compat.js) les calculent.
 //      MEDIAN refuse DISTINCT (ORA-30482) et ORDER BY (ORA-30487).
+//   5. IGNORE NULLS | RESPECT NULLS (après la parenthèse, ou après la valeur) et FROM FIRST | LAST
+//      de FIRST_VALUE, LAST_VALUE, NTH_VALUE, LAG et LEAD : RESPECT NULLS et FROM FIRST, formes par
+//      défaut, sont retirés ; sinon les valeurs de la fenêtre sont recueillies de même (LAG : les
+//      lignes d'avant, LEAD : celles d'après) et ORA_W_NTH en prend la n-ième.
+//      withoutNullTreatment : le même texte sans ces mots, pour les contrôles.
 // checkWindows (contrôle strict, appelé par checkOracle) refuse comme Oracle une fonction de
 // fenêtrage sans OVER (ORA-30484), une fenêtre sans ORDER BY pour un classement, LAG, LEAD ou
 // un cadre ROWS/RANGE (ORA-30485), un ORDER BY dans la fenêtre d'un agrégat DISTINCT ou de
@@ -247,6 +252,68 @@ function correlated(r, sel) {
 }
 
 // ── Fonctions analytiques ────────────────────────────────────────────────────
+
+const NULL_TREATMENT = /\b(?:IGNORE|RESPECT)\s+NULLS\b|\bFROM\s+(?:FIRST|LAST)\b/i;
+
+// Appel f(valeur [IGNORE|RESPECT NULLS] [, …]) [FROM FIRST|LAST] [IGNORE|RESPECT NULLS] OVER (…) au
+// jeton k : { fn, args, ignore, last, over, end }, null si ces mots n'y sont pas, ou mal placés.
+function nullTreatment(r, k) {
+  if (!r.isWord(k, "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD") || !r.isOp(k + 1, "(") ||
+      (k > 0 && r.isOp(k - 1, "."))) return null;
+  const close = r.matchParen(k + 1, r.t.length);
+  if (close === null) return null;
+  const fn = r.t[k][1].toUpperCase();
+  const args = r.splitTop(k + 2, close);
+  const treated = (m) => r.isWord(m, "IGNORE", "RESPECT") && r.isWord(m + 1, "NULLS");
+  let mark = null, last = false, over = close + 1;
+  if (args.length && args[0][1] - args[0][0] > 2 && treated(args[0][1] - 2)) {
+    mark = args[0][1] - 2;
+    args[0] = [args[0][0], mark];
+  }
+  let moved = mark !== null;
+  if (fn === "NTH_VALUE" && r.isWord(over, "FROM") && r.isWord(over + 1, "FIRST", "LAST")) {
+    last = r.isWord(over + 1, "LAST");
+    over += 2;
+    moved = true;
+  }
+  if (mark === null && treated(over)) { mark = over; over += 2; moved = true; }
+  if (!moved || !r.isWord(over, "OVER") || !r.isOp(over + 1, "(")) return null;
+  const end = r.matchParen(over + 1, r.t.length);
+  if (end === null || !args.length) return null;
+  return { fn, args, ignore: mark !== null && r.isWord(mark, "IGNORE"), last, over, end };
+}
+
+// Texte de la requête sans IGNORE NULLS, RESPECT NULLS ni FROM FIRST | LAST bien placés.
+export function withoutNullTreatment(sql) {
+  if (!NULL_TREATMENT.test(sql)) return sql;
+  return rewriteCalls(sql, (r, k, call, src) => `${call.fn}(${call.args.map(([a, b]) => src(a, b)).join(", ")}) ${src(call.over, call.end + 1)}`);
+}
+
+// En tête de la traduction : FROM FIRST n'y est pas une clause.
+export function rewriteNullTreatment(sql) {
+  if (!NULL_TREATMENT.test(sql)) return sql;
+  return rewriteCalls(sql, (r, k, { fn, args, ignore, last, over, end }, src) => {
+    const [value, n = "1", fallback = "NULL"] = args.map(([a, b]) => src(a, b));
+    if (!ignore && !last) return `${fn}(${args.map(([a, b]) => src(a, b)).join(", ")}) ${src(over, end + 1)}`;
+    const shift = { LAG: "UNBOUNDED PRECEDING AND 1 PRECEDING", LEAD: "1 FOLLOWING AND UNBOUNDED FOLLOWING" }[fn];
+    const spec = src(over + 2, end) + (shift ? ` ROWS BETWEEN ${shift}` : "");
+    const values = `json_group_array(${value}) OVER (${spec})`;
+    const back = last || fn === "LAST_VALUE" || fn === "LAG" ? 1 : 0;
+    return `ORA_W_NTH(${values}, ${shift || fn === "NTH_VALUE" ? n : 1}, ${back}, ${ignore ? 1 : 0}, ${shift ? fallback : "NULL"})`;
+  });
+}
+
+function rewriteCalls(sql, text) {
+  for (let from = 0; ;) {
+    const r = new Rewriter(sql);
+    const src = (a, b) => (a < b ? r.src.slice(r.t[a][2], r.t[b - 1][3]) : "");
+    let k = from, call = null;
+    while (k < r.t.length && !(call = nullTreatment(r, k))) k++;
+    if (!call) return sql;
+    sql = sql.slice(0, r.t[k][2]) + text(r, k, call, src) + sql.slice(r.t[call.end][3]);
+    from = k;
+  }
+}
 
 function rewriteWindows(sql) {
   for (;;) {
