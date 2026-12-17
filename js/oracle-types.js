@@ -345,6 +345,134 @@ export function rewriteTextLiterals(sql, numeric) {
   return out + sql.slice(at);
 }
 
+// ── Comparaison complétée par des blancs (CHAR) ──────────────────────────────
+// Oracle compare deux valeurs CHAR (colonne CHAR ou NCHAR, littéral, UPPER/LOWER/INITCAP d'une
+// telle valeur) en complétant la plus courte par des blancs : 'ab ' = 'ab' est vrai ; dès qu'un
+// côté est VARCHAR2 (colonne, TRIM, SUBSTR, concaténation…), la comparaison est stricte. Le SQL
+// traduit compare alors avec COLLATE RTRIM (blancs de fin ignorés), sur =, <>, <, >, IN, BETWEEN.
+// chars : Map(relation → Map(colonne → CHAR ?)), noms d'Oracle (majuscules, sauf entre guillemets).
+// Une colonne se résout par sa portée, comme Oracle : son qualificatif (alias, sinon nom de table),
+// sinon les relations du FROM de sa requête, puis, pour une sous-requête, celles des requêtes qui
+// l'englobent, puis la cible d'un UPDATE ou d'un DELETE ; texte sans relation (condition d'un
+// CHECK) : toutes les relations de chars. Dans le doute (table dérivée, WITH, relation inconnue,
+// nom ambigu), la comparaison reste stricte. Limite : RTRIM ignore les blancs de
+// fin au lieu de compléter, ce qui ne classe autrement qu'un caractère inférieur à l'espace (tabulation).
+const PADDED_CALLS = new Set(["ORA_UPPER", "ORA_LOWER", "ORA_INITCAP", "UPPER", "LOWER"]);
+export function rewriteBlankPadded(sql, chars = null) {
+  const r = new Rewriter(sql);
+  const t = r.t;
+  if (!t.length || (!chars?.size && !t.some(([kind]) => kind === "str"))) return sql;
+  const name = (k) => {
+    const w = t[k][1];
+    return /^["[]/.test(w) ? w.slice(1, -1) : w.toUpperCase();
+  };
+  // Portées d'une colonne, de la plus proche à la plus lointaine : [{ qualifier, cols }], cols
+  // null pour une relation dont les colonnes sont inconnues ici.
+  const reading = chars?.size ? r.reading() : null;
+  const ctes = new Set(reading ? reading.ctes.map((c) => name(c.name)) : []);
+  const level = (rels) => rels.map((rel) => {
+    const table = rel.table === null || rel.table === undefined || rel.schema !== null ? null : name(rel.table);
+    const cols = table === null || ctes.has(table) ? null : chars.get(table) ?? null;
+    return { qualifier: rel.alias !== null && rel.alias !== undefined ? name(rel.alias) : table, cols };
+  });
+  const levels = (k) => {
+    const outside = reading.relations.filter((rel) => !reading.selectOf(rel.start ?? rel.at));
+    let sel = reading.selectOf(k);
+    if (!sel) {
+      if (outside.length) return [level(outside)];
+      return reading.relations.length ? [] : [[...chars.values()].map((cols) => ({ qualifier: null, cols }))];
+    }
+    const out = [level(sel.from)];
+    while (reading.blocks[reading.blockOf(sel.k)]?.kind === "sub") {
+      sel = reading.selectOf(sel.k);
+      if (!sel) { out.push(level(outside)); break; }
+      out.push(level(sel.from));
+    }
+    return out;
+  };
+  const charColumn = (a, b) => {
+    if (!reading) return false;
+    const col = name(b - 1);
+    const qualifier = b - a === 3 ? name(a) : null;
+    for (const lv of levels(a)) {
+      if (qualifier !== null) {
+        const rel = lv.find((x) => x.qualifier === qualifier);
+        if (rel) return rel.cols?.get(col) === true;
+        continue;
+      }
+      if (lv.some((x) => !x.cols)) return false;
+      const hits = lv.filter((x) => x.cols.has(col));
+      if (hits.length) return hits.length === 1 && hits[0].cols.get(col) === true;
+    }
+    return false;
+  };
+  const isColumn = (a, b) => (b - a === 1 || (b - a === 3 && r.isOp(a + 1, "."))) && ["id", "qid"].includes(t[b - 1][0]) &&
+    !(t[b - 1][0] === "id" && KEYWORD_LIKE.has(t[b - 1][1].toUpperCase()));
+  // Valeur CHAR ? [a, b[ : littéral, colonne CHAR, ou UPPER/LOWER/INITCAP d'une valeur CHAR.
+  const padded = (a, b) => {
+    if (b - a === 1 && isText(r, a)) return true;
+    if (isColumn(a, b)) return charColumn(a, b);
+    if (t[a][0] === "id" && PADDED_CALLS.has(t[a][1].toUpperCase()) && r.isOp(a + 1, "(") &&
+        r.matchParen(a + 1, t.length) === b - 1) return padded(a + 2, b - 1);
+    return false;
+  };
+  // Opérande qui finit en k (inclus) / commence en k : [début, fin[ ou null.
+  const ending = (k) => {
+    if (k < 0) return null;
+    if (r.isOp(k, ")")) {
+      let open = null;
+      for (let m = k - 1, depth = 0; m >= 0; m--) {
+        if (r.isOp(m, ")")) depth++;
+        else if (r.isOp(m, "(")) { if (depth === 0) { open = m; break; } depth--; }
+      }
+      return open !== null && open > 0 && t[open - 1][0] === "id" && PADDED_CALLS.has(t[open - 1][1].toUpperCase())
+        ? [open - 1, k + 1] : null;
+    }
+    if (isText(r, k)) return [k, k + 1];
+    return columnEndingAt(r, k);
+  };
+  const starting = (k) => {
+    if (k >= t.length) return null;
+    if (isText(r, k)) return [k, k + 1];
+    if (t[k][0] === "id" && PADDED_CALLS.has(t[k][1].toUpperCase()) && r.isOp(k + 1, "(")) {
+      const close = r.matchParen(k + 1, t.length);
+      return close === null ? null : [k, close + 1];
+    }
+    return columnStartingAt(r, k);
+  };
+  // Opérande isolé : ni précédé ni suivi d'un opérateur qui en ferait une partie d'expression.
+  const ARITH = ["+", "-", "*", "/", "||"];
+  const alone = ([a, b]) => !(a > 0 && r.isOp(a - 1, ...ARITH, ".")) && !r.isOp(b, ...ARITH, ".", "(");
+  const inserts = [];   // positions de jeton après lesquelles insérer COLLATE RTRIM
+  for (let k = 1; k < t.length - 1; k++) {
+    if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
+      const left = ending(k - 1), right = starting(k + 1);
+      if (!left || !right || !alone(left) || !alone(right) || inSet(r, k)) continue;
+      if (padded(...left) && padded(...right)) inserts.push(right[1] - 1);
+    } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(") && !r.isWord(k + 2, "SELECT", "WITH")) {
+      const at = r.isWord(k - 1, "NOT") ? k - 2 : k - 1;
+      const left = ending(at);
+      const close = r.matchParen(k + 1, t.length);
+      if (!left || close === null || !alone(left) || !padded(...left)) continue;
+      if (r.splitTop(k + 2, close).every(([s, e]) => padded(s, e))) inserts.push(left[1] - 1);
+    } else if (r.isWord(k, "BETWEEN")) {
+      const at = r.isWord(k - 1, "NOT") ? k - 2 : k - 1;
+      const left = ending(at), low = starting(k + 1);
+      const high = low && r.isWord(low[1], "AND") ? starting(low[1] + 1) : null;
+      if (left && low && high && alone(left) && padded(...left) && padded(...low) && padded(...high)) {
+        inserts.push(left[1] - 1);
+      }
+    }
+  }
+  if (!inserts.length) return sql;
+  let out = "", at = 0;
+  for (const k of [...new Set(inserts)].sort((x, y) => x - y)) {
+    out += sql.slice(at, t[k][3]) + " COLLATE RTRIM";
+    at = t[k][3];
+  }
+  return out + sql.slice(at);
+}
+
 // = dans la liste SET d'un UPDATE (affectation, pas comparaison).
 function inSet(r, k) {
   let depth = 0;

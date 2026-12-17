@@ -19,7 +19,7 @@ import {
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
-import { numericColumns, rewriteTextLiterals, rewriteDateOperands, TYPES } from "./oracle-types.js";
+import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, TYPES } from "./oracle-types.js";
 import { readQuery } from "./query-reading.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
@@ -31,11 +31,13 @@ import { readQuery } from "./query-reading.js";
 //   map      transformation de chaque cellule (heures seules de la page : hourOnly) ;
 //   spent    compteur des garde-fous (execute.js budget()) partagé avec d'autres instructions ;
 //   types    (schéma) → { table: [types d'Oracle] }, quand SQLite ne les garde pas (session).
+//   chars    () → Map(relation → Map(colonne → CHAR ?)) : colonnes CHAR/NCHAR (session).
 // Rend { cols, rows, translated } (empty: true si le texte n'a aucune instruction), ou
 // { error } ; une interruption par les garde-fous rend { error, interrupted: true }, son
 // message tel quel.
 export function runOracle(db, statement, {
   known = null, prepare = null, columns = null, explain = null, map = null, spent = undefined, types = null,
+  chars = null,
 } = {}) {
   let tables = null;
   const schema = () => {
@@ -51,8 +53,10 @@ export function runOracle(db, statement, {
   try {
     // Texte comparé à une colonne numérique : ORA-01722 à l'évaluation (rewriteTextLiterals),
     // après la traduction, qui a déjà traité les heures (ORA_HOUR_TEXT) et '' (NULL).
-    translated = rewriteDateOperands(rewriteTextLiterals(translateOracle(prepared), numericColumns(schema())),
-      schema());
+    // Valeurs CHAR comparées complétées par des blancs (rewriteBlankPadded) : littéraux, et colonnes
+    // CHAR de la session (chars : Map(relation → Map(colonne → CHAR ?))).
+    translated = rewriteBlankPadded(rewriteDateOperands(rewriteTextLiterals(translateOracle(prepared),
+      numericColumns(schema())), schema()), chars ? chars() : null);
     const last = executeAll(db, translated, map, spent);
     if (!last) return { cols: [], rows: [], empty: true, translated };
     return { cols: oracleHeaders(statement, last.cols, columns ?? sqliteColumns(db)), rows: last.rows, translated };
