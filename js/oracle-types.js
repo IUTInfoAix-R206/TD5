@@ -61,6 +61,23 @@ const KEYWORD_LIKE = new Set(["SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NU
   "DATE", "TRUE", "FALSE", "ON", "USING", "HAVING", "BY", "ORDER", "GROUP", "SET", "VALUES", "DEFAULT", "AS"]);
 const isText = (r, k) => r.t[k]?.[0] === "str" && r.t[k][1].startsWith("'") && !/^[nNqQ]/.test(r.t[k][1]);
 const textValue = (r, k) => r.t[k][1].slice(1, -1).replace(/''/g, "'");
+// Texte constant qui commence en k : littéral, ou concaténation de littéraux (ORA_CONCAT('a', 'b')
+// après la traduction de ||). { end (exclu), value } ou null.
+function constantText(r, k) {
+  if (isText(r, k)) return { end: k + 1, value: textValue(r, k) };
+  if (!r.isWord(k, "ORA_CONCAT") || !r.isOp(k + 1, "(")) return null;
+  const close = r.matchParen(k + 1, r.t.length);
+  if (close === null) return null;
+  const parts = r.splitTop(k + 2, close);
+  if (parts.length !== 2) return null;
+  const values = [];
+  for (const [a, b] of parts) {
+    const part = constantText(r, a);
+    if (!part || part.end !== b) return null;
+    values.push(part.value);
+  }
+  return { end: close + 1, value: values.join("") };
+}
 
 // Noms (en majuscules) des colonnes déclarées numériques dans au moins une table du schéma.
 export function numericColumns(schema) {
@@ -79,10 +96,11 @@ export function rewriteTextLiterals(sql, numeric) {
   const r = new Rewriter(sql);
   const t = r.t;
   if (!t.length || r.isWord(0, "CREATE", "ALTER")) return sql;
-  const edits = [];   // [position du littéral, colonne [début, fin[]
+  const edits = [];   // [début du texte constant, colonne [début, fin[, fin du texte]
   const name = (col) => { const w = t[col[1] - 1][1]; return (w.startsWith('"') ? w.slice(1, -1) : w).toUpperCase(); };
   const wrap = (lit, col) => {
-    if (isText(r, lit) && !NUMERIC_TEXT.test(textValue(r, lit)) && numeric.has(name(col))) edits.push([lit, col]);
+    const text = constantText(r, lit);
+    if (text && !NUMERIC_TEXT.test(text.value) && numeric.has(name(col))) edits.push([lit, col, text.end]);
   };
   for (let k = 0; k < t.length; k++) {
     if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
@@ -98,7 +116,7 @@ export function rewriteTextLiterals(sql, numeric) {
       const close = r.matchParen(k + 1, t.length);
       if (close === null) continue;
       // Un élément de la liste réduit à un littéral (ORA_NUM_TEXT(k, 'a') n'est pas réécrit deux fois).
-      for (const [s, e] of r.splitTop(k + 2, close)) if (e - s === 1) wrap(s, left);
+      for (const [s, e] of r.splitTop(k + 2, close)) if (constantText(r, s)?.end === e) wrap(s, left);
     } else if (r.isWord(k, "BETWEEN")) {
       const left = columnEndingAt(r, r.isWord(k - 1, "NOT") ? k - 2 : k - 1);
       if (!left) continue;
@@ -108,9 +126,9 @@ export function rewriteTextLiterals(sql, numeric) {
   }
   if (!edits.length) return sql;
   let out = "", at = 0;
-  for (const [lit, [a, b]] of edits.sort((x, y) => x[0] - y[0])) {
-    out += sql.slice(at, t[lit][2]) + `ORA_NUM_TEXT(${sql.slice(t[a][2], t[b - 1][3])}, ${t[lit][1]})`;
-    at = t[lit][3];
+  for (const [lit, [a, b], end] of edits.sort((x, y) => x[0] - y[0])) {
+    out += sql.slice(at, t[lit][2]) + `ORA_NUM_TEXT(${sql.slice(t[a][2], t[b - 1][3])}, ${sql.slice(t[lit][2], t[end - 1][3])})`;
+    at = t[end - 1][3];
   }
   return out + sql.slice(at);
 }
@@ -226,6 +244,20 @@ export function checkTypes(r, schema) {
     if (r.isWord(a, "COUNT") && r.isOp(a + 1, "(") && reading.match(a + 1) === b - 1) {
       return { family: "NUMBER", text: t.slice(a, b).map((x) => x[1]).join("").toUpperCase() };
     }
+    // MIN(colonne), MAX(colonne) : type de la colonne ; SUM, AVG : nombre.
+    if (r.isWord(a, "MIN", "MAX", "SUM", "AVG") && r.isOp(a + 1, "(") && reading.match(a + 1) === b - 1) {
+      const text = t.slice(a, b).map((x) => x[1]).join("").toUpperCase();
+      if (r.isWord(a, "SUM", "AVG")) return { family: "NUMBER", text };
+      const inner = typeOf(a + 2, b - 1);
+      return inner ? { family: inner.family, text } : null;
+    }
+    // Sous-requête scalaire d'une seule colonne : type de cette colonne.
+    if (r.isOp(a, "(") && r.isWord(a + 1, "SELECT") && reading.match(a) === b - 1) {
+      const sub = reading.selects.find((x) => x.k === a + 1);
+      if (!sub || sub.items.length !== 1 || (sub.end < t.length && r.isWord(sub.end, ...SET_OPS))) return null;
+      const inner = typeOf(sub.items[0][0], sub.items[0][1]);
+      return inner ? { family: inner.family, text: "(SELECT …)" } : null;
+    }
     const col = b - a === 1 ? [null, a] : b - a === 3 && r.isOp(a + 1, ".") ? [a, a + 2] : null;
     if (!col || !["id", "qid"].includes(t[col[1]][0]) || (col[0] !== null && !["id", "qid"].includes(t[col[0]][0]))) return null;
     if (t[col[1]][0] === "id" && KEYWORD_LIKE.has(t[col[1]][1].toUpperCase())) return null;
@@ -245,7 +277,11 @@ export function checkTypes(r, schema) {
 
   // Opérandes d'une comparaison : l'expression simple qui précède / suit l'opérateur.
   const before = (k) => {
-    if (k >= 2 && r.isOp(k - 1, ")") ) return null;
+    if (k >= 2 && r.isOp(k - 1, ")")) {
+      // (SELECT …) comparé : la sous-requête entière.
+      const open = reading.tokens.slice(0, k - 1).map((x, i) => i).reverse().find((i) => r.isOp(i, "(") && reading.match(i) === k - 1);
+      return open !== undefined && r.isWord(open + 1, "SELECT") ? [open, k] : null;
+    }
     if (k >= 3 && r.isOp(k - 2, ".")) return [k - 3, k];
     if (k >= 2 && r.isWord(k - 2, "DATE") && t[k - 1][0] === "str") return [k - 2, k];
     return k >= 1 ? [k - 1, k] : null;
@@ -253,10 +289,11 @@ export function checkTypes(r, schema) {
   const after = (k) => {
     if (r.isWord(k, "DATE") && t[k + 1]?.[0] === "str") return [k, k + 2];
     if (r.isOp(k + 1, ".") && !r.isOp(k + 3, "(")) return [k, k + 3];
-    if (r.isOp(k + 1, "(")) return r.isWord(k, "COUNT") ? [k, reading.match(k + 1) + 1] : null;
+    if (r.isOp(k, "(") && r.isWord(k + 1, "SELECT")) return [k, reading.match(k) + 1];
+    if (r.isOp(k + 1, "(")) return r.isWord(k, "COUNT", "MIN", "MAX", "SUM", "AVG") ? [k, reading.match(k + 1) + 1] : null;
     return k < t.length ? [k, k + 1] : null;
   };
-  const ends = (x, k) => x && (k >= x[1] || !(r.isOp(x[1], "+", "-", "*", "/", "||")));
+  const ends = (x, k) => x && (x[1] >= k || !(r.isOp(x[1], "+", "-", "*", "/", "||")));
 
   for (let k = 1; k < t.length - 1; k++) {
     // a = (x, y) : ORA-01797
@@ -324,9 +361,25 @@ export function checkTypes(r, schema) {
 
   // Opérations ensemblistes : branches voisines d'une même suite (même bloc).
   for (const sel of reading.selects) {
-    if (!(sel.end < t.length && r.isWord(sel.end, ...SET_OPS))) continue;
-    const next = reading.selects.find((s) => s.k > sel.end && reading.blockOf(s.k) === reading.blockOf(sel.k) &&
-      !reading.selects.some((o) => o.k > sel.end && o.k < s.k && reading.blockOf(o.k) === reading.blockOf(sel.k)));
+    // Branche entre parenthèses : (SELECT …) UNION (SELECT …).
+    // La « ( » ouvre une branche (début, autre « ( », opérateur ensembliste), pas une sous-requête
+    // (IN (SELECT …), = (SELECT …), EXISTS (SELECT …), FROM (SELECT …)).
+    const opener = sel.k - 2;
+    const wrapped = sel.k > 0 && r.isOp(sel.k - 1, "(") && r.isOp(sel.end, ")") && reading.match(sel.k - 1) === sel.end &&
+      (opener < 0 || r.isOp(opener, "(", ";") || r.isWord(opener, ...SET_OPS) ||
+       (r.isWord(opener, "ALL") && r.isWord(opener - 1, ...SET_OPS)));
+    const op = wrapped ? sel.end + 1 : sel.end;
+    if (!(op < t.length && r.isWord(op, ...SET_OPS))) continue;
+    let next;
+    if (wrapped || (r.isOp(op + 1, "(") && r.isWord(op + 2, "SELECT")) ||
+        (r.isWord(op + 1, "ALL") && r.isOp(op + 2, "(") && r.isWord(op + 3, "SELECT"))) {
+      const first = r.isWord(op + 1, "ALL") ? op + 2 : op + 1;
+      const k = r.isOp(first, "(") ? first + 1 : first;
+      next = reading.selects.find((s) => s.k === k);
+    } else {
+      next = reading.selects.find((s) => s.k > sel.end && reading.blockOf(s.k) === reading.blockOf(sel.k) &&
+        !reading.selects.some((o) => o.k > sel.end && o.k < s.k && reading.blockOf(o.k) === reading.blockOf(sel.k)));
+    }
     if (!next) continue;
     const width = (s) => {
       let n = 0;
@@ -375,7 +428,7 @@ export function checkTypes(r, schema) {
         const x = c1[i], y = c2[i];
         if (clash(x, y)) {
           return "ORA-01790: expression must have same datatype as corresponding expression - la colonne " +
-            `${i + 1} est de type ${x.family} d'un côté du ${t[sel.end][1].toUpperCase()}, ${y.family} de l'autre : ` +
+            `${i + 1} est de type ${x.family} d'un côté du ${t[op][1].toUpperCase()}, ${y.family} de l'autre : ` +
             "les colonnes réunies doivent avoir le même type, dans le même ordre (convertissez avec TO_CHAR au besoin).";
         }
       }

@@ -33,7 +33,7 @@
 
 import { rewriteQuantifiers } from "./sql-quantifiers.js";
 import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
-import { readQuery } from "./query-reading.js";
+import { readQuery, ALIAS_WORDS } from "./query-reading.js";
 import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
 import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
 import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
@@ -903,7 +903,7 @@ class Checker extends Rewriter {
     }
     // Un HAVING sans GROUP BY fait de la table un seul groupe.
     const aggregated = group !== null || having !== null || items.some(([s, e]) => this.hasAggregate(s, e));
-    if (!aggregated) return null;
+    if (!aggregated) return this.distinctOrder(sel);
     // GROUP BY 1 : Oracle regroupe par la constante, et le dit par ORA-03162 au lieu d'ORA-00979.
     const positional = group !== null && this.splitTop(...group).some(([s, e]) => e - s === 1 && this.t[s][0] === "num");
     const err = (message) => this.unknownColumn(message) ??
@@ -913,7 +913,7 @@ class Checker extends Rewriter {
       if (name) return err(ORA_00979(name, "un HAVING sans GROUP BY fait de la table un seul groupe : " +
         "une colonne n'y est lue que dans un agrégat (ou ajoutez GROUP BY)"));
       const counted = items.some(([s, e]) => this.hasAggregate(s, e)) || this.hasAggregate(having[0], having[1]);
-      if (!counted) return null;
+      if (!counted) return this.distinctOrder(sel);
       const star = items.find(([s, e]) => this.isOp(e - 1, "*"));
       if (star) {
         return "ORA-00937: not a single-group group function - avec un HAVING sans GROUP BY, le résultat " +
@@ -959,6 +959,42 @@ class Checker extends Rewriter {
       const aliases = items.filter(([, , a]) => a).map(([, , a]) => [null, a.replace(/^"|"$/g, "")]);
       const name = this.uncovered(having[0], having[1], keys, columns.concat(aliases));
       if (name) return err(ORA_00979(name, "dans HAVING, une colonne doit être groupée ou agrégée"));
+    }
+    return this.distinctOrder(sel);
+  }
+
+  // SELECT DISTINCT … ORDER BY : chaque clé de tri doit être une expression de la liste, son
+  // alias ou son numéro, ou ne lire que des colonnes de la liste (ORA-01791). Pas après une
+  // opération ensembliste (le tri est celui de l'ensemble), ni avec * ou une sous-requête.
+  distinctOrder(sel) {
+    if (!this.isWord(sel.k + 1, "DISTINCT", "UNIQUE")) return null;
+    const order = sel.region("ORDER", 2);
+    if (!order) return null;
+    const setOp = (m) => m >= 0 && this.isWord(m, ...SET_OPS);
+    if (setOp(sel.end) || setOp(sel.k - 1) || (sel.k > 0 && this.isOp(sel.k - 1, "(") && setOp(sel.k - 2))) return null;
+    const items = sel.items;
+    if (items.some(([, e]) => this.isOp(e - 1, "*"))) return null;
+    const keys = new Set(items.map(([s, e]) => this.norm(s, e)));
+    const columns = [];
+    for (const [s, e, alias] of items) {
+      if (alias) columns.push([null, alias.replace(/^"|"$/g, "").toUpperCase()]);
+      const last = e - s === 1 ? s : e - s === 3 && this.isOp(s + 1, ".") ? s + 2 : null;
+      if (last !== null && ["id", "qid"].includes(this.t[last][0])) {
+        columns.push([null, this.t[last][1].toUpperCase().replace(/^"|"$/g, "")]);
+      }
+    }
+    for (let [s, e] of this.splitTop(...order)) {
+      if (this.isWord(e - 2, "NULLS") && this.isWord(e - 1, "FIRST", "LAST")) e -= 2;
+      if (this.isWord(e - 1, "ASC", "DESC")) e--;
+      if (e - s === 1 && this.t[s][0] === "num") continue;
+      if (this.t.slice(s, e).some((t) => t[0] === "id" && t[1].toUpperCase() === "SELECT")) continue;
+      if (keys.has(this.norm(s, e))) continue;        // l'expression même de la liste
+      const name = this.uncovered(s, e, keys, columns);
+      if (name) {
+        return `ORA-01791: not a SELECTed expression - avec SELECT DISTINCT, le tri ne peut porter que sur ` +
+          `ce que la liste du SELECT rend : « ${name} » n'y est pas. Ajoutez-le à la liste (au risque de ` +
+          "changer les doublons éliminés) ou triez sur une colonne affichée.";
+      }
     }
     return null;
   }
@@ -2171,7 +2207,53 @@ export function rewriteOracleSyntax(sql) {
 
 export function translateOracle(sql) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(rewriteClauseOrder(rewriteCommaJoins(sql))))))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(rewriteClauseOrder(rewriteCommaJoins(quoteAliasWords(sql)))))))))))));
+}
+
+// Alias de colonne ou de table et noms de WITH qu'Oracle admet mais qui sont des mots-clés de
+// SQLite (LIMIT, WINDOW, FIRST… : ALIAS_WORDS) : écrits [MOT] pour SQLite, à leur déclaration et
+// là où ils sont cités (ORDER BY alias, alias.colonne, FROM nom du WITH). Les en-têtes viennent
+// du texte de l'étudiant.
+function quoteAliasWords(sql) {
+  const r = new Rewriter(sql);
+  const t = r.t;
+  const word = (m) => (m >= 0 && m < t.length && t[m][0] === "id" ? t[m][1].toUpperCase() : null);
+  if (!t.some((_, m) => ALIAS_WORDS.has(word(m)))) return sql;
+  const q = r.reading();
+  const marks = new Set();
+  const ctes = new Set();
+  for (const c of q.ctes) {
+    if (ALIAS_WORDS.has(word(c.name))) { marks.add(c.name); ctes.add(word(c.name)); }
+  }
+  for (const sel of q.selects) {
+    const columns = new Set(), tables = new Set();
+    for (const [, e, alias] of sel.items) {
+      if (!alias) continue;
+      const m = r.isWord(e, "AS") ? e + 1 : e;
+      if (ALIAS_WORDS.has(word(m))) { marks.add(m); columns.add(word(m)); }
+    }
+    for (const item of sel.from) {
+      if (item.alias !== null && ALIAS_WORDS.has(word(item.alias))) { marks.add(item.alias); tables.add(word(item.alias)); }
+      if (item.table !== null && item.schema === null && ctes.has(word(item.table))) {
+        marks.add(item.table);
+        if (item.alias === null) tables.add(word(item.table));
+      }
+    }
+    for (let m = sel.k; m < sel.end; m++) {
+      if (tables.has(word(m)) && r.isOp(m + 1, ".")) marks.add(m);
+    }
+    const order = sel.region("ORDER", 2);
+    if (order && columns.size) {
+      for (const [s, e] of r.splitTop(...order)) if (columns.has(word(s)) && (e - s === 1 || r.isWord(s + 1, "ASC", "DESC", "NULLS"))) marks.add(s);
+    }
+  }
+  if (!marks.size) return sql;
+  let out = "", at = 0;
+  for (const m of [...marks].sort((a, b) => a - b)) {
+    out += sql.slice(at, t[m][2]) + `[${word(m)}]`;
+    at = t[m][3];
+  }
+  return out + sql.slice(at);
 }
 
 // DROP TABLE|VIEW IF EXISTS S.T : la page n'a pas d'autre schéma, Oracle ne fait rien.
@@ -2563,7 +2645,8 @@ class Headers extends Checker {
     if (e - s >= 3 && this.isWord(e - 2, "AS") && ["id", "qid"].includes(t[e - 1][0])) return unquoteId(t[e - 1][1]);
     const last = t[e - 1], prev = e - s >= 2 ? t[e - 2] : null;
     const word = (x) => x[1].toUpperCase();
-    if (prev && (last[0] === "qid" || (last[0] === "id" && !KEYWORDS.has(word(last)) && !["NULL", "TRUE", "FALSE"].includes(word(last)))) &&
+    if (prev && (last[0] === "qid" || (last[0] === "id" && (!KEYWORDS.has(word(last)) || ALIAS_WORDS.has(word(last))) &&
+        !["NULL", "TRUE", "FALSE"].includes(word(last)))) &&
         ((prev[0] === "op" && prev[1] === ")") || ["num", "str", "qid"].includes(prev[0]) ||
          (prev[0] === "id" && (word(prev) === "END" || (!KEYWORDS.has(word(prev)) && !PREFIX_WORDS.includes(word(prev))))))) {
       return unquoteId(last[1]);

@@ -8,6 +8,14 @@ import { Rewriter, KEYWORDS } from "./oracle-compat.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 // Clauses d'une requête SELECT, au premier niveau de ses parenthèses.
+// Mots-clés de SQLite (KEYWORDS) qu'Oracle ne réserve pas : il les admet comme alias de colonne
+// ou de table et comme nom de WITH (« k AS limit », « k first »).
+export const ALIAS_WORDS = new Set(["GLOB", "REGEXP", "MATCH", "ESCAPE", "RECURSIVE", "LIMIT", "OFFSET", "FETCH",
+  "FIRST", "NEXT", "ONLY", "OVER", "PARTITION", "WINDOW", "FILTER", "RANGE", "PRECEDING", "FOLLOWING",
+  "UNBOUNDED", "KEY", "NULLS", "COLLATE", "RETURNING", "ISNULL", "NOTNULL"]);
+// Ce qui suit un tel mot employé comme alias (et jamais une clause FETCH, OFFSET, LIMIT, WINDOW).
+const AFTER_ALIAS = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
+  "CROSS", "NATURAL", "ON", "UNION", "INTERSECT", "MINUS", "EXCEPT", "CONNECT", "START"];
 const SELECT_CLAUSES = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "FETCH", "OFFSET", "LIMIT", "WINDOW",
   "CONNECT", "START"];
 // Mots qui terminent la condition ON d'une jointure du FROM.
@@ -271,7 +279,9 @@ function readSelect(rw, k) {
     else if (rw.isOp(m, ")")) depth--;
     else if (depth === 0 && t[m][0] === "id") {
       const up = t[m][1].toUpperCase();
-      if (SELECT_CLAUSES.includes(up) && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY") ||
+      const alias = ALIAS_WORDS.has(up) && (rw.isWord(m - 1, "AS") || m + 1 >= end ||
+        rw.isOp(m + 1, ",", ")", ";") || rw.isWord(m + 1, ...AFTER_ALIAS));
+      if (SELECT_CLAUSES.includes(up) && !alias && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY") ||
           (up === "ORDER" && rw.isWord(m + 1, "SIBLINGS") && rw.isWord(m + 2, "BY")))) {
         clauses[up] = m;
       }
@@ -291,8 +301,8 @@ function readSelect(rw, k) {
     let alias = null;
     if (e - s >= 3 && rw.isWord(e - 2, "AS")) {
       alias = t[e - 1][1].toUpperCase(); e -= 2;
-    } else if (e - s >= 2 && isName(e - 1) &&
-        !(t[e - 1][0] === "id" && KEYWORDS.has(t[e - 1][1].toUpperCase())) &&
+    } else if (e - s >= 2 && isName(e - 1) && !(t[e - 1][0] === "id" && KEYWORDS.has(t[e - 1][1].toUpperCase()) &&
+        !ALIAS_WORDS.has(t[e - 1][1].toUpperCase())) &&
         !(t[e - 2][0] === "op" && t[e - 2][1] !== ")")) {
       alias = t[e - 1][1].toUpperCase(); e -= 1;
     }
@@ -319,8 +329,10 @@ function readSelect(rw, k) {
           const close = rw.matchParen(m, frm[1]);
           item.after = close === null ? frm[1] : close + 1;
         }
-        if (item.after !== null && item.after < frm[1] && isName(item.after) &&
-            !(t[item.after][0] === "id" && KEYWORDS.has(t[item.after][1].toUpperCase()))) item.alias = item.after;
+        const word = item.after !== null && item.after < frm[1] && t[item.after][0] === "id" ? t[item.after][1].toUpperCase() : null;
+        if (item.after !== null && item.after < frm[1] && isName(item.after) && (!KEYWORDS.has(word) ||
+            (ALIAS_WORDS.has(word) && !["FETCH", "OFFSET"].includes(word) && !(word === "LIMIT" && t[item.after + 1]?.[0] === "num"))))
+          item.alias = item.after;
         if (item.after !== null || item.open !== null) from.push(item);
       }
       depth += (rw.isOp(m, "(") ? 1 : 0) - (rw.isOp(m, ")") ? 1 : 0);

@@ -49,7 +49,7 @@ const misspelt = (r, m) => r.t[m]?.[0] === "id" && distance(r.t[m][1].toUpperCas
 
 export function checkSyntax(r) {
   return continuation(r) ?? parentheses(r) ?? missingOperand(r) ?? starArgument(r) ??
-    misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? tupleArity(r);
+    misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? tupleArity(r) ?? subqueryThenList(r);
 }
 
 function continuation(r) {
@@ -202,6 +202,23 @@ function joinKeyword(r) {
 }
 
 // Nombre d'éléments d'une liste comparée à une sous-requête.
+// (SELECT a, b …) = (x, y) : Oracle n'admet la sous-requête de plusieurs colonnes qu'à droite.
+function subqueryThenList(r) {
+  for (let m = 1; m + 1 < r.t.length; m++) {
+    if (!(r.t[m][0] === "op" && COMPARISONS.includes(r.t[m][1])) || !r.isOp(m - 1, ")") || !r.isOp(m + 1, "(")) continue;
+    if (r.isWord(m + 2, "SELECT", "WITH")) continue;
+    const open = r.openOf(m - 1);
+    if (open === null || open < 0 || !r.isWord(open + 1, "SELECT")) continue;
+    const close = r.matchParen(m + 1, r.t.length);
+    if (close === null || r.splitTop(m + 2, close).length < 2) continue;
+    const items = r.selectAt(open + 1).items;
+    if (items.length < 2 && !items.some(([, e]) => r.isOp(e - 1, "*"))) continue;
+    return "ORA-00936: missing expression - une liste se compare à une sous-requête écrite à droite : " +
+      "(x, y) = (SELECT a, b …), pas l'inverse.";
+  }
+  return null;
+}
+
 function tupleArity(r) {
   for (let m = 1; m < r.t.length; m++) {
     if (!r.isOp(m, "(") || !r.isWord(m + 1, "SELECT")) continue;
