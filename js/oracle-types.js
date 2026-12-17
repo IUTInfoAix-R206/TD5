@@ -333,6 +333,10 @@ export function checkTypes(r, schema) {
       for (const [a, b] of s.items) {
         if (r.isOp(b - 1, "*")) {
           if (b - 1 !== a && !r.isOp(b - 2, ".")) { n++; continue; }
+          // USING et NATURAL fusionnent la colonne commune, comptée une fois : largeur non lue.
+          const region = s.region("FROM");
+          if (!region) return null;
+          for (let m = region[0]; m < region[1]; m++) if (r.isWord(m, "USING", "NATURAL")) return null;
           const rels = b - 1 === a ? s.from : s.from.filter((i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null) === nameAt(r, a));
           for (const i of rels) {
             const tb = i.table !== null && i.schema === null ? nameAt(r, i.table) : null;
@@ -346,9 +350,29 @@ export function checkTypes(r, schema) {
     const w1 = width(sel), w2 = width(next);
     // Largeurs différentes : SQLite refuse aussi, et explainError donne ORA-01789.
     if (w1 !== null && w2 !== null && w1 !== w2) return null;
-    if (sel.items.length === next.items.length) {
-      for (let i = 0; i < sel.items.length; i++) {
-        const x = typeOf(sel.items[i][0], sel.items[i][1]), y = typeOf(next.items[i][0], next.items[i][1]);
+    // Types des colonnes rendues, * et t.* développés dans l'ordre des tables (null : largeur inconnue).
+    const columns = (s) => {
+      const out = [];
+      for (const [a, b] of s.items) {
+        if (!r.isOp(b - 1, "*") || (b - 1 !== a && !r.isOp(b - 2, "."))) { out.push(typeOf(a, b)); continue; }
+        // USING et NATURAL fusionnent la colonne commune, placée en tête : ordre non lu.
+        const region = s.region("FROM");
+        if (!region) return null;
+        for (let m = region[0]; m < region[1]; m++) if (r.isWord(m, "USING", "NATURAL")) return null;
+        const rels = b - 1 === a ? s.from : s.from.filter((i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null) === nameAt(r, a));
+        for (const i of rels) {
+          const tb = i.table !== null && i.schema === null ? nameAt(r, i.table) : null;
+          if (!tb || !types[tb] || ctes.has(tb)) return null;
+          const name = i.alias !== null ? nameAt(r, i.alias) : tb;
+          for (const [c, family] of Object.entries(types[tb])) out.push(family ? { family, text: `"${name}"."${c}"` } : null);
+        }
+      }
+      return out;
+    };
+    const c1 = columns(sel), c2 = columns(next);
+    if (c1 && c2 && c1.length === c2.length) {
+      for (let i = 0; i < c1.length; i++) {
+        const x = c1[i], y = c2[i];
         if (clash(x, y)) {
           return "ORA-01790: expression must have same datatype as corresponding expression - la colonne " +
             `${i + 1} est de type ${x.family} d'un côté du ${t[sel.end][1].toUpperCase()}, ${y.family} de l'autre : ` +
