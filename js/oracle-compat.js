@@ -38,6 +38,7 @@ import { rewriteAnalytic, checkWindows } from "./oracle-analytic.js";
 import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
 import { rewriteRecursive, checkRecursive } from "./oracle-recursive.js";
 import { checkJoins } from "./oracle-joins.js";
+import { checkNames } from "./oracle-names.js";
 import { checkTypes, rewriteCommaJoins, oraNumText } from "./oracle-types.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
@@ -1470,6 +1471,8 @@ class Checker extends Rewriter {
     if (joined) return joined;
     const typed = checkTypes(this, this.schema ? this.schema() : null);
     if (typed) return typed;
+    const named = checkNames(this, this.schema ? this.schema() : null);
+    if (named) return named;
     if (this.schema) {
       const err = this.aliasMisuse(this.schema());
       if (err) return err;
@@ -1995,7 +1998,12 @@ function rewriteDropPrefixed(sql) {
 // SELECT de l'étudiant (alias, UNION, WITH) ; si la requête contient déjà « ora-01427 # » (casse
 // ignorée), le nom prend un suffixe (ora-01427_ #N…) pour ne masquer aucun CTE de l'étudiant.
 // Une sous-requête de plusieurs colonnes, ou comparée à une liste (a, b) (virgule au premier
-// niveau, pas un appel de fonction), n'est pas enveloppée : SET (a, b) = (SELECT a, b …).
+// niveau, pas un appel de fonction), n'est pas enveloppée : SET (a, b) = (SELECT a, b …) ; dans
+// une condition (WHERE, HAVING, ON), (a, b) = | <> | != (<sous-requête>) devient
+//   ((a, b) = (<sous-requête>) AND ORA_SINGLE((SELECT COUNT(*) FROM (<sous-requête>))))
+// (même valeur de vérité, NULL compris) et lève aussi ORA-01427 au-delà d'une ligne ; SQLite
+// refuse une sous-requête enveloppée (WITH, FROM) dans la comparaison du WHERE d'un UPDATE ou
+// d'un DELETE. Une sous-requête qui en contient une autre n'est pas contrôlée.
 // Une sous-requête qui ne renvoie qu'une ligne par construction (un seul agrégat, sans
 // GROUP BY ni opérateur ensembliste) n'est pas enveloppée.
 
@@ -2110,11 +2118,24 @@ class Scalar extends Rewriter {
       // SELECT ALL (…) est un élément du SELECT ; UNION ALL (…), > ALL (…) ne le sont pas.
       const selectAll = prevWord === "ALL" && this.word(k - 2) === "SELECT";
       if (NOT_SCALAR.includes(prevWord) && !selectAll && !trimArg) continue;
-      // (a, b) = (SELECT a, b …) : plusieurs colonnes, laissé tel quel.
+      // (a, b) = (SELECT a, b …) : plusieurs colonnes ; enveloppée dans une condition.
+      const tupleBefore = this.isOp(k - 1, "=", "<>", "!=") && this.isOp(k - 2, ")") && this.tuple(this.openOf(k - 2), k - 2);
+      const tupleAfter = this.isOp(close + 1, "=", "<>", "!=") && this.isOp(close + 2, "(") &&
+        this.tuple(close + 2, this.matchParen(close + 2, t.length));
+      if (tupleBefore || tupleAfter) {
+        if (!["WHERE", "HAVING", "ON"].includes(top.clause) || this.singleRow(k + 1, close)) continue;
+        let nested = false;
+        for (let m = k + 1; m < close && !nested; m++) nested = this.isOp(m, "(") && ["SELECT", "WITH"].includes(this.word(m + 1));
+        const start = tupleBefore ? this.openOf(k - 2) : k;
+        const end = tupleBefore ? close : this.matchParen(close + 2, t.length);
+        if (nested || start === null || end === null ||
+            (this.word(end + 1) === "AND" && this.word(end + 2) === "ORA_SINGLE")) continue;   // déjà contrôlée
+        const sub = this.src.slice(t[k][2], t[close][3]);
+        inserts.push([t[start][2], "("]);
+        inserts.push([t[end][3], ` AND ORA_SINGLE((SELECT COUNT(*) FROM ${sub})))`]);
+        continue;
+      }
       if (this.columns(k + 1, close) > 1) continue;
-      if (this.isOp(k - 1, "=", "<>", "!=") && this.isOp(k - 2, ")") && this.tuple(this.openOf(k - 2), k - 2)) continue;
-      if (this.isOp(close + 1, "=", "<>", "!=") && this.isOp(close + 2, "(") &&
-          this.tuple(close + 2, this.matchParen(close + 2, t.length))) continue;
       const next = close + 1 < t.length ? t[close + 1] : null;
       const opBefore = prev[0] === "op" && SCALAR_OPS.includes(prev[1]);
       const opAfter = next !== null && ((next[0] === "op" && SCALAR_OPS.includes(next[1])) ||
