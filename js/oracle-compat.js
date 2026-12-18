@@ -2154,12 +2154,22 @@ export function checkOracle(sql, known = null, schema = null) {
 // CONNECT_BY_ISLEAF : aucune ligne de la hiérarchie n'a celle-ci pour parent (_up).
 // ORDER SIBLINGS BY : rang de chaque ligne parmi ses frères (_kN), puis chemin des rangs depuis
 // la racine (_wN), clé du tri.
-// Non simulé, laissé tel quel (message « non simulée » d'oracle-run.js) : table dérivée, CTE,
-// vue ou virgule dans le FROM, sous-requête dans CONNECT BY, CONNECT_BY_ISCYCLE.
+// Vue, requête WITH ou table dérivée dans le FROM (sans rowid) : recopiée dans un WITH
+// matérialisé _sN_i qui numérote ses lignes ([ora-rid], nom qu'Oracle refuserait sans guillemets, à la place du rowid) et garde le nom ou
+// l'alias de la relation ; * et alias.* de la liste doivent alors avoir été développés colonne
+// par colonne (expandJoinStars), sinon ils montreraient [ora-rid]. Une vue n'est reconnue que
+// par son nom (option views de translateOracle) : sans elle, son nom est lu comme une table.
+// Non simulé, laissé tel quel (message « non simulée » d'oracle-run.js) : table d'un autre
+// schéma, virgule dans le FROM, sous-requête dans CONNECT BY, CONNECT_BY_ISCYCLE.
 
 class NotSimulated extends Error {}
 
 class Hierarchy extends Checker {
+  constructor(sql, views = null) {
+    super(sql);
+    this.views = views;           // noms des vues (majuscules), ou null
+  }
+
   isHierarchical(sel) {
     return "CONNECT" in sel.clauses && this.isWord(sel.clauses.CONNECT + 1, "BY");
   }
@@ -2176,14 +2186,19 @@ class Hierarchy extends Checker {
     return m + 1;
   }
 
-  // Nom qui désigne chaque table du FROM (alias, sinon nom), pour son rowid : tables nommées,
-  // reliées par JOIN (Oracle applique avant CONNECT BY une jointure écrite dans le WHERE).
-  sources(sel) {
+  // Relations du FROM, reliées par JOIN (Oracle applique avant CONNECT BY une jointure écrite
+  // dans le WHERE) : { name, a, b, copy } ; name les désigne (alias, sinon nom, sinon alias
+  // interne d'une table dérivée), [a, b[ est la relation sans son alias, copy dit qu'elle est
+  // une vue, une requête WITH ou une table dérivée (recopiée, sans rowid).
+  sources(sel, n) {
     const ctes = new Set(this.reading().ctes.map((c) => this.norm(c.name, c.name + 1)));
     return sel.from.map((r, i) => {
-      if (r.table === null || r.schema !== null || ctes.has(this.norm(r.table, r.table + 1)) ||
-          (i > 0 && !this.isWord(r.start - 1, "JOIN"))) throw new NotSimulated();
-      return this.t[r.alias ?? r.table][1];
+      if (r.schema !== null || (i > 0 && !this.isWord(r.start - 1, "JOIN"))) throw new NotSimulated();
+      if (r.table === null && !this.isWord(r.open + 1, "SELECT", "WITH")) throw new NotSimulated();
+      const bare = r.table === null ? null : unquoteId(this.t[r.table][1]).toUpperCase();
+      const copy = r.table === null || ctes.has(this.norm(r.table, r.table + 1)) || !!this.views?.has(bare);
+      const name = r.alias !== null ? this.t[r.alias][1] : r.table !== null ? this.t[r.table][1] : `_d${n}_${i + 1}`;
+      return { name, a: r.start, b: r.after, copy };
     });
   }
 
@@ -2217,13 +2232,30 @@ class Hierarchy extends Checker {
     // les autres ordres). Le reste est recopié clause par clause, dans l'ordre du texte.
     const TAIL = ["GROUP", "HAVING", "ORDER", "FETCH", "OFFSET", "LIMIT", "WINDOW"];
     if (pos.WHERE > Math.min(pos.CONNECT, pos.START ?? end)) throw new NotSimulated();
-    const names = this.sources(sel);
+    const sources = this.sources(sel, n);
+    const names = sources.map((x) => x.name);
+    const copied = sources.some((x) => x.copy);
     // [début, fin[ d'une clause, jusqu'à la clause suivante ou la fin du bloc (sans ce qui en
     // revient à l'opération ensembliste).
     const region = (name, skip) => !(name in pos) ? null
       : [pos[name] + skip, Math.min(end, ...Object.values(pos).filter((p) => p > pos[name]))];
     const from = region("FROM", 1), start = region("START", 2), where = region("WHERE", 1);
     this.plain(...from);
+    // FROM où chaque relation recopiée devient son WITH _sN_i, sous son nom ou son alias.
+    let fromText = "", cut = this.t[from[0]][2];
+    const copies = [];
+    sources.forEach((x, i) => {
+      if (!x.copy) return;
+      const copy = `_s${n}_${i + 1}`;
+      copies.push(`${copy} AS MATERIALIZED (SELECT *, ROW_NUMBER() OVER () AS [ora-rid] FROM ${this.text(x.a, x.b)})`);
+      fromText += this.src.slice(cut, this.t[x.a][2]) + `${copy} ${x.name}`;
+      let at = x.b;
+      if (this.isWord(at, "AS")) at++;
+      if (at < from[1] && this.t[at][1] === x.name) at++;
+      cut = this.t[at - 1][3];
+    });
+    fromText += this.src.slice(cut, this.t[from[1] - 1][3]);
+    const rid = (i) => `${names[i]}.${sources[i].copy ? "[ora-rid]" : "rowid"}`;
     if (start) this.plain(...start);
     const h = `_h${n}`;
     // Valeurs portées : [clé, texte de l'expression(, séparateur)], numérotées à partir de 1.
@@ -2270,10 +2302,14 @@ class Hierarchy extends Checker {
     };
     // * de la liste : les colonnes de la table seule (celles de la hiérarchie sont internes).
     const list = this.replace(k + 1, pos.FROM, (m, b) => {
+      // alias.* d'une relation recopiée : il montrerait [ora-rid].
+      if (this.isOp(m, "*") && this.isOp(m - 1, ".") && sources.some((x) => x.copy && x.name === this.t[m - 2]?.[1])) {
+        throw new NotSimulated();
+      }
       if (!this.isOp(m, "*") || !(this.isOp(m - 1, ",") || this.isWord(m - 1, "SELECT", "DISTINCT", "UNIQUE", "ALL"))) {
         return outer(m, b);
       }
-      if (names.length > 1) throw new NotSimulated();
+      if (names.length > 1 || copied) throw new NotSimulated();
       return [m + 1, `${names[0]}.*`];
     });
     const filter = where ? ` AND (${this.replace(...where, outer)})` : "";
@@ -2309,7 +2345,7 @@ class Hierarchy extends Checker {
       `THEN CASE WHEN ${v} = ROUND(${v}) THEN printf('%d', ${v}) ELSE quote(${v}) END ` +
       `ELSE quote(${v}) END`;
     const key = prior.slice(0, cycle).map(([, e]) => `char(31) || ${value(`(${e})`)}`).join(" || ");
-    const segment = names.map((x) => `printf('%010d', ${x}.rowid)`).join(" || ") + (cycle ? ` || ${key}` : "");
+    const segment = names.map((x, i) => `printf('%010d', ${rid(i)})`).join(" || ") + (cycle ? ` || ${key}` : "");
     const number = (list, prefix) => list.map((_, i) => `${prefix}${i + 1}`);
     // Boucle sans NOCYCLE : la ligne qui la ferme est gardée (_cy = 1), sans descendants, et
     // la requête lève ORA-01436 comme Oracle ; avec NOCYCLE, elle est écartée.
@@ -2317,9 +2353,8 @@ class Hierarchy extends Checker {
     const looped = `CASE WHEN instr(_p._path || '/', ${key} || '/') = 0 THEN 0 ELSE 1 END`;
     const columns = [...number(names, "_r"), "LEVEL_", "_path", "_up", "_cy", ...number(prior, "_q"),
       ...number(prior, "_a"), ...number(roots, "_root"), ...number(paths, "_sys")];
-    const rowids = names.map((x) => `${x}.rowid`);
+    const rowids = names.map((x, i) => rid(i));
     const own = prior.map(([, e]) => `(${e})`);
-    const fromText = this.text(...from);
     const base = [...rowids, "1", segment, "NULL", "0", ...own, ...prior.map(() => "NULL"),
       ...roots.map(([, e]) => `(${e})`), ...paths.map(([, e, s]) => `(${s}) || (${e})`)];
     const step = [...rowids, "_p.LEVEL_ + 1", `_p._path || '/' || ${segment}`, "_p._path", loop ? looped : "0", ...own,
@@ -2327,10 +2362,10 @@ class Hierarchy extends Checker {
       ...paths.map(([, e, s], i) => `_p._sys${i + 1} || (${s}) || (${e})`)];
     const target = names.length === 1 ? fromText : `(${fromText})`;
     // IS : une table absente d'une jointure externe (LEFT, RIGHT, FULL) a un rowid NULL.
-    const links = names.map((x, i) => `${x}.rowid IS ${h}._r${i + 1}`).join(" AND ") +
+    const links = names.map((x, i) => `${rid(i)} IS ${h}._r${i + 1}`).join(" AND ") +
       (loop ? ` AND ${h}._cy = 0 AND ORA_LOOP((SELECT MAX(_cy) FROM ${h}))` : "");
     // Colonnes nommées dans le SELECT de départ : l'ORDER BY de la récursion lit ces noms.
-    let ctes = `${h}(${columns.join(", ")}) AS (SELECT ${base.map((e, i) => `${e} AS ${columns[i]}`).join(", ")} ` +
+    let ctes = copies.map((c) => `${c}, `).join("") + `${h}(${columns.join(", ")}) AS (SELECT ${base.map((e, i) => `${e} AS ${columns[i]}`).join(", ")} ` +
       `FROM ${fromText}` +
       (start ? ` WHERE ${this.text(...start)}` : "") +
       ` UNION ALL SELECT ${step.join(", ")} FROM ${fromText} JOIN ${h} _p ON ${cond}` +
@@ -2349,11 +2384,17 @@ class Hierarchy extends Checker {
     // précédé d'un WITH de premier niveau → encapsulé dans une sous-requête.
     const compound = this.isWord(end, ...SET_OPS) || (k > 0 && this.isWord(k - 1, ...SET_OPS)) ||
       (k > 1 && this.isWord(k - 1, "ALL") && this.isWord(k - 2, "UNION"));
-    let depth = 0, stmt = k;
-    while (stmt > 0 && !this.isOp(stmt - 1, ";")) stmt--;
-    for (let m = stmt; m < k; m++) depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
+    // Requête principale d'un WITH, à tout niveau : son SELECT suit la ) du dernier élément.
+    let open = k - 1;
+    if (open >= 0 && this.isOp(open, ")")) {
+      for (let depth = 0; open >= 0; open--) {
+        depth += (this.isOp(open, ")") ? 1 : 0) - (this.isOp(open, "(") ? 1 : 0);
+        if (depth === 0) break;
+      }
+    }
+    const afterWith = open > 0 && this.isOp(k - 1, ")") && this.isWord(open - 1, "AS");
     const query = `WITH RECURSIVE ${ctes} ${final}`;
-    return (compound || (depth === 0 && this.isWord(stmt, "WITH")) ? `SELECT * FROM (${query})` : query) + rest;
+    return (compound || afterWith ? `SELECT * FROM (${query})` : query) + rest;
   }
 
   rewriteOne(n) {
@@ -2374,9 +2415,9 @@ class Hierarchy extends Checker {
 
 // START WITH / CONNECT BY → WITH RECURSIVE. Les formes non prises en charge (voir Hierarchy)
 // sont laissées telles quelles.
-export function rewriteHierarchical(sql) {
+export function rewriteHierarchical(sql, views = null) {
   for (let n = 1; n < 50; n++) {
-    const rewritten = new Hierarchy(sql).rewriteOne(n);
+    const rewritten = new Hierarchy(sql, views).rewriteOne(n);
     if (rewritten === null) break;
     sql = rewritten;
   }
@@ -2574,9 +2615,10 @@ export function rewriteOracleSyntax(sql) {
   return new Rewriter(sql).run();
 }
 
-export function translateOracle(sql) {
+// views : noms des vues de la base, en majuscules (Set), pour CONNECT BY sur une vue.
+export function translateOracle(sql, { views = null } = {}) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(rewriteNullTreatment(sql))))))))))))))));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(rewriteNullTreatment(sql))))))))))))), views)));
 }
 
 // Alias de colonne ou de table et noms de WITH qu'Oracle admet mais qui sont des mots-clés de
@@ -3090,6 +3132,8 @@ class Headers extends Checker {
 
   // * d'un SELECT dont le FROM a une jointure USING ou NATURAL, écrit colonne par colonne dans
   // l'ordre d'Oracle (SQLite laisse la colonne fusionnée à sa place dans la table de gauche).
+  // Requête hiérarchique (CONNECT BY) : * et alias.* aussi, car sa traduction recopie une vue,
+  // une requête WITH ou une table dérivée avec une colonne de plus ([ora-rid], Hierarchy).
   // Une liste qui n'est pas sûre reste *.
   expandStars() {
     for (const cte of this.reading().ctes) {
@@ -3099,10 +3143,23 @@ class Headers extends Checker {
     for (const { k } of this.reading().selects) {
       const list = this.items(k);
       if (!list?.from) continue;
+      const sel = this.selectAt(k);
+      const hierarchical = "CONNECT" in sel.clauses && this.isWord(sel.clauses.CONNECT + 1, "BY");
       const stars = list.items.filter(([s, e]) => e - s === 1 && this.isOp(s, "*"));
-      if (!stars.length) continue;
+      const qualified = !hierarchical ? [] : list.items.filter(([s, e]) => e - s === 3 && this.isOp(e - 1, "*") &&
+        this.isOp(e - 2, ".") && ["id", "qid"].includes(this.t[s][0]));
+      if (!stars.length && !qualified.length) continue;
       const found = this.joinColumns(list.from);
-      if (!found?.fused) continue;
+      if (!found || (!found.fused && !hierarchical)) continue;
+      for (const [s, e] of qualified) {
+        const name = unquoteId(this.t[s][1]);
+        const cols = found.cols.filter((c) => !c.merged && c.source.toUpperCase() === name.toUpperCase());
+        if (cols.length) edits.push([this.t[s][2], this.t[e - 1][3], cols.map((c) => c.expr).join(", ")]);
+      }
+      if (!stars.length) {
+        for (const [close, alias] of found.aliases) edits.push([this.t[close][3], this.t[close][3], ` ${alias}`]);
+        continue;
+      }
       const single = (c) => found.cols.filter((x) => x.name.toUpperCase() === c.name.toUpperCase()).length === 1;
       // Fusionnée et seule de son nom : SQLite la lit sans qualificatif, comme Oracle.
       const text = found.cols.map((c) => (c.merged ? `${single(c) ? `"${c.name}"` : c.expr} AS "${c.name}"` : c.expr)).join(", ");
@@ -3223,7 +3280,7 @@ export function joinStarColumns(sql, columnsOf) {
 // SELECT * sur une jointure USING ou NATURAL, à appliquer avant translateOracle : voir
 // Headers.expandStars ; columnsOf comme pour oracleHeaders.
 export function expandJoinStars(sql, columnsOf) {
-  if (!/\b(USING|NATURAL)\b/i.test(sql) || !sql.includes("*")) return sql;
+  if (!/\b(USING|NATURAL|CONNECT)\b/i.test(sql) || !sql.includes("*")) return sql;
   try {
     return new Headers(rewriteNestedJoins(sql), columnsOf).expandStars();
   } catch {

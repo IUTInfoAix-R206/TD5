@@ -276,7 +276,7 @@ function hasColumn(cols, col) {
 
 // Requête hiérarchique laissée non traduite (oracle-run.js en décide d'après le texte traduit).
 export const HIERARCHY_NOT_SIMULATED = "Cette forme de requête hiérarchique n'est pas simulée (simulée : " +
-  "une table, ou des tables reliées par JOIN, dans le FROM, sans sous-requête dans CONNECT BY ni " +
+  "des tables, vues, requêtes WITH ou tables dérivées reliées par JOIN, sans virgule dans le FROM, ni sous-requête dans CONNECT BY, ni " +
   "CONNECT_BY_ISCYCLE) : sinon, utilisez une requête récursive WITH.";
 
 // FETCH … WITH TIES laissé par la traduction (oracle-analytic.js) : SQLite bute sur FETCH.

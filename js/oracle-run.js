@@ -57,7 +57,7 @@ export function runOracle(db, statement, {
     // CHAR de la session (chars : Map(relation → Map(colonne → CHAR ?))).
     // * d'une jointure USING ou NATURAL : colonnes dans l'ordre d'Oracle (expandJoinStars).
     const columnsOf = columns ?? sqliteColumns(db);
-    translated = rewriteBlankPadded(rewriteDateOperands(rewriteTextLiterals(translateOracle(expandJoinStars(prepared, columnsOf)),
+    translated = rewriteBlankPadded(rewriteDateOperands(rewriteTextLiterals(translateOracle(expandJoinStars(prepared, columnsOf), { views: viewNames(db, prepared) }),
       numericColumns(schema())), schema()), chars ? chars() : null);
     if (finish) translated = finish(translated);
     const last = executeAll(db, translated, map, spent);
@@ -75,6 +75,15 @@ export function runOracle(db, statement, {
     // Schéma relu : les instructions exécutées avant l'erreur ont pu le changer.
     return { error: explain ? explain(message) : explainError(statement, message, () => schemaOf(db)) };
   }
+}
+
+// Noms des vues de la base (majuscules), pour CONNECT BY sur une vue (translateOracle) ;
+// null si l'instruction n'a pas de CONNECT BY.
+export function viewNames(db, sql) {
+  if (!/\bCONNECT\b/i.test(sql)) return null;
+  const found = db.exec("SELECT upper(name) FROM sqlite_master WHERE type = 'view' " +
+    "UNION ALL SELECT upper(name) FROM sqlite_temp_master WHERE type = 'view'");
+  return new Set(found.length ? found[0].values.map(([n]) => n) : []);
 }
 
 // Table interne de SQLite (sqlite_master…) ou de la simulation (ora__…) : SQLite la lit, Oracle ne

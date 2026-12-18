@@ -38,7 +38,7 @@ import {
   Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle, expandJoinStars, joinStarColumns,
   scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
 } from "./oracle-compat.js";
-import { runOracle } from "./oracle-run.js";
+import { runOracle, viewNames } from "./oracle-run.js";
 import { dateItems, rewriteBlankPadded, rewriteDateOperands, TYPES } from "./oracle-types.js";
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
@@ -1869,7 +1869,7 @@ export class Session {
   // valeurs CHAR comparées comme Oracle.
   // schema (avec ses TYPES) : conversions implicites des dates aussi (rewriteDateOperands).
   translate(sql, table = null, schema = null) {
-    const oracle = translateOracle(expandJoinStars(sql, this.catalogColumns()));
+    const oracle = translateOracle(expandJoinStars(sql, this.catalogColumns()), { views: viewNames(this.db, sql) });
     const translated = schema ? rewriteDateOperands(oracle, schema) : oracle;
     return rewriteBlankPadded(translated, this.charColumns(table ? [table] : undefined));
   }
@@ -2974,7 +2974,8 @@ export class Session {
       heads = read.length === names.length ? read : names.map((n) => n.toUpperCase());
     }
     const bases = simple && simple.cols.length === names.length ? simple.cols : null;
-    const setOp = this.setOperation(p.sub(a, b));
+    // Requête hiérarchique (CONNECT BY au premier niveau) : Oracle déclare ses colonnes nullables.
+    const setOp = this.setOperation(p.sub(a, b)) || this.hierarchical(p.sub(a, b));
     // Lecture de la vue : d'où vient chaque colonne, donc son type et son NOT NULL.
     const lecture = simple ? null : this.readView(p.text(a, b), heads.map((h) => h.toUpperCase()));
     const read = lecture?.closed ? null : lecture;
@@ -2990,11 +2991,11 @@ export class Session {
       const value = rows.length ? rows[0][i] : null;
       const origin = bases ? [simple.table, bases[i]] : origins[i];
       let col;
-      // Opération ensembliste : Oracle déclare ses colonnes nullables.
+      // Opération ensembliste ou requête hiérarchique : Oracle déclare ses colonnes nullables.
       // Côté complété de NULL d'une jointure externe : colonne nullable.
       const padded = joined?.origins[i] ? joined.nullable.has(joined.origins[i][0]) : outer.has(origin?.[0].key);
-      if (types[i]) col = { ...types[i].col, notNull: types[i].notNull };
-      else if (origin) col = { ...origin[1], notNull: !setOp && !padded && this.notNull(origin[0], origin[1].key) };
+      if (types[i]) col = { ...types[i].col, notNull: types[i].notNull && !setOp };
+      else if (origin) col = { ...origin[1], notNull: !setOp && !padded && !origin[2] && this.notNull(origin[0], origin[1].key) };
       // Expression qui rend une date (MAX(d), TRUNC(d), d + 1…) : DATE, comme Oracle.
       else if (dates?.length === names.length && dates[i]) col = { type: "DATE", size: null, precision: null, scale: null };
       // Sans colonne d'origine : type déduit de la 1re ligne (deduced : ignoré par oracleTypes).
@@ -3518,6 +3519,30 @@ export class Session {
     return (p.isWord(p.k, "SELECT") && p.isWord(p.k + 1, "DISTINCT", "UNIQUE")) || this.setOperation(p);
   }
 
+  // Requête hiérarchique (CONNECT BY au premier niveau) sur une vue, une requête WITH ou une
+  // table dérivée : Oracle déclare ses colonnes nullables (sur des tables, il garde NOT NULL).
+  hierarchical(p) {
+    let depth = 0, connect = false, copied = false, inFrom = false;
+    for (let m = p.k; m < p.end; m++) {
+      if (depth === 0 && p.t[m][0] === "id" && /^(FROM|WHERE|START|CONNECT|GROUP|HAVING|ORDER|UNION|INTERSECT|MINUS|FETCH|OFFSET)$/i.test(p.t[m][1])) {
+        inFrom = p.isWord(m, "FROM");
+      }
+      if (!inFrom && !(depth === 0 && p.isWord(m, "CONNECT"))) {
+        if (p.isOp(m, "(")) depth++;
+        else if (p.isOp(m, ")")) depth--;
+        continue;
+      }
+      if (p.isOp(m, "(")) {
+        if (depth === 0 && p.isWord(m - 1, "FROM", "JOIN")) copied = true;
+        depth++;
+      } else if (p.isOp(m, ")")) depth--;
+      else if (depth === 0 && p.isWord(m, "CONNECT") && p.isWord(m + 1, "BY")) connect = true;
+      else if (depth === 0 && ["id", "qid"].includes(p.t[m][0]) && (p.isWord(m - 1, "FROM", "JOIN") || p.isOp(m - 1, ",")) &&
+          !p.isOp(m + 1, ".") && !find(this.tables, unquote(p.t[m][1]))) copied = true;
+    }
+    return connect && copied;
+  }
+
   setOperation(p) {
     let depth = 0;
     for (let m = p.k; m < p.end; m++) {
@@ -3602,6 +3627,9 @@ export class Session {
       const [start, b] = item;
       if (typeof start !== "number") return [start, b];   // colonne d'un * développé
       let a = start;
+      // CONNECT_BY_ROOT col : le type de la colonne, nullable (troisième élément), comme Oracle.
+      const root = p.isWord(a, "CONNECT_BY_ROOT") && b - a >= 2;
+      if (root) a++;
       let qualifier = null;
       if (b - a >= 3 && p.isOp(a + 1, ".")) {
         qualifier = p.t[a][1].toUpperCase();
@@ -3615,7 +3643,7 @@ export class Session {
         if (merged) return joinOrigin(merged);
         for (const [name, table] of sources) {
           const col = find(table.cols, unquote(p.t[a][1]));
-          if (col && (qualifier === null || qualifier === name)) return [table, col];
+          if (col && (qualifier === null || qualifier === name)) return root ? [table, col, true] : [table, col];
         }
       }
       return null;
