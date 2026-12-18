@@ -20,9 +20,10 @@
 //     un bloc BEGIN … END; est annulé en entier à la première erreur.
 // Ce qui n'est pas simulé est refusé avec un message explicite, jamais exécuté autrement.
 //
-// Limite connue : SQLite contrôle l'unicité ligne à ligne, Oracle en fin d'instruction ;
-// « UPDATE T SET cle = cle + 1 » peut donc être refusé (ORA-00001) à tort, et, à travers
-// une vue WITH CHECK OPTION, l'unicité est contrôlée avant la condition de la vue.
+// SQLite contrôle l'unicité ligne à ligne, Oracle en fin d'instruction : un UPDATE refusé pour
+// un doublon (« SET cle = cle + 1 », échange de deux clés) est rejoué en deux temps (keysAtEnd).
+// Limite connue : à travers une vue WITH CHECK OPTION, l'unicité est contrôlée avant la
+// condition de la vue.
 // Limite connue : un nombre rangé sans TO_CHAR dans une colonne de texte prend le format
 // SQLite (« 0.5 », « 1.0 ») et non celui d'Oracle (« .5 », « 1 »).
 //
@@ -105,6 +106,8 @@ class SessionError extends Error {
   }
 }
 const fail = (message, interrupted = false) => { throw new SessionError(message, interrupted); };
+// Doublon de clé primaire ou UNIQUE (ORA-00001).
+const unique = (e) => e instanceof SessionError && !e.interrupted && e.message.startsWith("ORA-00001");
 
 function matchAt(re, text, pos) {
   re.lastIndex = pos;
@@ -553,6 +556,11 @@ export class Session {
   constructor(SQL) {
     this.db = new SQL.Database();
     setupOracle(this.db);
+    // Contrôles des déclencheurs des tables (types, NOT NULL, CHECK, arrondi) : suspendus le temps
+    // d'une valeur provisoire de clé (keysAtEnd).
+    this.controls = true;
+    this.db.create_function("ORA__CONTROLES", () => (this.controls ? 1 : 0));
+    this.db.create_function("ORA__CONTROLES_SET", (on) => { this.controls = Boolean(on); return on; });
     this.sql("PRAGMA legacy_alter_table = ON");
     this.tables = [];
     this.views = [];
@@ -913,8 +921,96 @@ export class Session {
       this.begin();
       return sql;
     };
-    this.asOracle(statement, prepare, (message) => this.explain(message, statement, verb, target, p));
+    const explain = (message) => this.explain(message, statement, verb, target, p);
+    try {
+      this.asOracle(statement, prepare, explain);
+    } catch (e) {
+      // SQLite contrôle l'unicité ligne à ligne, Oracle en fin d'instruction : « SET id = id + 1 »
+      // ou un échange de deux clés est rejoué en deux temps (updateAtEnd, keysAtEnd).
+      if (verb !== "UPDATE" || !unique(e) || p.t.some((_, m) => p.isWord(m, "RETURNING"))) throw e;
+      const table = find(this.tables, target);
+      // Une sous-requête qui relit la table lirait la copie déjà modifiée : refus d'avant gardé.
+      if (table) {
+        if (this.readsTarget(p, table)) throw e;
+        return this.updateAtEnd(table, statement, prepare, explain);
+      }
+      let through;
+      try {
+        through = find(this.views, target) ? this.viewDml(statement, form.sql, true) : undefined;
+      } catch (f) {
+        if (f instanceof SessionError && f.message.startsWith(NOT_SIMULATED)) throw e;
+        throw f;
+      }
+      if (through === undefined) throw e;
+    }
     return null;
+  }
+
+  // La table modifiée est-elle nommée ailleurs que comme cible (sous-requête qui la relit) ?
+  readsTarget(p, table) {
+    const names = p.t.filter(([kind, text], m) => ["id", "qid"].includes(kind) && !p.isOp(m + 1, ".") &&
+      unquote(text).toUpperCase() === table.key);
+    return names.length > 1;
+  }
+
+  // UPDATE d'une table refusé par SQLite pour un doublon passager : l'instruction est rejouée sur
+  // une copie temporaire sans contraintes (même nom : elle masque la table), qui donne les
+  // nouvelles valeurs ; elles sont ensuite écrites dans la table, l'unicité contrôlée en fin
+  // d'instruction comme sous Oracle.
+  updateAtEnd(table, statement, prepare, explain) {
+    const name = quote(table.name);
+    const cols = table.cols.map((c) => quote(c.name));
+    const keys = "temp.ora__keys";
+    this.atomic(() => {
+      this.sql(this.tableSql({ ...table, cons: [] }, table.name).replace(/^CREATE TABLE/, "CREATE TEMP TABLE"));
+      this.sql(`INSERT INTO temp.${name} (rowid, ${cols.join(", ")}) SELECT rowid, ${cols.join(", ")} FROM main.${name}`);
+      this.asOracle(statement, prepare, explain);
+      const differs = (c) => `m.${c} IS NOT s.${c}`;
+      this.sql(`CREATE TEMP TABLE ora__keys AS SELECT s.rowid AS ora__r, ${cols.map((c) => `s.${c} AS ${c}`).join(", ")}` +
+        ` FROM temp.${name} s JOIN main.${name} m ON m.rowid = s.rowid WHERE ${cols.map(differs).join(" OR ")}`);
+      this.sql("CREATE INDEX temp.ora__keys_r ON ora__keys (ora__r)");
+      const [, [flags]] = this.sql(`SELECT ${cols.map((c) => `COALESCE(MAX(${differs(c)}), 0)`).join(", ")}` +
+        ` FROM temp.${name} s JOIN main.${name} m ON m.rowid = s.rowid`);
+      this.sql(`DROP TABLE temp.${name}`);
+      const changed = table.cols.filter((_, i) => flags[i]);
+      if (changed.length) {
+        const set = changed.map((c) => `${quote(c.name)} = (SELECT ${quote(c.name)} FROM ora__keys WHERE ora__r = ${name}.rowid)`);
+        this.keysAtEnd(table, changed.map((c) => c.key), "SELECT ora__r FROM ora__keys", explain,
+          `UPDATE ${name} SET ${set.join(", ")} WHERE rowid IN (SELECT ora__r FROM ora__keys)`);
+      }
+      this.sql(`DROP TABLE ${keys}`);
+    });
+    return null;
+  }
+
+  // Écrit les lignes (rows : requête de leurs rowid) d'un UPDATE dont les nouvelles valeurs ne
+  // dépendent pas de la ligne en cours (update, SQLite), l'unicité contrôlée en fin d'instruction :
+  // les colonnes de clé modifiées (changed) prennent d'abord une valeur provisoire, propre à la
+  // ligne (un BLOB, qu'aucune clé ne peut valoir), sans les contrôles des déclencheurs (ORA__CONTROLES) ; puis les nouvelles valeurs,
+  // contrôlées. Les deux écritures forment une seule instruction (déclencheur temporaire) : SQLite
+  // y contrôle les clés étrangères à la fin, comme Oracle (ORA-02291, ORA-02292).
+  keysAtEnd(table, changed, rows, explain, update) {
+    const name = quote(table.name);
+    const moved = [...new Set(table.cons.filter((c) => c.type === "P" || c.type === "U").flatMap((c) => c.cols))]
+      .filter((k) => changed.includes(k));
+    const provisional = moved.length ? `UPDATE ${name} SET ` +
+      `${moved.map((k) => `${quote(find(table.cols, k).name)} = CAST('ora__' || rowid AS BLOB)`).join(", ")} WHERE rowid IN (${rows}); ` : "";
+    this.sql("CREATE TEMP TABLE ora__go (x)");
+    this.sql("CREATE TEMP TRIGGER ora__go AFTER INSERT ON ora__go BEGIN SELECT ORA__CONTROLES_SET(0); " +
+      `${provisional}SELECT ORA__CONTROLES_SET(1); ${update}; END`);
+    try {
+      this.sql("INSERT INTO ora__go VALUES (1)");
+    } catch (e) {
+      if (!(e instanceof SessionError) || e.interrupted) throw e;
+      fail(explain(e.message));
+    } finally {
+      this.controls = true;
+      try {
+        this.sql("DROP TABLE temp.ora__go");
+      } catch {
+        // l'annulation de l'instruction (atomic) la retire
+      }
+    }
   }
 
   // UPDATE vue AS a …, DELETE FROM vue AS a … : SQLite ne connaît pas l'alias d'une vue modifiée par
@@ -996,7 +1092,8 @@ export class Session {
 
   // LMD à travers une vue : DEFAULT refusé ; autre vue (readView), réécrite sur la
   // table visée. undefined : table, vue simple (déclencheurs) ou forme non lue (message d'explain).
-  viewDml(statement, sql) {
+  // force : vue simple, réécrite elle aussi (UPDATE refusé par l'unicité ligne à ligne des déclencheurs).
+  viewDml(statement, sql, force = false) {
     const p = new Parser(sql);
     const t = p.t;
     const verb = t[0][1].toUpperCase();
@@ -1059,7 +1156,7 @@ export class Session {
       // ligne déjà modifiée pourrait passer pour une autre.
       const pk = find(this.tables, view.baseTable)?.cons.find((c) => c.type === "P");
       const base = view.base.map((c) => (c.key ?? c).toUpperCase());
-      if (verb !== "UPDATE" || view.readOnly || pk?.cols.every((k) => base.includes(k))) return undefined;
+      if (verb !== "UPDATE" || view.readOnly || (!force && pk?.cols.every((k) => base.includes(k)))) return undefined;
     }
     const internal = t.find(([kind, x]) => ["id", "qid"].includes(kind) && /^"?ora__/i.test(x));
     if (internal) fail(this.explain(`no such column: ${internal[1]}`, statement, verb, view.name));
@@ -1192,6 +1289,7 @@ export class Session {
       try {
         source = this.translate(picks, null, schema);
         this.sql(`CREATE TEMP TABLE ora__upd AS ${source}`);
+        this.sql("CREATE INDEX temp.ora__upd_r ON ora__upd (ora__r)");
       } catch (e) {
         if (!(e instanceof SessionError) || e.interrupted) throw e;
         fail(this.explain(scalarMessage(e.message, statement), statement, verb, view.name));
@@ -1208,7 +1306,16 @@ export class Session {
           return `${quote(join.origins[i][1].name)} = ${at < 0 ? e
             : `(SELECT ora__v${at} FROM ora__upd WHERE ora__r = ${quote(table.name)}.rowid)`}`;
         });
-        run(`UPDATE ${quote(table.name)} SET ${assigned.join(", ")} WHERE rowid IN (SELECT ora__r FROM ora__upd)`);
+        const update = `UPDATE ${quote(table.name)} SET ${assigned.join(", ")} WHERE rowid IN (SELECT ora__r FROM ora__upd)`;
+        try {
+          run(update);
+        } catch (e) {
+          if (!unique(e)) throw e;
+          // Doublon passager (SET id = id + 1, échange) : unicité contrôlée en fin d'instruction.
+          const keys = sets.map(([i]) => join.origins[i][1].key);
+          this.keysAtEnd(table, keys, "SELECT ora__r FROM ora__upd", (message) => this.explain(message, statement, verb, table.name,
+            new Parser(`UPDATE t SET ${keys.map((k) => `${k} = 0`).join(", ")}`)), this.translate(update, null, schema));
+        }
         this.verifyChecks([...join.tables[rank].checks, ...(view.check ? [{ view, rows: join.rows, width: view.cols.length + rank, size: view.cols.length + join.tables.length }] : [])],
           "SELECT ora__r FROM ora__upd");
       }
@@ -2108,9 +2215,9 @@ export class Session {
         }
       }
       this.sql(`DROP TRIGGER IF EXISTS ${checker}`);
-      if (checks.length) this.sql(`CREATE TRIGGER ${checker} BEFORE ${event} ON ${name} BEGIN ${checks.join("; ")}; END`);
+      if (checks.length) this.sql(`CREATE TRIGGER ${checker} BEFORE ${event} ON ${name} WHEN ORA__CONTROLES() BEGIN ${checks.join("; ")}; END`);
       this.sql(`DROP TRIGGER IF EXISTS ${trigger}`);
-      if (body.length) this.sql(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${name} BEGIN ${body.join("; ")}; END`);
+      if (body.length) this.sql(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${name} WHEN ORA__CONTROLES() BEGIN ${body.join("; ")}; END`);
     }
   }
 

@@ -359,7 +359,8 @@ export function rewriteTextLiterals(sql, numeric) {
 // telle valeur, MAX, MIN ou concaténation de telles valeurs) en complétant la plus courte par des blancs : 'ab ' = 'ab' est vrai ; dès qu'un
 // côté est VARCHAR2 (colonne, TRIM, SUBSTR…), la comparaison est stricte. Le SQL
 // traduit compare alors avec COLLATE RTRIM (blancs de fin ignorés), sur =, <>, <, >, IN, BETWEEN,
-// CASE s WHEN et NULLIF. DECODE, lui, compare toujours strictement (relevé sous Oracle 23ai).
+// CASE s WHEN et NULLIF, ces deux-là seulement si un côté lit une colonne (readsColumn). DECODE, lui,
+// compare toujours strictement (relevé sous Oracle 23ai).
 // chars : Map(relation → Map(colonne → CHAR ?)), noms d'Oracle (majuscules, sauf entre guillemets).
 // Une colonne se résout par sa portée, comme Oracle : son qualificatif (alias, sinon nom de table),
 // sinon les relations du FROM de sa requête, puis, pour une sous-requête, celles des requêtes qui
@@ -435,6 +436,21 @@ export function rewriteBlankPadded(sql, chars = null) {
     }
     return false;
   };
+  // [a, b[ lit-il une colonne CHAR (ou une sous-requête), et pas seulement des littéraux ? Dans un
+  // CASE simple et dans NULLIF, Oracle 23ai ne complète par des blancs que si l'un des deux côtés
+  // en lit une : CASE 'a ' WHEN 'a', NULLIF('a ', 'a') et UPPER('x ') restent stricts.
+  const readsColumn = (a, b) => {
+    if (r.isOp(a, "(") && r.matchParen(a, t.length) === b - 1) {
+      return r.isWord(a + 1, "SELECT", "WITH") || readsColumn(a + 1, b - 1);
+    }
+    if (isColumn(a, b)) return true;
+    if (t[a][0] === "id" && PADDED_CALLS.has(t[a][1].toUpperCase()) && r.isOp(a + 1, "(")) {
+      return r.splitTop(a + 2, b - 1).some(([s, e]) => readsColumn(s, e));
+    }
+    return false;
+  };
+  // Les deux côtés sont CHAR, et l'un lit une colonne (CASE simple, NULLIF).
+  const paddedPair = (x, y) => padded(...x) && padded(...y) && (readsColumn(...x) || readsColumn(...y));
   // Colonnes de la sous-requête (SELECT …) de [a, b[ : CHAR ou non, null si elle n'est pas lue
   // (UNION, *). Une sous-requête scalaire est déjà enveloppée (WITH [ora-01427 #N]… AS (SELECT …).
   const selected = (a, b) => {
@@ -531,14 +547,14 @@ export function rewriteBlankPadded(sql, chars = null) {
         else if (nested) continue;
         else if (r.isWord(m, "WHEN")) { value ??= [k + 1, m]; from = m + 1; }
         else if (r.isWord(m, "THEN") && from !== null) {
-          if (padded(...value) && padded(from, m)) inserts.push(m - 1);
+          if (paddedPair(value, [from, m])) inserts.push(m - 1);
           from = null;
         }
       }
     } else if (r.isWord(k, "NULLIF") && r.isOp(k + 1, "(")) {
       const close = r.matchParen(k + 1, t.length);
       const args = close === null ? [] : r.splitTop(k + 2, close);
-      if (args.length === 2 && args.every(([s, e]) => padded(s, e))) inserts.push(args[0][1] - 1);
+      if (args.length === 2 && paddedPair(...args)) inserts.push(args[0][1] - 1);
     } else if (r.isWord(k, "BETWEEN")) {
       const at = r.isWord(k - 1, "NOT") ? k - 2 : k - 1;
       const left = ending(at), low = starting(k + 1);
