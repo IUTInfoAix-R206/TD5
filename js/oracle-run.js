@@ -37,7 +37,7 @@ import { readQuery } from "./query-reading.js";
 // message tel quel.
 export function runOracle(db, statement, {
   known = null, prepare = null, columns = null, explain = null, map = null, spent = undefined, types = null,
-  chars = null,
+  chars = null, finish = null,
 } = {}) {
   let tables = null;
   const schema = () => {
@@ -59,6 +59,7 @@ export function runOracle(db, statement, {
     const columnsOf = columns ?? sqliteColumns(db);
     translated = rewriteBlankPadded(rewriteDateOperands(rewriteTextLiterals(translateOracle(expandJoinStars(prepared, columnsOf)),
       numericColumns(schema())), schema()), chars ? chars() : null);
+    if (finish) translated = finish(translated);
     const last = executeAll(db, translated, map, spent);
     if (!last) return { cols: [], rows: [], empty: true, translated };
     return { cols: oracleHeaders(statement, last.cols, columnsOf), rows: last.rows, translated };

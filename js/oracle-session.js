@@ -22,6 +22,8 @@
 //
 // SQLite contrôle l'unicité ligne à ligne, Oracle en fin d'instruction : un UPDATE refusé pour
 // un doublon (« SET cle = cle + 1 », échange de deux clés) est rejoué en deux temps (keysAtEnd).
+// Une sous-requête d'UPDATE qui relit la table modifiée lit l'état d'avant l'instruction, comme
+// sous Oracle (copies figées, frozenTable).
 // Limite connue : à travers une vue WITH CHECK OPTION, l'unicité est contrôlée avant la
 // condition de la vue.
 // Limite connue : un nombre rangé sans TO_CHAR dans une colonne de texte prend le format
@@ -827,10 +829,12 @@ export class Session {
 
   // Instruction exécutée comme Oracle (oracle-run.js), avec les noms connus de la session et
   // ses explications ; prepare : réécriture propre à la session, après les contrôles stricts.
-  asOracle(statement, prepare, explain) {
+  // finish : retouche du SQLite traduit, avant exécution (cible d'un UPDATE, retarget).
+  asOracle(statement, prepare, explain, finish = null) {
     const r = runOracle(this.db, statement, {
       known: this.quoted,
       prepare,
+      finish,
       // Colonnes d'une table ou d'une vue de la session : leurs noms d'Oracle, du catalogue
       // ("Col" tel quel, les autres en majuscules) ; une table du dictionnaire : en majuscules.
       columns: this.catalogColumns(),
@@ -922,18 +926,29 @@ export class Session {
       return sql;
     };
     const explain = (message) => this.explain(message, statement, verb, target, p);
+    // UPDATE dont une sous-requête relit la table modifiée : Oracle lui donne l'état d'avant
+    // l'instruction, SQLite les lignes déjà modifiées. Des copies figées (TEMP, mêmes noms) de la
+    // table et des vues qui la lisent les masquent pour ces sous-requêtes ; l'UPDATE vise main.<cible>.
+    // Copies créées après les contrôles stricts (dans prepare), retirées après l'instruction.
+    const frozen = this.frozenTable(form.sql);
+    let made = null;
+    const attempt = () => {
+      try {
+        this.asOracle(statement, frozen ? () => { const sql = prepare(); made = this.freeze(frozen); return sql; } : prepare,
+          explain, frozen ? (sql) => this.retarget(sql, (name) => `main.${name}`) : null);
+      } finally {
+        if (made) this.thaw(made);
+        made = null;
+      }
+    };
     try {
-      this.asOracle(statement, prepare, explain);
+      attempt();
     } catch (e) {
       // SQLite contrôle l'unicité ligne à ligne, Oracle en fin d'instruction : « SET id = id + 1 »
       // ou un échange de deux clés est rejoué en deux temps (updateAtEnd, keysAtEnd).
       if (verb !== "UPDATE" || !unique(e) || p.t.some((_, m) => p.isWord(m, "RETURNING"))) throw e;
       const table = find(this.tables, target);
-      // Une sous-requête qui relit la table lirait la copie déjà modifiée : refus d'avant gardé.
-      if (table) {
-        if (this.readsTarget(p, table)) throw e;
-        return this.updateAtEnd(table, statement, prepare, explain);
-      }
+      if (table) return this.updateAtEnd(table, statement, prepare, explain);
       let through;
       try {
         through = find(this.views, target) ? this.viewDml(statement, form.sql, true) : undefined;
@@ -946,11 +961,79 @@ export class Session {
     return null;
   }
 
-  // La table modifiée est-elle nommée ailleurs que comme cible (sous-requête qui la relit) ?
-  readsTarget(p, table) {
-    const names = p.t.filter(([kind, text], m) => ["id", "qid"].includes(kind) && !p.isOp(m + 1, ".") &&
-      unquote(text).toUpperCase() === table.key);
-    return names.length > 1;
+  // UPDATE (sql) dont une sous-requête relit la table modifiée (table, ou table d'une vue simple),
+  // nommée ailleurs que comme cible, directement ou par une vue qui la lit :
+  // { table, views : ces vues }, ou null.
+  frozenTable(sql) {
+    const p = new Parser(sql);
+    if (!p.isWord(0, "UPDATE")) return null;
+    const k = p.isOp(2, ".") ? 3 : 1;
+    if (!p.t[k] || !["id", "qid"].includes(p.t[k][0])) return null;
+    const name = unquote(p.t[k][1]);
+    const direct = find(this.tables, name);
+    const view = direct ? null : find(this.views, name);
+    const table = direct ?? (view?.baseTable ? find(this.tables, view.baseTable) : null);
+    if (!table) return null;
+    const names = (text) => {
+      const q = new Parser(text);
+      return new Set(q.t.filter(([kind], m) => ["id", "qid"].includes(kind) && !q.isOp(m + 1, ".") && !(m > 0 && q.isOp(m - 1, ".")))
+        .map(([, x]) => unquote(x).toUpperCase()));
+    };
+    // Vues qui lisent la table, à tout niveau.
+    const reading = new Set([table.key]);
+    for (let grown = true; grown;) {
+      grown = false;
+      for (const v of this.views) {
+        if (reading.has(v.key)) continue;
+        const read = names(v.text);
+        if ([...reading].some((x) => read.has(x))) { reading.add(v.key); grown = true; }
+      }
+    }
+    const reads = p.t.some(([kind, text], m) => m !== k && ["id", "qid"].includes(kind) && !p.isOp(m + 1, ".") &&
+      !(m > 0 && p.isOp(m - 1, ".")) && reading.has(unquote(text).toUpperCase()));
+    return reads ? { table, views: this.views.filter((v) => reading.has(v.key)) } : null;
+  }
+
+  // Copies figées d'une table et des vues qui la lisent (frozenTable), dans le schéma TEMP sous
+  // leurs noms : elles les masquent. Rend ce qu'il faudra retirer (thaw).
+  freeze({ table, views }) {
+    const made = { table, views: [] };
+    this.copyTable(table);
+    for (const v of views) {
+      const [, rows] = this.sql(`SELECT sql FROM main.sqlite_master WHERE type = 'view' AND lower(name) = lower('${v.name.replace(/'/g, "''")}')`);
+      if (!rows.length) continue;
+      this.sql(String(rows[0][0]).replace(/^CREATE\s+VIEW/i, "CREATE TEMP VIEW"));
+      made.views.push(v);
+    }
+    return made;
+  }
+
+  thaw({ table, views }) {
+    for (const v of [...views].reverse()) this.sql(`DROP VIEW IF EXISTS temp.${quote(v.name)}`);
+    this.sql(`DROP TABLE IF EXISTS temp.${quote(table.name)}`);
+  }
+
+  // Copie TEMP d'une table, sans contraintes ni déclencheurs, rowid compris (name : son nom) ;
+  // ses clés primaire et UNIQUE deviennent des index simples (sous-requêtes par la clé).
+  copyTable(table, name = table.name) {
+    const cols = table.cols.map((c) => quote(c.name)).join(", ");
+    this.sql(this.tableSql({ ...table, cons: [] }, name).replace(/^CREATE TABLE/, "CREATE TEMP TABLE"));
+    this.sql(`INSERT INTO temp.${quote(name)} (rowid, ${cols}) SELECT rowid, ${cols} FROM main.${quote(table.name)}`);
+    table.cons.filter((c) => c.type === "P" || c.type === "U").forEach((c, i) => {
+      this.sql(`CREATE INDEX temp.${quote(`ora__i${i}_${name}`)} ON ${quote(name)} (${c.cols.map(quote).join(", ")})`);
+    });
+  }
+
+  // UPDATE traduit (sql) dont la table cible devient name(texte de la cible) ; sans alias, la
+  // cible garde son nom comme alias (colonnes qualifiées « t.col »).
+  retarget(sql, name) {
+    const p = new Parser(sql);
+    const k = p.isOp(2, ".") ? 3 : 1;
+    const text = p.t[k][1];
+    const alias = p.isWord(k + 1, "AS") || (p.t[k + 1] && ["id", "qid"].includes(p.t[k + 1][0]) && !p.isWord(k + 1, "SET"));
+    const replaced = name(text);
+    const named = alias || replaced.endsWith(`.${text}`) ? replaced : `${replaced} AS ${text}`;
+    return sql.slice(0, p.t[1][2]) + named + sql.slice(p.t[k][3]);
   }
 
   // UPDATE d'une table refusé par SQLite pour un doublon passager : l'instruction est rejouée sur
@@ -960,25 +1043,26 @@ export class Session {
   updateAtEnd(table, statement, prepare, explain) {
     const name = quote(table.name);
     const cols = table.cols.map((c) => quote(c.name));
-    const keys = "temp.ora__keys";
+    const work = "temp.ora__work";
     this.atomic(() => {
-      this.sql(this.tableSql({ ...table, cons: [] }, table.name).replace(/^CREATE TABLE/, "CREATE TEMP TABLE"));
-      this.sql(`INSERT INTO temp.${name} (rowid, ${cols.join(", ")}) SELECT rowid, ${cols.join(", ")} FROM main.${name}`);
-      this.asOracle(statement, prepare, explain);
+      // Copie de travail, de nom distinct : la table, et une éventuelle copie figée, gardent
+      // l'état d'avant pour les sous-requêtes.
+      this.copyTable(table, "ora__work");
+      this.asOracle(statement, prepare, explain, (sql) => this.retarget(sql, () => "ora__work"));
       const differs = (c) => `m.${c} IS NOT s.${c}`;
       this.sql(`CREATE TEMP TABLE ora__keys AS SELECT s.rowid AS ora__r, ${cols.map((c) => `s.${c} AS ${c}`).join(", ")}` +
-        ` FROM temp.${name} s JOIN main.${name} m ON m.rowid = s.rowid WHERE ${cols.map(differs).join(" OR ")}`);
+        ` FROM ${work} s JOIN main.${name} m ON m.rowid = s.rowid WHERE ${cols.map(differs).join(" OR ")}`);
       this.sql("CREATE INDEX temp.ora__keys_r ON ora__keys (ora__r)");
       const [, [flags]] = this.sql(`SELECT ${cols.map((c) => `COALESCE(MAX(${differs(c)}), 0)`).join(", ")}` +
-        ` FROM temp.${name} s JOIN main.${name} m ON m.rowid = s.rowid`);
-      this.sql(`DROP TABLE temp.${name}`);
+        ` FROM ${work} s JOIN main.${name} m ON m.rowid = s.rowid`);
+      this.sql(`DROP TABLE ${work}`);
       const changed = table.cols.filter((_, i) => flags[i]);
       if (changed.length) {
         const set = changed.map((c) => `${quote(c.name)} = (SELECT ${quote(c.name)} FROM ora__keys WHERE ora__r = ${name}.rowid)`);
         this.keysAtEnd(table, changed.map((c) => c.key), "SELECT ora__r FROM ora__keys", explain,
           `UPDATE ${name} SET ${set.join(", ")} WHERE rowid IN (SELECT ora__r FROM ora__keys)`);
       }
-      this.sql(`DROP TABLE ${keys}`);
+      this.sql("DROP TABLE temp.ora__keys");
     });
     return null;
   }
