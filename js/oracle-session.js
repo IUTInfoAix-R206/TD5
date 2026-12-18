@@ -980,12 +980,20 @@ export class Session {
     const view = direct ? null : find(this.views, name);
     const table = direct ?? (view?.baseTable ? find(this.tables, view.baseTable) : null);
     if (!table) return null;
+    const views = this.viewsReading(table);
+    const reading = new Set([table.key, ...views.map((v) => v.key)]);
+    const reads = p.t.some(([kind, text], m) => m !== k && ["id", "qid"].includes(kind) && !p.isOp(m + 1, ".") &&
+      !(m > 0 && p.isOp(m - 1, ".")) && reading.has(unquote(text).toUpperCase()));
+    return reads ? { table, views } : null;
+  }
+
+  // Vues qui lisent la table, à tout niveau.
+  viewsReading(table) {
     const names = (text) => {
       const q = new Parser(text);
       return new Set(q.t.filter(([kind], m) => ["id", "qid"].includes(kind) && !q.isOp(m + 1, ".") && !(m > 0 && q.isOp(m - 1, ".")))
         .map(([, x]) => unquote(x).toUpperCase()));
     };
-    // Vues qui lisent la table, à tout niveau.
     const reading = new Set([table.key]);
     for (let grown = true; grown;) {
       grown = false;
@@ -995,9 +1003,7 @@ export class Session {
         if ([...reading].some((x) => read.has(x))) { reading.add(v.key); grown = true; }
       }
     }
-    const reads = p.t.some(([kind, text], m) => m !== k && ["id", "qid"].includes(kind) && !p.isOp(m + 1, ".") &&
-      !(m > 0 && p.isOp(m - 1, ".")) && reading.has(unquote(text).toUpperCase()));
-    return reads ? { table, views: this.views.filter((v) => reading.has(v.key)) } : null;
+    return this.views.filter((v) => reading.has(v.key));
   }
 
   // Copies figées d'une table et des vues qui la lisent (frozenTable), dans le schéma TEMP sous
@@ -1411,17 +1417,19 @@ export class Session {
             : `(SELECT ora__v${at} FROM ora__upd WHERE ora__r = ${quote(table.name)}.rowid)`}`;
         });
         const update = `UPDATE ${quote(table.name)} SET ${assigned.join(", ")} WHERE rowid IN (SELECT ora__r FROM ora__upd)`;
+        const checks = [...join.tables[rank].checks, ...(view.check ? [{ view, rows: join.rows, width: view.cols.length + rank, size: view.cols.length + join.tables.length }] : [])];
         try {
           run(update);
         } catch (e) {
           if (!unique(e)) throw e;
+          if (checks.length) this.checksInOrder(table, checks, () => run(update), (message) => this.explain(message, statement, verb,
+            table.name, new Parser(`UPDATE t SET ${sets.map(([i]) => `${join.origins[i][1].key} = 0`).join(", ")}`)), e.message);
           // Doublon passager (SET id = id + 1, échange) : unicité contrôlée en fin d'instruction.
           const keys = sets.map(([i]) => join.origins[i][1].key);
           this.keysAtEnd(table, keys, "SELECT ora__r FROM ora__upd", (message) => this.explain(message, statement, verb, table.name,
             new Parser(`UPDATE t SET ${keys.map((k) => `${k} = 0`).join(", ")}`)), this.translate(update, null, schema));
         }
-        this.verifyChecks([...join.tables[rank].checks, ...(view.check ? [{ view, rows: join.rows, width: view.cols.length + rank, size: view.cols.length + join.tables.length }] : [])],
-          "SELECT ora__r FROM ora__upd");
+        this.verifyChecks(checks, "SELECT ora__r FROM ora__upd");
       }
       this.sql("DROP TABLE temp.ora__upd");
     });
@@ -1484,18 +1492,106 @@ export class Session {
   // Vues WITH CHECK OPTION traversées par un LMD (checks : { view, rows, width, size }, rows rendant size
   // colonnes, celle de rang width étant le rowid de la table) : chaque ligne écrite
   // (written : requête de leurs rowid) doit y rester visible.
+  // UPDATE à travers une vue WITH CHECK OPTION refusé par SQLite pour un doublon (lignes : ora__upd ;
+  // first : son message). Relevé sous Oracle 23ai, lignes dans l'ordre : une ligne dont la nouvelle
+  // clé est celle qu'une ligne déjà traitée vient d'écrire : ORA-00001 aussitôt ; puis ses
+  // contraintes de colonne (NOT NULL, CHECK…). En fin d'instruction : la condition des vues
+  // (ORA-01402), puis les doublons envers les autres lignes (ORA-00001). L'UPDATE (write) est
+  // rejoué sur des copies sans unicité, qui masquent la table et les vues qui la lisent : elles
+  // donnent l'état final et les lignes qui sortiraient des vues. S'il y en a, les lignes sont
+  // écrites une à une dans l'ordre (clés modifiées d'abord mises à une valeur provisoire), pour
+  // trouver la première erreur ; sinon, rien : l'appelant contrôle l'unicité en fin d'instruction
+  // (keysAtEnd), comme avant.
+  checksInOrder(table, checks, write, explain, first) {
+    const name = quote(table.name);
+    const column = (k) => quote(find(table.cols, k).name);
+    const cols = table.cols.map((c) => quote(c.name));
+    const made = this.freeze({ table, views: this.viewsReading(table) });
+    let lost;
+    try {
+      write();
+      this.sql(`CREATE TEMP TABLE ora__final AS SELECT rowid AS ora__r, ${cols.join(", ")} FROM temp.${name}` +
+        " WHERE rowid IN (SELECT ora__r FROM ora__upd)");
+      lost = this.checkViolations(checks, "SELECT ora__r FROM ora__upd", 1);
+    } finally {
+      this.thaw(made);
+    }
+    if (!lost.length) {
+      this.sql("DROP TABLE temp.ora__final");
+      return;
+    }
+    const keyed = table.cons.filter((c) => c.type === "P" || c.type === "U");
+    const moved = [...new Set(keyed.flatMap((c) => c.cols))].map(column);
+    const toggle = (on, action) => {
+      this.controls = on;
+      try {
+        return action();
+      } finally {
+        this.controls = true;
+      }
+    };
+    if (moved.length) {
+      toggle(false, () => this.sql(`UPDATE ${name} SET ${moved.map((c) => `${c} = CAST('ora__' || rowid AS BLOB)`).join(", ")}` +
+        " WHERE rowid IN (SELECT ora__r FROM ora__final)"));
+    }
+    // Doublon envers une ligne déjà traitée : mêmes valeurs non toutes NULL d'une clé.
+    const twin = (r) => keyed.some((c) => this.rows(`SELECT 1 FROM ora__final a JOIN ora__final b ON b.ora__r = ${r}` +
+      ` WHERE a.ora__r < ${r} AND (${c.cols.map((k) => `b.${column(k)} IS NOT NULL`).join(" OR ")})` +
+      ` AND ${c.cols.map((k) => `a.${column(k)} IS b.${column(k)}`).join(" AND ")} LIMIT 1`).length > 0);
+    for (const [r] of this.rows("SELECT ora__r FROM ora__final ORDER BY ora__r")) {
+      const set = cols.map((c) => `${c} = (SELECT ${c} FROM ora__final WHERE ora__r = ${r})`).join(", ");
+      const update = () => this.sql(`UPDATE ${name} SET ${set} WHERE rowid = ${r}`);
+      const message = (e) => {
+        if (!(e instanceof SessionError) || e.interrupted) throw e;
+        return explain(e.message);
+      };
+      if (twin(r)) {
+        // Message de l'erreur de SQLite pour cette ligne, sans les contrôles de colonne.
+        try {
+          toggle(false, update);
+        } catch (e) {
+          fail(message(e));
+        }
+        fail(first);
+      }
+      try {
+        update();
+      } catch (e) {
+        const text = message(e);
+        if (!text.startsWith("ORA-00001")) fail(text);
+        // Doublon envers une autre ligne : vu en fin d'instruction, après la condition des vues.
+      }
+    }
+    fail(lost[0].message);
+  }
+
   verifyChecks(checks, written) {
+    const [lost] = this.checkViolations(checks, written, 1);
+    if (lost) fail(lost.message);
+  }
+
+  // Lignes écrites (written : requête de leurs rowid) qui sortiraient d'une vue WITH CHECK OPTION
+  // (checks, dans l'ordre) : [{ rowid, message }] ; au plus limit lignes.
+  checkViolations(checks, written, limit = Infinity) {
+    const out = [];
+    const seen = new Set();
     for (const { view, rows, width, size } of checks) {
       const schema = schemaOf(this.db);
       schema[TYPES] = this.oracleTypes(schema);
       const names = Array.from({ length: size }, (_, i) => `ora__c${i}`);
       const visible = this.translate(`WITH ora__v (${names.join(", ")}) AS (${rows}) SELECT ora__c${width} FROM ora__v`, null, schema);
-      const [[lost]] = this.rows(`WITH ora__n (ora__k) AS (${written}) SELECT COUNT(*) FROM ora__n WHERE ora__k NOT IN (${visible})`);
-      if (lost) {
-        fail("ORA-01402: view WITH CHECK OPTION where-clause violation - la ligne écrite " +
-          `ne vérifierait pas la condition de la vue ${view.spelling ?? view.name} (WITH CHECK OPTION) : elle n'y serait plus visible.`);
+      const message = "ORA-01402: view WITH CHECK OPTION where-clause violation - la ligne écrite " +
+        `ne vérifierait pas la condition de la vue ${view.spelling ?? view.name} (WITH CHECK OPTION) : elle n'y serait plus visible.`;
+      const found = this.rows(`WITH ora__n (ora__k) AS (${written}) SELECT ora__k FROM ora__n WHERE ora__k NOT IN (${visible})` +
+        (Number.isFinite(limit) ? ` LIMIT ${limit}` : ""));
+      for (const [rowid] of found) {
+        if (seen.has(rowid)) continue;
+        seen.add(rowid);
+        out.push({ rowid, message });
       }
+      if (out.length >= limit) return out.slice(0, limit);
     }
+    return out;
   }
 
   // Nombre de colonnes de la requête d'un INSERT … SELECT ; null avec * ou une forme non lue.
