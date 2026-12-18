@@ -49,7 +49,7 @@ const misspelt = (r, m) => r.t[m]?.[0] === "id" && distance(r.t[m][1].toUpperCas
 
 export function checkSyntax(r) {
   return continuation(r) ?? parentheses(r) ?? missingOperand(r) ?? starArgument(r) ??
-    misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? tupleArity(r) ?? subqueryThenList(r);
+    misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? emptyList(r) ?? tupleArity(r) ?? subqueryThenList(r);
 }
 
 function continuation(r) {
@@ -219,24 +219,52 @@ function subqueryThenList(r) {
   return null;
 }
 
+// IN (), = ALL () : liste vide.
+function emptyList(r) {
+  for (let m = 1; m + 1 < r.t.length; m++) {
+    if (!r.isOp(m, "(") || !r.isOp(m + 1, ")")) continue;
+    const quantified = r.isWord(m - 1, "ANY", "ALL", "SOME") && r.t[m - 2]?.[0] === "op" && COMPARISONS.includes(r.t[m - 2][1]);
+    if (!quantified && !r.isWord(m - 1, "IN")) continue;
+    return `ORA-00936: missing expression - la liste après ${r.t[m - 1][1].toUpperCase()} est vide : ` +
+      "écrivez au moins une valeur entre les parenthèses.";
+  }
+  return null;
+}
+
+const ORDERING = ["<", "<=", ">", ">="];
+
 function tupleArity(r) {
   for (let m = 1; m < r.t.length; m++) {
-    if (!r.isOp(m, "(") || !r.isWord(m + 1, "SELECT")) continue;
+    if (!r.isOp(m, "(")) continue;
     let p = m - 1;
-    if (r.isWord(p, "ANY", "ALL", "SOME")) p--;
+    const quantified = r.isWord(p, "ANY", "ALL", "SOME");
+    if (quantified) p--;
     const comparison = r.t[p][0] === "op" && COMPARISONS.includes(r.t[p][1]);
     if (!comparison && !r.isWord(p, "IN")) continue;
+    const select = r.isWord(m + 1, "SELECT");
+    if (!select && !(quantified && r.isOp(m + 1, "("))) continue;
+    const items = select ? r.selectAt(m + 1).items : null;
+    const star = select && items.some(([, e]) => r.isOp(e - 1, "*"));
     if (r.isWord(p, "IN") && r.isWord(p - 1, "NOT")) p--;
-    if (!r.isOp(p - 1, ")")) continue;
-    const open = r.openOf(p - 1);
+    const group = r.isOp(p - 1, ")") ? r.openOf(p - 1) : null;
     // Appel de fonction, ou sous-requête à gauche.
-    if (open === null || open < 0 || name(r, open - 1) || r.isWord(open + 1, "SELECT", "WITH")) continue;
-    const left = r.splitTop(open + 1, p - 1).length;
-    if (left < 2) continue;
-    const sub = r.selectAt(m + 1);
-    const items = sub.items;
-    if (items.some(([s, e]) => r.isOp(e - 1, "*"))) continue;
-    if (items.length === left) continue;
+    const tuple = group !== null && group >= 0 && !name(r, group - 1) && !r.isWord(group + 1, "SELECT", "WITH");
+    const left = tuple ? r.splitTop(group + 1, p - 1).length : 1;
+    // x op ALL (SELECT a, b …) : une seule valeur comparée.
+    if (left < 2) {
+      if (quantified && select && !star && items.length > 1) {
+        return `ORA-00913: too many values - la sous-requête de ${r.t[m - 1][1].toUpperCase()} renvoie ` +
+          `${items.length} colonnes alors qu'il n'en faut qu'une : gardez une seule colonne dans son SELECT, ` +
+          "ou comparez une liste, (a, b) = ALL (SELECT a, b …).";
+      }
+      continue;
+    }
+    // (a, b) > ALL (…), (a, b) < (SELECT …) : Oracle ne compare une liste que par =, <> ou IN.
+    if (comparison && ORDERING.includes(r.t[p][1])) {
+      return "ORA-01796: this operator cannot be used with lists - une liste (a, b) ne se compare à " +
+        "une sous-requête ou par ALL, ANY qu'avec =, <> ou IN, pas avec <, >, <= ou >=.";
+    }
+    if (!select || star || items.length === left) continue;
     return items.length < left
       ? `ORA-00947: not enough values - la liste compare ${left} valeurs, la sous-requête n'en renvoie que ` +
         `${items.length} : son SELECT doit avoir ${left} colonnes, dans le même ordre.`

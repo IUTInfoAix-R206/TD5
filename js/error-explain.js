@@ -831,6 +831,12 @@ function explain(sql, message, schema) {
     return `ORA-00913: too many values - la sous-requête renvoie ${m[1]} colonnes alors qu'il n'en faut ` +
       "qu'une ici : gardez une seule colonne dans son SELECT, ou comparez une liste, (a, b) IN (SELECT a, b …).";
   }
+  // Sous-requête d'une comparaison quantifiée (SELECT *), nommée par la CTE de sql-quantifiers.js.
+  if ((m = /^table (q_\w*) has (\d+) values for (\d+) columns$/i.exec(message)) &&
+      !new RegExp(`(?<![\\w$#])${m[1]}(?![\\w$#])`, "i").test(code)) {
+    return `${+m[2] < +m[3] ? "ORA-00947: not enough values" : "ORA-00913: too many values"} - la sous-requête ` +
+      `de ALL, ANY ou SOME renvoie ${m[2]} colonne(s) alors qu'il en faut ${m[3]}, autant que de valeurs comparées.`;
+  }
   if ((m = /IN\(\.\.\.\) element has (\d+) terms? - expected (\d+)/i.exec(message))) {
     // Oracle lit un élément sans parenthèses de liste comme une valeur seule.
     return +m[1] === 1
