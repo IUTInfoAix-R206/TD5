@@ -360,7 +360,8 @@ export function rewriteTextLiterals(sql, numeric) {
 // côté est VARCHAR2 (colonne, TRIM, SUBSTR…), la comparaison est stricte. Le SQL
 // traduit compare alors avec COLLATE RTRIM (blancs de fin ignorés), sur =, <>, <, >, IN, BETWEEN,
 // CASE s WHEN et NULLIF, ces deux-là seulement si un côté lit une colonne (readsColumn). DECODE, lui,
-// compare toujours strictement (relevé sous Oracle 23ai).
+// compare toujours strictement (relevé sous Oracle 23ai). IN (sous-requête ensembliste) : colonne CHAR
+// dans toutes les branches (selected) ; condition entière d'un WHEN entre constantes : voir wholeWhen.
 // chars : Map(relation → Map(colonne → CHAR ?)), noms d'Oracle (majuscules, sauf entre guillemets).
 // Une colonne se résout par sa portée, comme Oracle : son qualificatif (alias, sinon nom de table),
 // sinon les relations du FROM de sa requête, puis, pour une sous-requête, celles des requêtes qui
@@ -395,8 +396,28 @@ export function rewriteBlankPadded(sql, chars = null) {
       return reading.relations.length ? [] : [[...chars.values()].map((cols) => ({ qualifier: null, cols }))];
     }
     const out = [level(sel.from)];
-    while (reading.blocks[reading.blockOf(sel.k)]?.kind === "sub") {
-      sel = reading.selectOf(sel.k);
+    // Bloc de sous-requête qui englobe k, ou -1. On traverse les parenthèses en trop (ORA_AS_NUM((SELECT …)) :
+    // bloc « branch ») et l'enveloppe des sous-requêtes scalaires (WITH [ora-01427 #N] … AS (SELECT …)).
+    const enclosingSub = (k) => {
+      let b = reading.blockOf(k);
+      for (;;) {
+        const block = reading.blocks[b], parent = reading.blocks[block?.parent];
+        if (!block || !parent) return -1;
+        const wrapper = block.kind === "cte" && ["sub", "branch"].includes(parent.kind) &&
+          r.isWord(parent.open + 1, "WITH") && t[parent.open + 2]?.[1].startsWith("[ora-01427");
+        if (wrapper) { b = block.parent; continue; }
+        if (block.kind === "branch") {
+          // La Lecture ne voit pas de sous-requête dans ((WITH …)) ou (((SELECT …))) : une « branche »
+          // du niveau principal qui est à l'intérieur d'une requête en est une.
+          if (parent.kind === "top" && reading.selectOf(block.open)) return b;
+          b = block.parent;
+          continue;
+        }
+        return block.kind === "sub" ? b : -1;
+      }
+    };
+    for (let b = enclosingSub(sel.k); b >= 0; b = enclosingSub(sel.k)) {
+      sel = reading.selectOf(reading.blocks[b].open);
       if (!sel) { out.push(level(outside)); break; }
       out.push(level(sel.from));
     }
@@ -430,15 +451,15 @@ export function rewriteBlankPadded(sql, chars = null) {
     if (isColumn(a, b)) return charColumn(a, b);
     if (t[a][0] === "id" && PADDED_CALLS.has(t[a][1].toUpperCase()) && r.isOp(a + 1, "(") &&
         r.matchParen(a + 1, t.length) === b - 1) {
-      // s || '' : chaîne vide traduite en NULL, sans effet.
-      const args = r.splitTop(a + 2, b - 1).filter(([s, e]) => !(CONCAT_CALLS.includes(t[a][1].toUpperCase()) && e - s === 1 && r.isWord(s, "NULL")));
+      // s || '' reste CHAR (la traduction garde ''), s || NULL non (mesuré sous Oracle 23ai).
+      const args = r.splitTop(a + 2, b - 1);
       return args.length > 0 && args.every(([s, e]) => padded(s, e));
     }
     return false;
   };
-  // [a, b[ lit-il une colonne CHAR (ou une sous-requête), et pas seulement des littéraux ? Dans un
-  // CASE simple et dans NULLIF, Oracle 23ai ne complète par des blancs que si l'un des deux côtés
-  // en lit une : CASE 'a ' WHEN 'a', NULLIF('a ', 'a') et UPPER('x ') restent stricts.
+  // [a, b[ lit-il une colonne CHAR (ou une sous-requête), et pas seulement des littéraux ? Dans
+  // NULLIF et dans un CASE d'un seul WHEN, Oracle 23ai ne complète par des blancs que si l'un des deux
+  // côtés en lit une : CASE 'a ' WHEN 'a', NULLIF('a ', 'a') et UPPER('x ') y restent stricts.
   const readsColumn = (a, b) => {
     if (r.isOp(a, "(") && r.matchParen(a, t.length) === b - 1) {
       return r.isWord(a + 1, "SELECT", "WITH") || readsColumn(a + 1, b - 1);
@@ -449,7 +470,7 @@ export function rewriteBlankPadded(sql, chars = null) {
     }
     return false;
   };
-  // Les deux côtés sont CHAR, et l'un lit une colonne (CASE simple, NULLIF).
+  // Les deux côtés sont CHAR, et l'un lit une colonne (NULLIF, CASE simple d'un seul WHEN).
   const paddedPair = (x, y) => padded(...x) && padded(...y) && (readsColumn(...x) || readsColumn(...y));
   // Colonnes de la sous-requête (SELECT …) de [a, b[ : CHAR ou non, null si elle n'est pas lue
   // (UNION, *). Une sous-requête scalaire est déjà enveloppée (WITH [ora-01427 #N]… AS (SELECT …).
@@ -461,9 +482,20 @@ export function rewriteBlankPadded(sql, chars = null) {
       while (k < b && !(r.isWord(k, "AS") && r.isOp(k + 1, "("))) k++;
       return k < b ? selected(k + 1, r.matchParen(k + 1, t.length) + 1) : null;
     }
-    const sel = reading.selects.find((x) => x.k === k);
-    if (!sel || sel.end !== b - 1 || sel.items.some(([, e]) => r.isOp(e - 1, "*"))) return null;
-    return sel.items.map(([s, e]) => padded(s, e));
+    // Opération ensembliste (UNION, INTERSECT, MINUS traduit en EXCEPT) : Oracle compare à chaque
+    // branche, complétée pour une colonne CHAR ; une colonne n'est CHAR que si elle l'est dans
+    // toutes les branches (branches mêlées : comparaison stricte).
+    let cols = null;
+    for (;;) {
+      const sel = reading.selects.find((x) => x.k === k);
+      if (!sel || sel.items.some(([, e]) => r.isOp(e - 1, "*"))) return null;
+      const row = sel.items.map(([s, e]) => padded(s, e));
+      if (cols && cols.length !== row.length) return null;
+      cols = cols ? cols.map((x, i) => x && row[i]) : row;
+      if (sel.end === b - 1) return cols;
+      if (!r.isWord(sel.end, "UNION", "INTERSECT", "EXCEPT", "MINUS")) return null;
+      k = sel.end + (r.isWord(sel.end + 1, "ALL") ? 2 : 1);
+    }
   };
   // Opérande qui finit en k (inclus) / commence en k : [début, fin[ ou null.
   const ending = (k) => {
@@ -512,6 +544,30 @@ export function rewriteBlankPadded(sql, chars = null) {
     const items = tuple(a, b);
     return items?.length === 1 ? row(...items[0]) : items?.map((x) => padded(...x)) ?? null;
   };
+  // Nombre de WHEN du CASE de chaque WHEN (indice du jeton → nombre).
+  const whens = new Map();
+  {
+    const stack = [];
+    for (let m = 0; m < t.length; m++) {
+      if (r.isOp(m, "(")) stack.push(null);
+      else if (r.isOp(m, ")")) { while (stack.length && stack.pop() !== null); }
+      else if (r.isWord(m, "CASE")) stack.push([]);
+      else if (r.isWord(m, "END") && Array.isArray(stack[stack.length - 1])) {
+        const list = stack.pop();
+        for (const w of list) whens.set(w, list.length);
+      } else if (r.isWord(m, "WHEN") && Array.isArray(stack[stack.length - 1])) stack[stack.length - 1].push(m);
+    }
+  }
+  // Mesuré sous Oracle 23ai : dans un CASE d'un seul WHEN, une égalité entre valeurs dont aucune ne
+  // lit de colonne est stricte (CASE WHEN 'a ' = 'a' THEN, CASE 'a ' WHEN 'a', IN ('a'), NULLIF('a ', 'a')) ;
+  // avec deux WHEN ou plus, ou <>, NOT IN, <, BETWEEN, IN de plusieurs valeurs, = dans un AND ou un
+  // OR, elle reste complétée, comme WHERE 'a ' = 'a'.
+  const single = (w) => whens.get(w) === 1;
+  // [a, b[ est-il toute la condition d'un WHEN seul de son CASE (parenthèses comprises) ?
+  const wholeWhen = (a, b) => {
+    while (a > 0 && b < t.length && r.isOp(a - 1, "(") && r.isOp(b, ")") && r.matchParen(a - 1, t.length) === b) { a--; b++; }
+    return a > 0 && b < t.length && r.isWord(a - 1, "WHEN") && r.isWord(b, "THEN") && single(a - 1);
+  };
   for (let k = 0; k < t.length - 1; k++) {   // 0 : condition d'un CHECK, « CASE s WHEN … »
     if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
       const left = ending(k - 1), right = starting(k + 1);
@@ -519,7 +575,8 @@ export function rewriteBlankPadded(sql, chars = null) {
       const items = tuple(...left);
       if (items?.length > 1) {
         byColumn(items, [r.isWord(right[0] + 1, "SELECT", "WITH") ? selected(...right) : row(...right)]);
-      } else if (padded(...left) && padded(...right)) inserts.push(right[1] - 1);
+      } else if (padded(...left) && padded(...right) && !(t[k][1] === "=" && wholeWhen(left[0], right[1]) &&
+          !readsColumn(...left) && !readsColumn(...right))) inserts.push(right[1] - 1);
     } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(")) {
       const at = r.isWord(k - 1, "NOT") ? k - 2 : k - 1;
       const left = ending(at);
@@ -528,7 +585,10 @@ export function rewriteBlankPadded(sql, chars = null) {
       const query = r.isWord(k + 2, "SELECT", "WITH");
       const items = tuple(...left) ?? [left];
       if (items.length < 2) {
-        if (padded(...left) && (query ? padded(k + 1, close + 1) : r.splitTop(k + 2, close).every(([s, e]) => padded(s, e)))) {
+        const list = query ? null : r.splitTop(k + 2, close);
+        const constants = list?.length === 1 && !r.isWord(k - 1, "NOT") && wholeWhen(left[0], close + 1) &&
+          !readsColumn(...left) && list.every(([s, e]) => !readsColumn(s, e));
+        if (padded(...left) && !constants && (query ? padded(k + 1, close + 1) : list.every(([s, e]) => padded(s, e)))) {
           inserts.push(left[1] - 1);
         }
         continue;
@@ -537,7 +597,7 @@ export function rewriteBlankPadded(sql, chars = null) {
       byColumn(items, query ? [selected(k + 1, close + 1)] : r.splitTop(k + 2, close).map((x) => row(...x)));
     } else if (r.isWord(k, "CASE") && !r.isWord(k + 1, "WHEN")) {
       // CASE s WHEN 'x' THEN … : s se compare à chaque valeur.
-      let from = null, value = null;
+      let from = null, value = null, at = null;
       for (let m = k + 1, depth = 0, nested = 0; m < t.length; m++) {
         if (r.isOp(m, "(")) depth++;
         else if (r.isOp(m, ")")) { if (--depth < 0) break; }
@@ -545,9 +605,9 @@ export function rewriteBlankPadded(sql, chars = null) {
         else if (r.isWord(m, "CASE")) nested++;
         else if (r.isWord(m, "END")) { if (--nested < 0) break; }
         else if (nested) continue;
-        else if (r.isWord(m, "WHEN")) { value ??= [k + 1, m]; from = m + 1; }
+        else if (r.isWord(m, "WHEN")) { value ??= [k + 1, m]; from = m + 1; at = m; }
         else if (r.isWord(m, "THEN") && from !== null) {
-          if (paddedPair(value, [from, m])) inserts.push(m - 1);
+          if (single(at) ? paddedPair(value, [from, m]) : padded(...value) && padded(from, m)) inserts.push(m - 1);
           from = null;
         }
       }

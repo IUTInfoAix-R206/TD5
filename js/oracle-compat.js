@@ -332,6 +332,11 @@ export class Rewriter {
       const other = rest.length % 2 ? ` ELSE ${rest[rest.length - 1]}` : "";
       return `CASE ${whens.join(" ")}${other} END`;
     }
+    if ((name === "CONCAT" || name === "ORA_CONCAT") && n === 2) {
+      // CONCAT d'Oracle = || : NULL ignoré, résultat vide → NULL (concat de SQLite rend '').
+      const kept = args.map(([a, b], i) => (b === a + 1 && this.t[a][1] === "''" ? "''" : texts[i]));
+      return `ORA_CONCAT(${kept.join(", ")})`;
+    }
     if (name === "GREATEST" || name === "LEAST") {
       if (n === 1) return `(${texts[0]})`;
       return `${name === "GREATEST" ? "MAX" : "MIN"}(${texts.join(", ")})`;
@@ -428,7 +433,7 @@ export class Rewriter {
         nxt = k + 1; out = "ORA_SYSDATE()";
       } else {
         nxt = k + 1; out = text; callable = true;
-        const special = FUNCTIONS[up]?.target || ["DECODE", "GREATEST", "LEAST", "EXTRACT", "CAST", "TRIM"].includes(up);
+        const special = FUNCTIONS[up]?.target || ["DECODE", "CONCAT", "ORA_CONCAT", "GREATEST", "LEAST", "EXTRACT", "CAST", "TRIM"].includes(up);
         if (special && this.isOp(k + 1, "(") && !(k > 0 && this.isOp(k - 1, ".")) &&
             (up !== "TRIM" || (this.trimCall(k) && !this.inCreateIndex(k)))) {
           const m = this.matchParen(k + 1, j);
@@ -486,14 +491,20 @@ export class Rewriter {
     const first = this.unary(k, j);
     if (first === null) return null;
     let [nxt, text] = first;
-    let items = [text], ops = [];
+    // '' opérande de || reste '' (ORA_CONCAT rend NULL pour un résultat vide) : Oracle garde CHAR à
+    // c || '' (comparaison complétée par des blancs), pas à c || NULL (rewriteBlankPadded).
+    const empty = (a, b) => b === a + 1 && this.t[a][1] === "''";
+    let items = [text], ops = [], raw = [empty(k, nxt) ? "''" : null];
     while (nxt < j && this.isOp(nxt, "||", "*", "/", "%", "+", "-")) {
       const right = this.unary(nxt + 1, j);
       if (right === null) break;
       ops.push([this.t[nxt][1], this.gap(nxt - 1, nxt), this.gap(nxt, nxt + 1)]);
       items.push(right[1]);
+      raw.push(empty(nxt + 1, right[0]) ? "''" : null);
       nxt = right[0];
     }
+    // Opérandes '' gardés pour || seulement (ailleurs, '' vaut NULL).
+    items = items.map((x, i) => (raw[i] && (ops[i - 1]?.[0] === "||" || ops[i]?.[0] === "||") ? raw[i] : x));
     for (const level of LEVELS) {
       const merged = [items[0]], kept = [];
       ops.forEach(([op, g1, g2], i) => {
