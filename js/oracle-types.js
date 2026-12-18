@@ -167,9 +167,12 @@ const DATE_ARG_FIRST = ["ORA_ADD_MONTHS", "ORA_LAST_DAY", "NEXT_DAY", "ORA_NEXT_
 const ISO_DATE = /^'\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?'$/;
 export function rewriteDateOperands(sql, schema) {
   const declared = schema?.[TYPES];
-  if (!declared || !Object.values(declared).some((cols) => cols.some((d) => FAMILY(d) === "DATE"))) return sql;
+  if (!declared) return sql;
   const r = new Rewriter(sql);
   const t = r.t;
+  // Sans colonne DATE, seules les affectations (nombre rangé dans une colonne de texte) sont réécrites.
+  const dates = Object.values(declared).some((cols) => cols.some((d) => FAMILY(d) === "DATE"));
+  if (!dates && !t.some((x, m) => r.isWord(m, "INSERT", "UPDATE"))) return sql;
   if (!t.length || r.isWord(0, "ALTER") || (r.isWord(0, "CREATE") && !r.t.some((x, m) => r.isWord(m, "VIEW")))) return sql;
   const reading = r.reading();
   const { types, family, opening, close, callName, isDate } = dateReader(r, reading, schema);
@@ -239,11 +242,18 @@ export function rewriteDateOperands(sql, schema) {
   }
   // Affectations : UPDATE … SET col = valeur ; INSERT INTO t [(cols)] VALUES (…).
   const columnType = (table, c) => types[table]?.[c] ?? null;
-  const assign = (table, c, a, b) => {
+  // Valeur sans nombre possible : texte constant, NULL, DEFAULT.
+  // Un entier écrit tel quel l'est déjà comme Oracle, et ORA_NUM_IN, qui le recevrait en flottant,
+  // perdrait les chiffres au-delà de 2^53.
+  const integer = (a, b) => (b === a + 1 || (b === a + 2 && r.isOp(a, "-", "+"))) && /^\d{1,18}$/.test(t[b - 1][1]);
+  const notNumber = (a, b) => constantText(r, a)?.end === b || (b === a + 1 && r.isWord(a, "NULL", "DEFAULT")) || integer(a, b);
+  const assign = (table, c, a, b, query = false) => {
     const kind = columnType(table, c);
     const text = constantText(r, a);
-    if (kind === "DATE" && text?.end === b) wraps.push([a, b, "ORA_TEXT_DATE_IN(", `, '${c.replace(/'/g, "''")}')`]);
-    else if (kind === "CHAR" && isDate(a, b)) toChar(a, b);
+    if (kind === "DATE" && text?.end === b && !query) wraps.push([a, b, "ORA_TEXT_DATE_IN(", `, '${c.replace(/'/g, "''")}')`]);
+    else if (kind === "CHAR" && isDate(a, b) && !query) toChar(a, b);
+    // Nombre rangé dans une colonne de texte : écrit comme Oracle (ORA_NUM_IN : .5 et non 0.5).
+    else if (kind === "CHAR" && !notNumber(a, b)) wraps.push([a, b, "ORA_NUM_IN(", ")"]);
   };
   for (const st of reading.statements) {
     const head = st.start;
@@ -273,6 +283,19 @@ export function rewriteDateOperands(sql, schema) {
         if (c === null) continue;
         cols = r.splitTop(m + 1, c).map(([a, b]) => nameAt(r, b - 1));
         m = c + 1;
+      }
+      if (r.isWord(m, "SELECT")) {
+        // INSERT … SELECT : chaque élément de la liste de la requête, dans l'ordre des colonnes.
+        // Opération ensembliste (UNION, MINUS…) : rien, Oracle compare les nombres avant de les
+        // écrire, et une branche enveloppée deviendrait du texte face aux nombres de l'autre.
+        const top = reading.blockOf(m);
+        const sel = reading.selects.find((x) => x.k === m);
+        const setOp = t.some((x, k) => k > m && k < st.end && r.isWord(k, "UNION", "INTERSECT", "EXCEPT", "MINUS")
+          && (reading.blockOf(k) === top || reading.blocks[reading.blockOf(k)]?.kind === "branch"));
+        if (sel && !setOp && !sel.items.some(([, e]) => r.isOp(e - 1, "*"))) {
+          sel.items.forEach(([a, b], i) => { if (cols[i]) assign(table, cols[i], a, b, true); });
+        }
+        continue;
       }
       if (!r.isWord(m, "VALUES")) continue;
       // VALUES (…), (…) : chaque ligne (Oracle 23ai).

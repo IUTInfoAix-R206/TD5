@@ -4248,6 +4248,12 @@ export function oraTextDate(v) {
   }
 }
 
+// Valeur rangée dans une colonne de texte (INSERT … VALUES, INSERT … SELECT, UPDATE … SET) : un
+// nombre y est écrit comme Oracle le convertit (.5, -.5, 100), pas comme SQLite (0.5, 100.0).
+export function oraNumIn(v) {
+  return typeof v === "number" ? numText(v) : v;
+}
+
 // Texte rangé dans une colonne DATE (INSERT … VALUES, UPDATE … SET) : même conversion, message
 // qui nomme la colonne.
 export function oraTextDateIn(v, column) {
@@ -4377,7 +4383,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_TO_DATE: oraToDate, ORA_TO_CHAR_NLS: oraToCharNls, ORA_TO_DATE_NLS: oraToDateNls, ORA_ADD_MONTHS: oraAddMonths,
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,
   ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_TRIM: oraTrim, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
-  ORA_AS_DATE: oraAsDate, ORA_TEXT_DATE: oraTextDate, ORA_TEXT_DATE_IN: oraTextDateIn, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
+  ORA_AS_DATE: oraAsDate, ORA_TEXT_DATE: oraTextDate, ORA_TEXT_DATE_IN: oraTextDateIn, ORA_NUM_IN: oraNumIn, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
   ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle, ORA_LOOP: oraLoop,
   ORA_NUM_TEXT: oraNumText,
