@@ -356,9 +356,10 @@ export function rewriteTextLiterals(sql, numeric) {
 
 // ── Comparaison complétée par des blancs (CHAR) ──────────────────────────────
 // Oracle compare deux valeurs CHAR (colonne CHAR ou NCHAR, littéral, UPPER/LOWER/INITCAP d'une
-// telle valeur) en complétant la plus courte par des blancs : 'ab ' = 'ab' est vrai ; dès qu'un
-// côté est VARCHAR2 (colonne, TRIM, SUBSTR, concaténation…), la comparaison est stricte. Le SQL
-// traduit compare alors avec COLLATE RTRIM (blancs de fin ignorés), sur =, <>, <, >, IN, BETWEEN.
+// telle valeur, MAX, MIN ou concaténation de telles valeurs) en complétant la plus courte par des blancs : 'ab ' = 'ab' est vrai ; dès qu'un
+// côté est VARCHAR2 (colonne, TRIM, SUBSTR…), la comparaison est stricte. Le SQL
+// traduit compare alors avec COLLATE RTRIM (blancs de fin ignorés), sur =, <>, <, >, IN, BETWEEN,
+// CASE s WHEN et NULLIF. DECODE, lui, compare toujours strictement (relevé sous Oracle 23ai).
 // chars : Map(relation → Map(colonne → CHAR ?)), noms d'Oracle (majuscules, sauf entre guillemets).
 // Une colonne se résout par sa portée, comme Oracle : son qualificatif (alias, sinon nom de table),
 // sinon les relations du FROM de sa requête, puis, pour une sous-requête, celles des requêtes qui
@@ -366,7 +367,8 @@ export function rewriteTextLiterals(sql, numeric) {
 // CHECK) : toutes les relations de chars. Dans le doute (table dérivée, WITH, relation inconnue,
 // nom ambigu), la comparaison reste stricte. Limite : RTRIM ignore les blancs de
 // fin au lieu de compléter, ce qui ne classe autrement qu'un caractère inférieur à l'espace (tabulation).
-const PADDED_CALLS = new Set(["ORA_UPPER", "ORA_LOWER", "ORA_INITCAP", "UPPER", "LOWER"]);
+const CONCAT_CALLS = ["ORA_CONCAT", "CONCAT"];
+const PADDED_CALLS = new Set([...CONCAT_CALLS, "MAX", "MIN", "ORA_UPPER", "ORA_LOWER", "ORA_INITCAP", "UPPER", "LOWER"]);
 export function rewriteBlankPadded(sql, chars = null) {
   const r = new Rewriter(sql);
   const t = r.t;
@@ -381,7 +383,7 @@ export function rewriteBlankPadded(sql, chars = null) {
   const ctes = new Set(reading ? reading.ctes.map((c) => name(c.name)) : []);
   const level = (rels) => rels.map((rel) => {
     const table = rel.table === null || rel.table === undefined || rel.schema !== null ? null : name(rel.table);
-    const cols = table === null || ctes.has(table) ? null : chars.get(table) ?? null;
+    const cols = table === null || ctes.has(table) ? null : chars.get(table) ?? (table === "DUAL" ? new Map() : null);
     return { qualifier: rel.alias !== null && rel.alias !== undefined ? name(rel.alias) : table, cols };
   });
   const levels = (k) => {
@@ -417,13 +419,35 @@ export function rewriteBlankPadded(sql, chars = null) {
   };
   const isColumn = (a, b) => (b - a === 1 || (b - a === 3 && r.isOp(a + 1, "."))) && ["id", "qid"].includes(t[b - 1][0]) &&
     !(t[b - 1][0] === "id" && KEYWORD_LIKE.has(t[b - 1][1].toUpperCase()));
-  // Valeur CHAR ? [a, b[ : littéral, colonne CHAR, ou UPPER/LOWER/INITCAP d'une valeur CHAR.
+  // Valeur CHAR ? [a, b[ : littéral, colonne CHAR, UPPER/LOWER/INITCAP, MAX, MIN ou || de valeurs CHAR, l'une
+  // d'elles entre parenthèses, ou sous-requête qui n'en rend qu'une colonne.
   const padded = (a, b) => {
+    if (r.isOp(a, "(") && r.matchParen(a, t.length) === b - 1) {
+      return r.isWord(a + 1, "SELECT", "WITH") ? (selected(a, b) ?? []).join() === "true" : padded(a + 1, b - 1);
+    }
     if (b - a === 1 && isText(r, a)) return true;
     if (isColumn(a, b)) return charColumn(a, b);
     if (t[a][0] === "id" && PADDED_CALLS.has(t[a][1].toUpperCase()) && r.isOp(a + 1, "(") &&
-        r.matchParen(a + 1, t.length) === b - 1) return padded(a + 2, b - 1);
+        r.matchParen(a + 1, t.length) === b - 1) {
+      // s || '' : chaîne vide traduite en NULL, sans effet.
+      const args = r.splitTop(a + 2, b - 1).filter(([s, e]) => !(CONCAT_CALLS.includes(t[a][1].toUpperCase()) && e - s === 1 && r.isWord(s, "NULL")));
+      return args.length > 0 && args.every(([s, e]) => padded(s, e));
+    }
     return false;
+  };
+  // Colonnes de la sous-requête (SELECT …) de [a, b[ : CHAR ou non, null si elle n'est pas lue
+  // (UNION, *). Une sous-requête scalaire est déjà enveloppée (WITH [ora-01427 #N]… AS (SELECT …).
+  const selected = (a, b) => {
+    if (!reading) return null;
+    let k = a + 1;
+    if (r.isWord(k, "WITH")) {
+      if (!t[k + 1]?.[1].startsWith("[ora-01427")) return null;
+      while (k < b && !(r.isWord(k, "AS") && r.isOp(k + 1, "("))) k++;
+      return k < b ? selected(k + 1, r.matchParen(k + 1, t.length) + 1) : null;
+    }
+    const sel = reading.selects.find((x) => x.k === k);
+    if (!sel || sel.end !== b - 1 || sel.items.some(([, e]) => r.isOp(e - 1, "*"))) return null;
+    return sel.items.map(([s, e]) => padded(s, e));
   };
   // Opérande qui finit en k (inclus) / commence en k : [début, fin[ ou null.
   const ending = (k) => {
@@ -434,8 +458,12 @@ export function rewriteBlankPadded(sql, chars = null) {
         if (r.isOp(m, ")")) depth++;
         else if (r.isOp(m, "(")) { if (depth === 0) { open = m; break; } depth--; }
       }
-      return open !== null && open > 0 && t[open - 1][0] === "id" && PADDED_CALLS.has(t[open - 1][1].toUpperCase())
-        ? [open - 1, k + 1] : null;
+      if (open === null) return null;
+      const before = open > 0 ? t[open - 1] : null;
+      if (before?.[0] === "id" && PADDED_CALLS.has(before[1].toUpperCase())) return [open - 1, k + 1];
+      // Parenthèses autour de l'opérande, pas celles d'un appel (SUBSTR(s, 1)) ou d'un IN (…).
+      const call = before && (before[0] === "qid" || (before[0] === "id" && (!KEYWORD_LIKE.has(before[1].toUpperCase()) || r.isWord(open - 1, "IN", "USING"))));
+      return call ? null : [open, k + 1];
     }
     if (isText(r, k)) return [k, k + 1];
     return columnEndingAt(r, k);
@@ -445,6 +473,10 @@ export function rewriteBlankPadded(sql, chars = null) {
     if (isText(r, k)) return [k, k + 1];
     if (t[k][0] === "id" && PADDED_CALLS.has(t[k][1].toUpperCase()) && r.isOp(k + 1, "(")) {
       const close = r.matchParen(k + 1, t.length);
+      return close === null || r.isWord(close + 1, "OVER", "KEEP", "FILTER") ? null : [k, close + 1];
+    }
+    if (r.isOp(k, "(")) {
+      const close = r.matchParen(k, t.length);
       return close === null ? null : [k, close + 1];
     }
     return columnStartingAt(r, k);
@@ -453,17 +485,60 @@ export function rewriteBlankPadded(sql, chars = null) {
   const ARITH = ["+", "-", "*", "/", "||"];
   const alone = ([a, b]) => !(a > 0 && r.isOp(a - 1, ...ARITH, ".")) && !r.isOp(b, ...ARITH, ".", "(");
   const inserts = [];   // positions de jeton après lesquelles insérer COLLATE RTRIM
-  for (let k = 1; k < t.length - 1; k++) {
+  // Liste entre parenthèses de [a, b[ : ses éléments, null sinon.
+  const tuple = (a, b) => (r.isOp(a, "(") && r.matchParen(a, t.length) === b - 1 ? r.splitTop(a + 1, b - 1) : null);
+  // (a, b) comparé à des lignes (colonnes CHAR ou non de chacune) : chaque colonne à part.
+  const byColumn = (items, rows) => {
+    if (rows.some((row) => row?.length !== items.length)) return;
+    items.forEach((x, i) => { if (padded(...x) && rows.every((row) => row[i])) inserts.push(x[1] - 1); });
+  };
+  const row = (a, b) => {
+    const items = tuple(a, b);
+    return items?.length === 1 ? row(...items[0]) : items?.map((x) => padded(...x)) ?? null;
+  };
+  for (let k = 0; k < t.length - 1; k++) {   // 0 : condition d'un CHECK, « CASE s WHEN … »
     if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
       const left = ending(k - 1), right = starting(k + 1);
       if (!left || !right || !alone(left) || !alone(right) || inSet(r, k)) continue;
-      if (padded(...left) && padded(...right)) inserts.push(right[1] - 1);
-    } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(") && !r.isWord(k + 2, "SELECT", "WITH")) {
+      const items = tuple(...left);
+      if (items?.length > 1) {
+        byColumn(items, [r.isWord(right[0] + 1, "SELECT", "WITH") ? selected(...right) : row(...right)]);
+      } else if (padded(...left) && padded(...right)) inserts.push(right[1] - 1);
+    } else if (r.isWord(k, "IN") && r.isOp(k + 1, "(")) {
       const at = r.isWord(k - 1, "NOT") ? k - 2 : k - 1;
       const left = ending(at);
       const close = r.matchParen(k + 1, t.length);
-      if (!left || close === null || !alone(left) || !padded(...left)) continue;
-      if (r.splitTop(k + 2, close).every(([s, e]) => padded(s, e))) inserts.push(left[1] - 1);
+      if (!left || close === null || !alone(left)) continue;
+      const query = r.isWord(k + 2, "SELECT", "WITH");
+      const items = tuple(...left) ?? [left];
+      if (items.length < 2) {
+        if (padded(...left) && (query ? padded(k + 1, close + 1) : r.splitTop(k + 2, close).every(([s, e]) => padded(s, e)))) {
+          inserts.push(left[1] - 1);
+        }
+        continue;
+      }
+      // (a, b) IN ((x, y), …) ou (SELECT x, y …) : chaque colonne se compare à part.
+      byColumn(items, query ? [selected(k + 1, close + 1)] : r.splitTop(k + 2, close).map((x) => row(...x)));
+    } else if (r.isWord(k, "CASE") && !r.isWord(k + 1, "WHEN")) {
+      // CASE s WHEN 'x' THEN … : s se compare à chaque valeur.
+      let from = null, value = null;
+      for (let m = k + 1, depth = 0, nested = 0; m < t.length; m++) {
+        if (r.isOp(m, "(")) depth++;
+        else if (r.isOp(m, ")")) { if (--depth < 0) break; }
+        else if (depth) continue;
+        else if (r.isWord(m, "CASE")) nested++;
+        else if (r.isWord(m, "END")) { if (--nested < 0) break; }
+        else if (nested) continue;
+        else if (r.isWord(m, "WHEN")) { value ??= [k + 1, m]; from = m + 1; }
+        else if (r.isWord(m, "THEN") && from !== null) {
+          if (padded(...value) && padded(from, m)) inserts.push(m - 1);
+          from = null;
+        }
+      }
+    } else if (r.isWord(k, "NULLIF") && r.isOp(k + 1, "(")) {
+      const close = r.matchParen(k + 1, t.length);
+      const args = close === null ? [] : r.splitTop(k + 2, close);
+      if (args.length === 2 && args.every(([s, e]) => padded(s, e))) inserts.push(args[0][1] - 1);
     } else if (r.isWord(k, "BETWEEN")) {
       const at = r.isWord(k - 1, "NOT") ? k - 2 : k - 1;
       const left = ending(at), low = starting(k + 1);

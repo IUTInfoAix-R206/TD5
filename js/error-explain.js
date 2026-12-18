@@ -853,6 +853,8 @@ function explain(sql, message, schema) {
       `la n-ième colonne du SELECT, qui en a ${m[1]}.`;
   }
   if ((m = /unrecognized token: "(.*)"$/is.exec(message))) return unrecognized(q, m[1]);
+  // FROM t limit USING (k) : USING sans JOIN, une erreur de syntaxe sous Oracle.
+  if (/a JOIN clause is required before USING/i.test(message)) return syntax(q, db(), "USING");
   if ((m = /near "(.*)": syntax error/is.exec(message))) return syntax(q, db(), m[1]);
   if (/incomplete input/i.test(message)) return syntax(q, db(), null);
   return message;

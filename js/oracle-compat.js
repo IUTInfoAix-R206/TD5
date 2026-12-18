@@ -3064,7 +3064,9 @@ class Headers extends Checker {
         const merged = common.map((name) => {
           const l = left.find((c) => c.name === name), r = right.cols.find((c) => c.name === name);
           const expr = has("FULL") ? `COALESCE(${l.expr}, ${r.expr})` : has("RIGHT") ? r.expr : l.expr;
-          return { name, expr, source: (has("LEFT") ? l : r).source, merged: true, full: has("FULL") ? l.source : null };
+          // Déjà fusionnée par FULL JOIN : elle reste calculée dans les jointures suivantes.
+          const from = has("LEFT") ? l : r;
+          return { name, expr, source: from.source, merged: true, full: has("FULL") ? l.source : from.full ?? null };
         });
         const rest = (cols) => cols.filter((c) => !common.includes(c.name));
         left = [...merged, ...rest(left), ...rest(right.cols)];

@@ -15,7 +15,10 @@ export const ALIAS_WORDS = new Set(["GLOB", "REGEXP", "MATCH", "ESCAPE", "RECURS
   "UNBOUNDED", "KEY", "NULLS", "COLLATE", "RETURNING", "ISNULL", "NOTNULL"]);
 // Ce qui suit un tel mot employé comme alias (et jamais une clause FETCH, OFFSET, LIMIT, WINDOW).
 const AFTER_ALIAS = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
-  "CROSS", "NATURAL", "ON", "UNION", "INTERSECT", "MINUS", "EXCEPT", "CONNECT", "START"];
+  "CROSS", "NATURAL", "ON", "USING", "UNION", "INTERSECT", "MINUS", "EXCEPT", "CONNECT", "START"];
+// FETCH FIRST|NEXT ou OFFSET n en m : la clause, pas un alias (FROM t fetch FETCH FIRST 1 ROWS ONLY).
+const rowLimit = (rw, m) => (rw.isWord(m, "FETCH") && rw.isWord(m + 1, "FIRST", "NEXT")) ||
+  (rw.isWord(m, "OFFSET") && rw.t[m + 1]?.[0] === "num");
 const SELECT_CLAUSES = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "FETCH", "OFFSET", "LIMIT", "WINDOW",
   "CONNECT", "START"];
 // Mots qui terminent la condition ON d'une jointure du FROM.
@@ -293,7 +296,7 @@ function readSelect(rw, k) {
     else if (depth === 0 && t[m][0] === "id") {
       const up = t[m][1].toUpperCase();
       const alias = ALIAS_WORDS.has(up) && (rw.isWord(m - 1, "AS") || m + 1 >= end ||
-        rw.isOp(m + 1, ",", ")", ";") || rw.isWord(m + 1, ...AFTER_ALIAS));
+        rw.isOp(m + 1, ",", ")", ";", ".") || rw.isWord(m + 1, ...AFTER_ALIAS) || rowLimit(rw, m + 1));
       if (SELECT_CLAUSES.includes(up) && !nthFrom(rw, m) && !alias && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY") ||
           (up === "ORDER" && rw.isWord(m + 1, "SIBLINGS") && rw.isWord(m + 2, "BY")))) {
         clauses[up] = m;
@@ -344,7 +347,7 @@ function readSelect(rw, k) {
         }
         const word = item.after !== null && item.after < frm[1] && t[item.after][0] === "id" ? t[item.after][1].toUpperCase() : null;
         if (item.after !== null && item.after < frm[1] && isName(item.after) && (!KEYWORDS.has(word) ||
-            (ALIAS_WORDS.has(word) && !["FETCH", "OFFSET"].includes(word) && !(word === "LIMIT" && t[item.after + 1]?.[0] === "num"))))
+            (ALIAS_WORDS.has(word) && !rowLimit(rw, item.after) && !(word === "LIMIT" && t[item.after + 1]?.[0] === "num"))))
           item.alias = item.after;
         if (item.after !== null || item.open !== null) from.push(item);
       }

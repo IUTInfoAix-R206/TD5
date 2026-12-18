@@ -2218,6 +2218,9 @@ export class Session {
     const items = this.selectItems(q);
     const named = elements.filter((_, i) => kinds[i] !== "constraint");
     if (named.length && named.length !== r.cols.length) fail("ORA-01730: invalid number of column names specified");
+    // Doublon dans une table dérivée : Oracle répond autre chose (ORA-00918), type non simulé ci-dessous.
+    const derived = q.selectAt(q.k)?.from.some((rel) => rel.open !== null && p.isWord(rel.open + 1, "SELECT", "WITH"));
+    if (!items && !named.length && !derived && new Set(r.cols).size < r.cols.length) fail("ORA-00957: duplicate column name");
     const cols = [];
     const constraints = [];
     const notNull = [];
@@ -2282,8 +2285,8 @@ export class Session {
   // colonne d'une table ou d'une vue du FROM ; côté complété : la table est du côté que complète
   // une jointure externe (ses NOT NULL ne passent pas, relevé sous Oracle). null (non simulé)
   // pour une requête composée (UNION…), un FROM avec une table dérivée, une table hors de la
-  // session (dictionnaire) ou une jointure USING ou NATURAL (le type d'une colonne de jointure
-  // vient sous Oracle de la table de droite).
+  // session (dictionnaire) ou une jointure USING ou NATURAL que joinStarColumns ne lit pas ;
+  // sources.joined : colonnes de * de cette jointure, dont les colonnes communes (joinedAt).
   selectItems(p) {
     const select = p.k;
     if (!p.isWord(select, "SELECT")) return null;
@@ -2296,9 +2299,14 @@ export class Session {
     if (p.isWord(first, "DISTINCT", "ALL", "UNIQUE")) first++;
     const region = query.region("FROM");
     if (!region) return null;
+    let joined = null;
     for (let m = region[0], depth = 0; m < region[1]; m++) {
       depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
-      if (depth === 0 && p.isWord(m, "USING", "NATURAL")) return null;
+      if (depth === 0 && p.isWord(m, "USING", "NATURAL")) {
+        joined = joinStarColumns(p.text(select, p.end), this.catalogColumns());
+        if (!joined) return null;
+        break;
+      }
     }
     const sources = [];   // [nom dans la requête, table, côté complété], dans l'ordre du FROM
     for (const rel of query.from) {
@@ -2320,6 +2328,7 @@ export class Session {
       const alias = rel.alias === null ? table.key : unquote(p.t[rel.alias][1]).toUpperCase();
       sources.push([alias, table, outer]);
     }
+    sources.joined = joined;
     const items = [];
     const expand = (list) => {
       for (const s of list) {
@@ -2328,7 +2337,12 @@ export class Session {
     };
     for (const [x, y] of p.splitTop(first, query.first)) {
       if (y - x === 1 && p.isOp(x, "*")) {
-        expand(sources);
+        if (!joined) { expand(sources); continue; }
+        for (const c of joined) {
+          const origin = this.joinedAt(c, sources);
+          if (!origin) return null;
+          items.push({ origin, column: origin[1], alias: null });
+        }
         continue;
       }
       if (y - x === 3 && p.isOp(x + 1, ".") && p.isOp(x + 2, "*")) {
@@ -2363,11 +2377,31 @@ export class Session {
       x += 2;
     }
     if (y - x !== 1 || !["id", "qid"].includes(p.t[x][0])) return null;
+    const merged = qualifier === null && sources.joined?.find((c) => c.merged && c.name.toUpperCase() === unquote(p.t[x][1]).toUpperCase());
+    if (merged) return this.joinedAt(merged, sources);
     for (const [alias, table, outer] of sources) {
       const col = find(table.cols, unquote(p.t[x][1]));
       if (col && (qualifier === null || qualifier === alias)) return [table, col, outer];
     }
     return null;
+  }
+
+  // [table, colonne, côté complété] d'une colonne de joinStarColumns, null si sa relation manque.
+  // Fusionnée par FULL JOIN, elle est calculée : un nombre perd sa précision, un texte est un
+  // VARCHAR2 de la plus grande taille, sauf deux CHAR de même taille ; jamais NOT NULL.
+  joinedAt({ name, source, full }, sources) {
+    const at = (relation) => {
+      const found = sources.find(([alias]) => alias === relation.toUpperCase());
+      const col = found && find(found[1].cols, name);
+      return col ? [found[1], col, found[2]] : null;
+    };
+    const origin = at(source);
+    if (!origin || !full) return origin;
+    const left = at(full)?.[1], [table, col] = origin;
+    if (!left) return null;
+    if (col.type === "NUMBER") return [table, { ...col, precision: null, scale: null }, true];
+    if (col.size === null || (col.type === left.type && col.size === left.size)) return [table, col, true];
+    return [table, { ...col, type: "VARCHAR2", size: Math.max(col.size, left.size ?? 0) }, true];
   }
 
   // Type que donne Oracle 23ai à une colonne de CREATE TABLE … AS (relevé sous Oracle) : une
