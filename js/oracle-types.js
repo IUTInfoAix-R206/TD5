@@ -501,6 +501,8 @@ export function rewriteBlankPadded(sql, chars = null) {
     if (!reading) return null;
     let k = a + 1;
     if (r.isWord(k, "WITH")) {
+      const quantified = quantifiedBound(k, b);
+      if (quantified) return quantified;
       if (!t[k + 1]?.[1].startsWith("[ora-01427")) return null;
       while (k < b && !(r.isWord(k, "AS") && r.isOp(k + 1, "("))) k++;
       return k < b ? selected(k + 1, r.matchParen(k + 1, t.length) + 1) : null;
@@ -519,6 +521,28 @@ export function rewriteBlankPadded(sql, chars = null) {
       if (!r.isWord(sel.end, "UNION", "INTERSECT", "EXCEPT", "MINUS")) return null;
       k = sel.end + (r.isWord(sel.end + 1, "ALL") ? 2 : 1);
     }
+  };
+  // Borne d'une comparaison quantifiée (sql-quantifiers.js) : WITH q_(q_1, …) AS (S) SELECT MAX(q_j)
+  // FROM q_, qui commence en k (WITH) et finit en b - 1 : la colonne j de S, CHAR ou non ; sinon null.
+  const quantifiedBound = (k, b) => {
+    const name = t[k + 1]?.[0] === "id" ? t[k + 1][1].toUpperCase() : null;
+    if (!name || !/^Q_(\d+X)?$/.test(name) || !r.isOp(k + 2, "(")) return null;
+    const close = r.matchParen(k + 2, t.length);
+    const cols = [];
+    for (let m = k + 3; m < close; m += 2) {
+      if (t[m][0] !== "id" || !(m + 1 === close || r.isOp(m + 1, ","))) return null;
+      cols.push(t[m][1].toUpperCase());
+    }
+    if (close == null || !r.isWord(close + 1, "AS") || !r.isOp(close + 2, "(")) return null;
+    const end = r.matchParen(close + 2, t.length);
+    if (end == null) return null;
+    const m = end + 1;
+    if (!r.isWord(m, "SELECT") || !r.isWord(m + 1, "MAX", "MIN") || !r.isOp(m + 2, "(") ||
+        !r.isOp(m + 4, ")") || !r.isWord(m + 5, "FROM") || t[m + 6]?.[1].toUpperCase() !== name ||
+        m + 7 !== b - 1) return null;
+    const j = cols.indexOf(t[m + 3][1].toUpperCase());
+    const inner = j < 0 ? null : selected(close + 2, end + 1);
+    return inner && inner.length === cols.length ? [inner[j]] : null;
   };
   // Opérande qui finit en k (inclus) / commence en k : [début, fin[ ou null.
   const ending = (k) => {
