@@ -109,6 +109,12 @@ class SessionError extends Error {
 }
 const fail = (message, interrupted = false) => { throw new SessionError(message, interrupted); };
 // Doublon de clé primaire ou UNIQUE (ORA-00001).
+// UPDATE ou DELETE à travers une vue DISTINCT dont le WHERE ne nomme pas toute la clé primaire.
+const distinctKeys = (names) => "ORA-01732: data manipulation operation not legal on this view - Oracle 23ai ne " +
+  `modifie (UPDATE, DELETE) une vue DISTINCT que si le WHERE nomme toute sa clé primaire (${names.join(", ")}) : ` +
+  "ajoutez-la au WHERE, ou modifiez la table elle-même.";
+const distinctNested = "ORA-01732: data manipulation operation not legal on this view - Oracle 23ai ne modifie " +
+  "(UPDATE, DELETE) jamais une vue DISTINCT qui lit une vue ou une jointure : modifiez la table elle-même.";
 const unique = (e) => e instanceof SessionError && !e.interrupted && e.message.startsWith("ORA-00001");
 
 function matchAt(re, text, pos) {
@@ -1234,6 +1240,15 @@ export class Session {
     const sorted = selecting && shape?.clauses.ORDER !== undefined && !view.locked;
     const noSelect = "ORA-01732: data manipulation operation not legal on this view - Oracle refuse INSERT … SELECT à travers une vue " +
       "ORDER BY (INSERT … VALUES y est permis) : insérez dans la table elle-même.";
+    if (view.base && verb !== "INSERT") {
+      // Vue DISTINCT d'une table : UPDATE et DELETE si leur WHERE nomme toute sa clé primaire.
+      const names = this.distinctKeys(view);
+      if (names && !this.keysNamed(p, k + 1, new Set([view.key, unquote(alias).toUpperCase()]), names)) {
+        where = t.findIndex((_, m) => m > k && p.isWord(m, "WHERE"));
+        if (where < 0) where = t.length;
+        return refuse(distinctKeys(names));
+      }
+    }
     if (view.base) {
       if (sorted) return refuse(noSelect);
       // Les déclencheurs retrouvent la ligne par ses valeurs : sans la clé primaire dans la vue, une
@@ -1309,8 +1324,13 @@ export class Session {
         : "ORA-01732: data manipulation operation not legal on this view - une vue avec un agrégat, une fonction " +
           "analytique, FETCH FIRST ou CONNECT BY ne se modifie pas : modifiez la table elle-même.");
     }
-    if (!join || join.origins.length !== view.cols.length || (join.distinct && verb !== "INSERT")) {
+    if (!join || join.origins.length !== view.cols.length) {
       return refuse(`${NOT_SIMULATED}LMD à travers cette vue, qu'Oracle peut accepter : modifiez la table qu'elle lit.`);
+    }
+    if (join.distinct && verb !== "INSERT") {
+      if (!join.distinctKeys.length) return refuse(distinctNested);
+      const names = join.distinctKeys.map((i) => view.cols[i].key);
+      if (!this.keysNamed(p, k + 1, new Set([view.key, unquote(alias).toUpperCase()]), names)) return refuse(distinctKeys(names));
     }
     if (view.readOnly) for (const leaf of join.tables) leaf.readOnly = true;
     const refusal = () => {
@@ -1407,6 +1427,58 @@ export class Session {
     });
     this.revalidate(statement);
     return null;
+  }
+
+  // Colonnes de la vue (simple, DISTINCT) qui reprennent la clé primaire de sa table ; null si la
+  // vue n'est pas DISTINCT.
+  distinctKeys(view) {
+    const p = new Parser(bareQuery(view.text));
+    if (!p.isWord(0, "SELECT") || !p.isWord(1, "DISTINCT", "UNIQUE")) return null;
+    const pk = find(this.tables, view.baseTable)?.cons.find((c) => c.type === "P");
+    if (!pk) return null;
+    const base = view.base.map((c) => (c.key ?? c).toUpperCase());
+    return pk.cols.map((key) => view.cols[base.indexOf(key)]?.key).filter(Boolean);
+  }
+
+  // Le WHERE de l'instruction (cherché à partir de from) nomme-t-il toutes ces colonnes (names) de
+  // la vue : sans préfixe hors sous-requête, ou préfixées par la vue ou son alias (labels) ?
+  keysNamed(p, from, labels, names) {
+    let where = -1;
+    for (let m = from, depth = 0; m < p.t.length && where < 0; m++) {
+      depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
+      if (depth === 0 && p.isWord(m, "WHERE")) where = m;
+    }
+    if (where < 0) return false;
+    const found = new Set();
+    // Pour chaque parenthèse ouverte : sous-requête ? et noms qu'elle déclare (relation ou alias
+    // écrits sans préfixe ni point), qui masquent ceux de l'instruction.
+    const inner = [];
+    const declared = (m) => {
+      const names = new Set();
+      for (let j = m + 1, depth = 0; j < p.t.length && depth >= 0; j++) {
+        depth += (p.isOp(j, "(") ? 1 : 0) - (p.isOp(j, ")") ? 1 : 0);
+        if (["id", "qid"].includes(p.t[j][0]) && !p.isOp(j + 1, ".") && !p.isOp(j - 1, ".")) {
+          names.add(unquote(p.t[j][1]).toUpperCase());
+        }
+      }
+      return names;
+    };
+    for (let m = where + 1; m < p.t.length; m++) {
+      if (p.isOp(m, "(")) {
+        const query = p.isWord(m + 1, "SELECT", "WITH");
+        inner.push({ query, names: query ? declared(m) : new Set() });
+        continue;
+      }
+      if (p.isOp(m, ")")) { inner.pop(); continue; }
+      if (!["id", "qid"].includes(p.t[m][0])) continue;
+      const name = unquote(p.t[m][1]).toUpperCase();
+      if (!names.includes(name) || p.isOp(m + 1, ".") || p.isOp(m + 1, "(")) continue;
+      if (m >= 2 && p.isOp(m - 1, ".")) {
+        const label = unquote(p.t[m - 2][1]).toUpperCase();
+        if (labels.has(label) && !inner.some((o) => o.names.has(label))) found.add(name);
+      } else if (!inner.some((o) => o.query)) found.add(name);
+    }
+    return names.every((name) => found.has(name));
   }
 
   // Vues WITH CHECK OPTION traversées par un LMD (checks : { view, rows, width, size }, rows rendant size
@@ -2445,6 +2517,7 @@ export class Session {
         fail(`${NOT_SIMULATED}CREATE TABLE … AS SELECT : type de la colonne ${key} (déclarez la table, ` +
           "puis faites INSERT INTO … SELECT)");
       }
+      if (spec.size === 0) fail("ORA-01723: zero-length columns are not allowed");
       const { notNull: required, ...type } = spec;
       const col = { key, name: colName, ...(spelling ? { spelling } : {}), default: null, ...type };
       cols.push(col);
@@ -2671,6 +2744,51 @@ export class Session {
         if (p.isWord(x, "SYSDATE", "CURRENT_DATE")) return DATE;
         return null;
       }
+      // Sous-requête scalaire : le type de sa colonne.
+      if (p.isWord(x, "SELECT")) {
+        const sub = p.sub(x, y);
+        const inner = this.selectItems(sub);
+        if (!inner || inner.length !== 1) return null;
+        const t = this.columnType(sub, inner[0], inner.sources);
+        return t ? plain(t) : null;
+      }
+      // Valeur d'un CASE ou d'un DECODE : texte de la plus grande taille ; CASE : CHAR si toutes
+      // sont des CHAR de même taille (littéraux compris) ; nombres d'un même type : ce type, NUMBER
+      // de précisions différentes : NUMBER ; NULL ignoré (relevé sous Oracle 23ai).
+      const results = (ranges, chars) => {
+        const types = ranges.filter(([u, v]) => !(v - u === 1 && p.isWord(u, "NULL"))).map(([u, v]) => infer(u, v));
+        if (!types.length || types.some((t) => !t)) return null;
+        if (types.every((t) => family(t) === "number")) {
+          const same = (t) => t.type === types[0].type && (t.precision ?? null) === (types[0].precision ?? null) &&
+            (t.scale ?? null) === (types[0].scale ?? null);
+          if (types.every(same)) return plain(types[0]);
+          // Mélange : préséance d'Oracle (BINARY_DOUBLE, puis BINARY_FLOAT, puis NUMBER).
+          const top = ["BINARY_DOUBLE", "BINARY_FLOAT"].map((type) => types.find((t) => t.type === type)).find(Boolean);
+          if (top) return plain(top);
+          return types.every((t) => t.type === "NUMBER") ? NUMBER : null;
+        }
+        if (types.every((t) => family(t) === "date" && t.type === "DATE")) return DATE;
+        if (!types.every(isText)) return null;
+        const size = Math.max(...types.map((t) => t.size));
+        const fixed = chars && types.every((t) => t.type === "CHAR" && t.size === size);
+        return { type: fixed ? "CHAR" : "VARCHAR2", size, precision: null, scale: null };
+      };
+      if (p.isWord(x, "CASE") && p.isWord(y - 1, "END")) {
+        const ranges = [];
+        let from = null;
+        for (let m = x + 1, depth = 0, cases = 0; m < y; m++) {
+          depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
+          if (depth) continue;
+          if (p.isWord(m, "CASE")) { cases++; continue; }
+          if (p.isWord(m, "END") && cases) { cases--; continue; }
+          if (cases) continue;
+          if (p.isWord(m, "WHEN", "ELSE", "END")) {
+            if (from !== null) ranges.push([from, m]);
+            from = p.isWord(m, "ELSE") ? m + 1 : null;
+          } else if (p.isWord(m, "THEN")) from = m + 1;
+        }
+        return results(ranges, true);
+      }
       if (kind !== "id" || !p.isOp(x + 1, "(") || p.matchParen(x + 1, y) !== y - 1) return null;
       const fn = text.toUpperCase();
       const args = p.splitTop(x + 2, y - 1);
@@ -2708,7 +2826,42 @@ export class Session {
         const t = infer(u, v);
         // UPPER et LOWER d'un nombre ou d'une date : texte de taille calculée par Oracle.
         if (fn === "UPPER" || fn === "LOWER") return t && family(t) === "text" ? plain(t) : null;
+        // MAX et MIN d'un NUMBER ou d'un FLOAT : NUMBER sans précision ni échelle ; d'un BINARY_FLOAT
+        // ou d'un BINARY_DOUBLE : ce type (relevé sous Oracle 23ai).
+        if (t && ["NUMBER", "FLOAT"].includes(t.type)) return NUMBER;
         return t ? plain(t) : null;
+      }
+      // Relevés sous Oracle 23ai (AL32UTF8 : jusqu'à 4 octets par caractère).
+      const integer = ([u, v]) => (v - u === 1 && p.t[u][0] === "num" && /^\d+$/.test(p.t[u][1]) ? Number(p.t[u][1]) : null);
+      const text1 = () => { const t = infer(...args[0]); return isText(t) ? t : null; };
+      // Taille calculée : au plus 4000 octets (relevé sous Oracle 23ai ; 0 : refusé par CREATE
+      // TABLE … AS SELECT, admis dans une vue).
+      const varchar = (size) => ({ type: "VARCHAR2", size: Math.min(size, 4000), precision: null, scale: null });
+      if (fn === "INITCAP" && args.length === 1) { const t = text1(); return t ? plain(t) : null; }
+      if (["TRIM", "LTRIM", "RTRIM"].includes(fn) && args.length === 1) {
+        const t = text1();
+        return t ? varchar(t.size) : null;
+      }
+      if (fn === "SUBSTR" && (args.length === 2 || args.length === 3)) {
+        const t = text1(), from = integer(args[1]), length = args.length === 3 ? integer(args[2]) : Infinity;
+        if (!t || !from || length === null || from > t.size) return null;
+        return varchar(4 * Math.min(length, t.size - from + 1));
+      }
+      if ((fn === "RPAD" || fn === "LPAD") && (args.length === 2 || args.length === 3)) {
+        const width = integer(args[1]);
+        return text1() && width ? varchar(4 * width) : null;
+      }
+      if (fn === "REPLACE" && args.length === 2) { const t = text1(); return t ? varchar(t.size) : null; }
+      if (fn === "TO_CHAR" && args.length === 1) return family(infer(...args[0]) ?? {}) === "number" ? varchar(40) : null;
+      if (fn === "CONCAT" && args.length === 2) {
+        const types = args.map(([u, v]) => infer(u, v));
+        if (!types.every(isText)) return null;
+        const size = Math.min(types[0].size + types[1].size, 4000);
+        return { type: types.every((t) => t.type === "CHAR") ? "CHAR" : "VARCHAR2", size, precision: null, scale: null };
+      }
+      if (fn === "DECODE" && args.length >= 3) {
+        const ranges = args.slice(1).filter((_, i, all) => i % 2 === 1 || i === all.length - 1);
+        return results(ranges, false);
       }
       return null;
     };
@@ -2987,15 +3140,29 @@ export class Session {
       : this.selectOrigins(p.sub(a, b), names.length, joinStarColumns(p.text(a, b), this.catalogColumns()));
     const outer = this.outerTables(p.text(a, b));
     const dates = dateItems(query, schema);
+    // Expression : type déduit comme pour CREATE TABLE … AS SELECT (columnType), sans NOT NULL.
+    const q = p.sub(a, b);
+    const items = this.selectItems(q);
+    const computed = (i) => {
+      if (!items?.[i]) return null;
+      try {
+        const spec = this.columnType(q, items[i], items.sources);
+        return spec ? { ...spec, notNull: false } : null;
+      } catch (e) {
+        if (e instanceof SessionError && !e.interrupted) return null;
+        throw e;
+      }
+    };
     const cols = names.map((colName, i) => {
       const value = rows.length ? rows[0][i] : null;
       const origin = bases ? [simple.table, bases[i]] : origins[i];
-      let col;
+      let col, spec;
       // Opération ensembliste ou requête hiérarchique : Oracle déclare ses colonnes nullables.
       // Côté complété de NULL d'une jointure externe : colonne nullable.
       const padded = joined?.origins[i] ? joined.nullable.has(joined.origins[i][0]) : outer.has(origin?.[0].key);
       if (types[i]) col = { ...types[i].col, notNull: types[i].notNull && !setOp };
       else if (origin) col = { ...origin[1], notNull: !setOp && !padded && !origin[2] && this.notNull(origin[0], origin[1].key) };
+      else if (!setOp && (spec = computed(i))) col = spec;
       // Expression qui rend une date (MAX(d), TRUNC(d), d + 1…) : DATE, comme Oracle.
       else if (dates?.length === names.length && dates[i]) col = { type: "DATE", size: null, precision: null, scale: null };
       // Sans colonne d'origine : type déduit de la 1re ligne (deduced : ignoré par oracleTypes).
@@ -3215,11 +3382,19 @@ export class Session {
       }
       add(ref(a, b), p.text(a, b));
     }
+    let distinctKeys = null;
     if (distinct) {
-      // DISTINCT sur une vue qui garde la clé primaire : INSERT accepté ; UPDATE et DELETE, selon
-      // l'instruction (« non simulé »), comme une vue qui la lit.
+      // DISTINCT qui garde la clé primaire de sa table : INSERT accepté. UPDATE et DELETE : sur la
+      // table, une sous-requête ou un WITH, si leur WHERE nomme toute la clé (distinctKeys : rangs
+      // de ses colonnes) ; sur une vue nommée ou une jointure, jamais (distinctKeys vide). Relevé
+      // sous Oracle 23ai.
+      const [item] = sel.from;
+      const written = item.table !== null && (item.open === null || item.open === undefined) ? unquote(p.t[item.table][1]) : null;
+      const named = written !== null && !ctes.has(written.toUpperCase()) && find(this.views, written);
       const pk = tables.length === 1 && tables[0].table?.cons.find((c) => c.type === "P");
-      if (!pk || !pk.cols.every((k) => origins.some((o) => o?.[1]?.key === k))) closed = true;
+      const at = pk ? pk.cols.map((k) => origins.findIndex((o) => o?.[1]?.key === k)) : null;
+      if (!at || at.includes(-1)) closed = true;
+      else distinctKeys = !named && relations.length === 1 ? at : [];
     }
     if (closed) return { closed, offset, types: union ? this.unionTypes(p, main, keys, ctes) ?? types : types };
     const preserved = this.preservedBy(tables, edges, nullable, apart);
@@ -3249,7 +3424,7 @@ export class Session {
     const rows = `${p.text(0, main)} SELECT ${[...items, ...relations.flatMap((o) => o.rowids)].join(", ")} ${from}`;
     return { tables, preserved: sealed ? only.preserved : preserved, selecting: sealed ? only.preserved : selecting, nullable, full: sides, apart, edges, origins, types,
       grouped, sealed, groupKeys, ordered: sel.clauses.ORDER !== undefined,
-      distinct, flat: main === 0 && !distinct && relations.every((o) => o.plain || (o.leaves.length === 1 && o.leaves[0].table)), rows };
+      distinct, distinctKeys, flat: main === 0 && !distinct && relations.every((o) => o.plain || (o.leaves.length === 1 && o.leaves[0].table)), rows };
   }
 
   // Types des colonnes d'une opération ensembliste, relevés sous Oracle : un nombre ne garde que la
