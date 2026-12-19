@@ -495,11 +495,36 @@ export function rewriteOracleSyntax(sql) {
   return new Rewriter(sql).run();
 }
 
-// views : noms des vues de la base, en majuscules (Set), pour CONNECT BY sur une vue.
+// Étapes de la traduction, dans l'ordre : chacune reçoit le texte rendu par la précédente et le
+// laisse tel quel s'il n'y a rien à récrire.
+// views : noms des vues de la base (Set, en majuscules), pour CONNECT BY : une vue n'a pas de rowid ; null si inconnus.
+const steps = (views) => [
+  joinOperators,              // ^=, « > = »… → opérateurs que SQLite lit
+  // Écritures qu'Oracle admet et que SQLite ne lit pas
+  rewriteDoubledParens,       // ((SELECT …)) → (SELECT …)
+  rewriteNullTreatment,       // IGNORE NULLS, FROM FIRST : avant les clauses, FROM FIRST n'en est pas une
+  quoteAliasWords,            // alias LIMIT, FIRST… → [LIMIT]
+  rewriteNestedJoins,         // a JOIN b JOIN c ON x ON y → a JOIN (b JOIN c ON x) ON y
+  rewriteCommaJoins,
+  rewriteClauseOrder,         // HAVING avant GROUP BY…
+  // Regroupements, récursion, fenêtres
+  unwrapGroupBy,              // GROUP BY (a, b) → GROUP BY a, b
+  rewriteGrouping,            // ROLLUP, CUBE, GROUPING SETS
+  rewriteRecursive,
+  rewriteAnalytic,
+  rewriteDropPrefixed,        // DROP … IF EXISTS S.T → sans effet
+  // Sous-requêtes
+  rewriteQueryMembers,        // (SELECT …) UNION (SELECT …) : avant les quantificateurs et la hiérarchie
+  rewriteScalarSubqueries,    // garde d'ORA-01427
+  rewriteQuantifiers,         // ALL, ANY, SOME
+  (sql) => rewriteHierarchical(sql, views),   // CONNECT BY → WITH RECURSIVE
+  rewriteNestedAggregates,    // MAX(COUNT(*))
+  // Expressions : opérateurs, fonctions, dates, '' → NULL, ORDER BY, FETCH
+  rewriteOracleSyntax,
+];
+
 export function translateOracle(sql, { views = null } = {}) {
-  sql = joinOperators(sql);
-  return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(rewriteNullTreatment(rewriteDoubledParens(sql)))))))))))))), views)));
+  return steps(views).reduce((text, step) => step(text), sql);
 }
 
 // Alias de colonne ou de table et noms de WITH qu'Oracle admet mais qui sont des mots-clés de

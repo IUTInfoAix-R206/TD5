@@ -1392,13 +1392,9 @@ export class Checker extends SqlReader {
     return null;
   }
 
-  runChecks() {
-    const foreign = checkSyntax(this) ?? this.foreignOperators() ?? checkWithPlace(this) ?? checkClauses(this) ?? checkRecursive(this);
-    if (foreign) return foreign;
-    const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames();
-    if (prefixed) return prefixed;
-    // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
-    // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).
+  // Identifiants entre guillemets avec des minuscules, inconnus là où ils sont employés.
+  // Comme Oracle, les relations d'abord (ORA-00942), puis les colonnes (ORA-00904).
+  unknownQuotedNames() {
     let names = null;
     const unknown = [];
     for (let m = 0; m < this.t.length; m++) {
@@ -1425,33 +1421,56 @@ export class Checker extends SqlReader {
       return `ORA-00904: ${this.t[unknown[0]].text}: invalid identifier - entre guillemets doubles, un identifiant ` +
         "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
-    const caseOnly = this.caseOnlyNames();
-    if (caseOnly) return caseOnly;
-    const call = this.functionCalls() ?? checkWindows(this);
-    if (call) return call;
-    const values = this.valuesColumn();
-    if (values) return values;
-    const hierarchy = this.hierarchyClauses();
-    if (hierarchy) return hierarchy;
-    const joined = checkJoins(this, this.schema ? this.schema() : null);
-    if (joined) return joined;
-    const typed = checkTypes(this, this.schema ? this.schema() : null);
-    if (typed) return typed;
-    const named = checkNames(this, this.schema ? this.schema() : null);
-    if (named) return named;
-    if (this.schema) {
-      const err = this.aliasMisuse(this.schema());
-      if (err) return err;
-    }
+    return null;
+  }
+
+  // Blocs SELECT, l'un après l'autre (checkBlock).
+  blocks() {
     for (let m = 0; m < this.t.length; m++) {
-      if (this.isWord(m, "SELECT")) {
-        const err = this.checkBlock(m);
-        if (err) return err;
-      }
+      const error = this.isWord(m, "SELECT") ? this.checkBlock(m) : null;
+      if (error) return error;
+    }
+    return null;
+  }
+
+  // Schéma { table: [colonnes] }, null s'il n'est pas connu.
+  declared() {
+    return this.schema ? this.schema() : null;
+  }
+
+  // Message du premier contrôle qui refuse, ou null.
+  runChecks() {
+    for (const check of CHECKS) {
+      const error = check(this);
+      if (error) return error;
     }
     return null;
   }
 }
+
+// Contrôles, dans l'ordre où Oracle refuse : une requête qui a deux fautes montre la même erreur
+// que lui. D'abord ce qui se lit sans connaître les tables, puis les noms, les types et les blocs.
+const CHECKS = [
+  checkSyntax,
+  (c) => c.foreignOperators(),       // % et == d'autres langages
+  checkWithPlace,
+  checkClauses,
+  checkRecursive,
+  (c) => c.schemaPrefix(),
+  (c) => c.trimForms(),
+  (c) => c.reservedNames(),
+  (c) => c.unknownQuotedNames(),
+  (c) => c.caseOnlyNames(),
+  (c) => c.functionCalls(),
+  checkWindows,
+  (c) => c.valuesColumn(),
+  (c) => c.hierarchyClauses(),
+  (c) => checkJoins(c, c.declared()),
+  (c) => checkTypes(c, c.declared()),
+  (c) => checkNames(c, c.declared()),
+  (c) => (c.schema ? c.aliasMisuse(c.schema()) : null),
+  (c) => c.blocks(),
+];
 
 // Erreur d'Oracle pour un objet préfixé d'un schéma inexistant (schema, name : texte des
 // jetons, entre guillemets ou non) ; created : l'objet est celui que crée l'instruction
