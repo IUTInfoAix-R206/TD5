@@ -11,3 +11,7 @@ export class SessionError extends Error {
 }
 export const fail = (message, interrupted = false) => { throw new SessionError(message, interrupted); };
 export const unique = (e) => e instanceof SessionError && !e.interrupted && e.message.startsWith("ORA-00001");
+
+// Erreurs levées en lisant une ligne, jamais à l'analyse : conversions, division par zéro, sous-requête
+// de plusieurs lignes, texte lu comme un booléen.
+export const ROW_ERROR = /\bORA-(?:01722|01427|01476|01426|018[3-6]\d|61800)\b/;

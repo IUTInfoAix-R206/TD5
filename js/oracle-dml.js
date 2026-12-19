@@ -1,7 +1,7 @@
 // oracle-dml.js - forme des instructions LMD (INSERT, UPDATE, DELETE) lue comme Oracle, pour
-// la session (oracle-session.js, Session.dml). Lecture seule, sans base : rend soit l'erreur
+// la session (oracle-session.js, DmlRunner.dml). Lecture seule, sans base : rend soit l'erreur
 // d'Oracle (code et texte d'Oracle 23ai, puis explication), soit le texte à exécuter, soit le
-// plan d'un INSERT ALL ou INSERT FIRST, que la session exécute (Session.multiInsert).
+// plan d'un INSERT ALL ou INSERT FIRST, que la session exécute (DmlRunner.multiInsert).
 //
 //   - UPDATE t [alias] SET … : nom de table (ORA-00903), SET (ORA-00971 : ni AS devant
 //     l'alias ni jointure), liste SET (ORA-00921, ORA-03050, ORA-03083) ;

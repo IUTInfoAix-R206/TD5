@@ -63,3 +63,4 @@ export function literal(value) {
 }
 
 export const raise = (message) => `SELECT RAISE(ABORT, ${literal(message)})`;
+export const clone = (value) => JSON.parse(JSON.stringify(value));
