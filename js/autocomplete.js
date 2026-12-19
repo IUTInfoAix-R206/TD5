@@ -235,9 +235,12 @@ function prevToken(textBeforeWord) {
 }
 
 // Relations et attributs proposés en MAJUSCULES (SQLite et le compilateur d'algèbre
-// sont insensibles à la casse) ; les mots-clés/opérateurs sont déjà en majuscules.
-const upTables = (schema) => (schema.tables || []).map((x) => ({ label: x.toUpperCase(), kind: "table" }));
-const upCols = (list) => (list || []).map((x) => ({ label: x.toUpperCase(), kind: "col" }));
+// sont insensibles à la casse) ; les mots-clés/opérateurs sont déjà en majuscules. Un nom créé
+// entre guillemets (schema.quoted, bacs à sable : "d e", "MiXeD") est proposé tel quel, entre
+// guillemets : Oracle n'en trouverait pas l'écriture en majuscules.
+const written = (schema, x) => ((schema.quoted || []).includes(x) ? `"${x}"` : x.toUpperCase());
+const upTables = (schema) => (schema.tables || []).map((x) => ({ label: written(schema, x), kind: "table" }));
+const upCols = (list, schema = {}) => (list || []).map((x) => ({ label: written(schema, x), kind: "col" }));
 
 function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
   const src = fullText || textBefore; // le FROM peut être APRÈS le curseur (liste du SELECT)
@@ -246,7 +249,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
   if (qualifier) {
     const table = resolveTable(qualifier, scope, schema);
     const list = table && schema.columns[table] ? schema.columns[table] : (schema.allColumns || []);
-    return upCols(list);
+    return upCols(list, schema);
   }
   const beforeCur = textBefore.slice(0, start);
   // Contexte de clause déterminé au niveau ENGLOBANT (sous-requêtes sœurs retirées), sinon
@@ -277,7 +280,7 @@ function sqlCandidates(textBefore, start, qualifier, schema, fullText) {
     if (SQL_TABLE_EXPECTING.includes(pt) || pt === "(") return [...upTables(schema), ...subquery];
     return SQL_AFTER_TABLE.map((x) => ({ label: x, kind: "kw" }));
   }
-  const scopedCols = () => upCols(inScopeColumns(scope, schema) || schema.allColumns);
+  const scopedCols = () => upCols(inScopeColumns(scope, schema) || schema.allColumns, schema);
   // UPDATE … SET col = …, col = … : à gauche du « = », une colonne seulement.
   if (ctx === "SET" && (pt === "SET" || pt === ",")) return scopedCols();
 
@@ -669,14 +672,17 @@ export function suggest(mode, textBefore, schema, force = false, fullText = null
     }
   }
   const wm = TRAILING_WORD.exec(textBefore);
-  const word = wm ? wm[0] : "";
-  const start = textBefore.length - word.length;
+  let word = wm ? wm[0] : "";
+  let start = textBefore.length - word.length;
+  // « "d » : nom entre guillemets commencé, guillemet compris dans le mot remplacé.
+  const opened = start > 0 && textBefore[start - 1] === '"' && (textBefore.slice(0, start - 1).replace(/'[^']*'/g, "").match(/"/g) || []).length % 2 === 0;
   let qualifier = null;
   if (start >= 1 && textBefore[start - 1] === ".") {
     const qm = TRAILING_WORD.exec(textBefore.slice(0, start - 1));
     if (qm) qualifier = qm[0];
   }
   if (!force && !qualifier && word.length < 1) return { start, word, items: [] };
+  if (opened) { start--; word = `"${word}`; }
   const raw = mode === "algebra"
     ? algebraCandidates(textBefore, start, schema)
     : sqlCandidates(textBefore, start, qualifier, schema, fullText);
@@ -685,7 +691,7 @@ export function suggest(mode, textBefore, schema, force = false, fullText = null
   const items = [];
   for (const it of raw) {
     const low = fold(it.label);
-    if (!low.startsWith(w)) continue;
+    if (!low.startsWith(w) && !(low.startsWith('"') && low.slice(1).startsWith(w))) continue;
     if (low === w && !qualifier) continue; // mot déjà tapé en entier : rien à proposer
     if (seen.has(low)) continue;
     seen.add(low);
