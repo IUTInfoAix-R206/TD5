@@ -11,10 +11,14 @@
 //     être l'alias, ou sans alias le nom de la table (ORA-00904 "X"."COL" sinon) ; il est
 //     retiré, SQLite ne l'admettant pas ;
 //   - INSERT ALL | FIRST : clauses WHEN … THEN, INTO, VALUES, ELSE et requête source
-//     (ORA-00903, 00925, 00928, 02000).
+//     (ORA-00903, 00925, 00928, 02000) ;
+//   - colonnes virtuelles (virtualOf) : une valeur autre que DEFAULT dans VALUES, ou une colonne
+//     d'un INSERT … SELECT, ORA-54013 ; une affectation dans SET, ORA-54017 (relevé sous Oracle 23ai).
 // Le reste (colonnes, types, contraintes…) relève du chemin commun (runOracle) et de SQLite.
 //
-//   readDml(statement, columnsOf) → { error, table? } | { sql } | { multi: { first, branches, source } }
+//   readDml(statement, columnsOf, virtualOf) → { error, table? } | { sql } | { multi: { first, branches, source } }
+//     virtualOf(nom) : { columns : colonnes de la table ou de la vue, dans l'ordre, virtual : Set des
+//     colonnes virtuelles } si elle en a, sinon null.
 //     table : table modifiée quand l'erreur porte sur une colonne (Oracle cherche la table d'abord).
 //     branches : [{ when: texte de la condition | null (sans condition) | "ELSE",
 //                   intos: [{ table, columns: texte | null, values: texte | null }] }]
@@ -25,9 +29,11 @@ import { RESERVED } from "./oracle-functions.js";
 const fail = (error, table = null) => { throw { error, table }; };
 
 class DmlReader extends Rewriter {
-  constructor(sql, columnsOf) {
+  constructor(sql, columnsOf, virtualOf) {
     super(sql);
     this.columnsOf = columnsOf;
+    this.virtualOf = virtualOf;
+    this.assigned = [];                          // colonnes nommées (SET, liste de l'INSERT)
     const semi = this.t.findIndex((x, i) => this.isOp(i, ";"));
     this.n = semi < 0 ? this.t.length : semi;   // la session envoie une instruction, sans « ; »
     this.cuts = [];                              // [début, fin, remplacement ?) du texte
@@ -85,7 +91,10 @@ class DmlReader extends Rewriter {
   // Colonne modifiée en k (q.col ou col) : vérifie le qualificatif, le note à retirer ; suivant.
   target(k, table, alias) {
     if (!this.isName(k)) return k;
-    if (!this.op(k + 1, ".") || !this.isName(k + 2)) return k + 1;
+    if (!this.op(k + 1, ".") || !this.isName(k + 2)) {
+      this.assigned.push(this.key(k));
+      return k + 1;
+    }
     if (this.op(k + 3, ".")) return k + 3;      // schema.table.colonne : laissé à SQLite
     const owner = alias ?? table;
     if (this.key(k) !== this.key(owner)) {
@@ -98,6 +107,7 @@ class DmlReader extends Rewriter {
             `par ${this.t[table][1]} ou ne la qualifiez pas.`), this.key(table));
     }
     this.cuts.push([this.t[k][2], this.t[k + 2][2]]);
+    this.assigned.push(this.key(k + 2));
     return k + 3;
   }
 
@@ -153,6 +163,11 @@ class DmlReader extends Rewriter {
       k++;
       first = false;
     }
+    const virtual = this.virtualOf(this.key(table))?.virtual;
+    if (virtual && this.assigned.some((c) => virtual.has(c))) {
+      fail("ORA-54017: UPDATE operation disallowed on virtual columns - une colonne virtuelle (AS (…)) est " +
+        "calculée à partir des autres colonnes : modifiez les colonnes qu'elle lit.", this.key(table));
+    }
     return { sql: this.edited() };
   }
 
@@ -175,8 +190,46 @@ class DmlReader extends Rewriter {
       list = k;
       k = this.targets(k, table, alias);
     }
+    this.virtualInsert(this.key(table), list, k);
     if (this.word(k, "VALUES") && this.op(k + 1, "(")) this.defaults(list, k + 1, this.key(table));
     return { sql: this.edited() };
+  }
+
+  // INSERT dans une table (ou une vue) qui a des colonnes virtuelles : ORA-54013 pour une valeur
+  // autre que DEFAULT dans VALUES, une colonne virtuelle nommée dans un INSERT … SELECT, ou, sans
+  // liste, un SELECT qui donne une valeur par colonne. Nombre de valeurs différent : l'erreur
+  // d'Oracle (ORA-00913, ORA-00947) reste à SQLite. list : indice de la liste de colonnes ou null ;
+  // k : début de VALUES ou de la requête.
+  virtualInsert(table, list, k, values = null) {
+    const info = this.virtualOf(table);
+    if (!info) return;
+    const refuse = () => fail("ORA-54013: INSERT operation disallowed on virtual columns - une colonne " +
+      "virtuelle (AS (…)) est calculée : ne la nommez pas, ou donnez-lui DEFAULT dans VALUES.", table);
+    const named = list === null ? info.columns
+      : this.splitTop(list + 1, this.close(list)).map(([a, b]) => this.key(this.op(a + 1, ".") ? a + 2 : a));
+    const isDefault = ([a, b]) => b === a + 1 && this.isWord(a, "DEFAULT");
+    if (values || (this.word(k, "VALUES") && this.op(k + 1, "("))) {
+      const parts = values ?? this.splitTop(k + 2, this.close(k + 1));
+      if (parts.length !== named.length) return;
+      if (parts.some((v, i) => info.virtual.has(named[i]) && !isDefault(v))) refuse();
+      return;
+    }
+    if (list !== null) {
+      if (named.some((c) => info.virtual.has(c))) refuse();
+      return;
+    }
+    // INSERT INTO t SELECT … : un élément par colonne de la table.
+    let a = k;
+    while (this.op(a, "(")) a++;
+    if (!this.word(a, "SELECT")) return;
+    let b = a + 1;
+    while (b < this.n && !this.word(b, "FROM")) b = this.op(b, "(") ? this.close(b) + 1 : b + 1;
+    const items = this.splitTop(a + 1, b);
+    if (items.some(([x, y]) => this.op(y - 1, "*"))) {
+      fail("non simulé : INSERT INTO … SELECT * dans une table qui a des colonnes virtuelles : nommez les " +
+        "colonnes de l'INSERT (INSERT INTO t (a, b) SELECT …).", table);
+    }
+    if (items.length === info.columns.length) refuse();
   }
 
   // VALUES (…, DEFAULT, …) : SQLite ne connaît pas DEFAULT ; la colonne et sa valeur sont
@@ -232,6 +285,21 @@ class DmlReader extends Rewriter {
           values = this.text(k + 2, end);
           k = end + 1;
         }
+        const info = this.virtualOf(this.key(table));
+        if (info) {
+          // Colonnes virtuelles : comme virtualInsert (une valeur autre que DEFAULT : ORA-54013).
+          const named = columns === null ? info.columns : columns.split(",")
+            .map((c) => c.trim().replace(/^.*\./, "")).map((c) => (c.startsWith('"') ? c.slice(1, -1) : c.toUpperCase()));
+          const r = values === null ? null : new Rewriter(values);
+          const given = r ? r.splitTop(0, r.t.length) : null;
+          const isDefault = (i) => given && given.length === named.length && given[i][1] === given[i][0] + 1 &&
+            r.isWord(given[i][0], "DEFAULT");
+          if ((columns !== null || given?.length === named.length) &&
+              named.some((c, i) => info.virtual.has(c) && !isDefault(i))) {
+            fail("ORA-54013: INSERT operation disallowed on virtual columns - une colonne virtuelle (AS (…)) " +
+              "est calculée : ne la nommez pas.", this.key(table));
+          }
+        }
         out.push({ table: this.text(table - (this.op(table - 1, ".") ? 2 : 0), table + 1), columns, values });
       }
       return out;
@@ -272,8 +340,8 @@ class DmlReader extends Rewriter {
 }
 
 // columnsOf(nom en majuscules) : colonnes d'une table, dans l'ordre, ou null.
-export function readDml(statement, columnsOf = () => null) {
-  const r = new DmlReader(statement, columnsOf);
+export function readDml(statement, columnsOf = () => null, virtualOf = () => null) {
+  const r = new DmlReader(statement, columnsOf, virtualOf);
   try {
     if (r.word(0, "UPDATE")) return r.update();
     if (r.word(0, "INSERT")) return r.insert();

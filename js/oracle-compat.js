@@ -158,7 +158,7 @@ export class Rewriter {
 
   // Utilitaires sur les jetons
   isOp(k, ...texts) {
-    return k < this.t.length && this.t[k][0] === "op" && texts.includes(this.t[k][1]);
+    return k >= 0 && k < this.t.length && this.t[k][0] === "op" && texts.includes(this.t[k][1]);
   }
 
   // TRIM( … ) est un appel de fonction, pas une table ou un CTE nommés trim (INSERT INTO trim(a),
@@ -183,7 +183,7 @@ export class Rewriter {
   }
 
   isWord(k, ...words) {
-    return k < this.t.length && this.t[k][0] === "id" && words.includes(this.t[k][1].toUpperCase());
+    return k >= 0 && k < this.t.length && this.t[k][0] === "id" && words.includes(this.t[k][1].toUpperCase());
   }
 
   // Texte qui précède le jeton k, comme Oracle le cite dans ses erreurs de syntaxe : ses 30

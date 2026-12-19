@@ -183,6 +183,41 @@ const unquote = (text) => text.replace(/^"+|"+$/g, "");
 const oracleName = ([kind, text]) => (kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase());
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const remove = (list, item) => list.splice(list.indexOf(item), 1);
+
+// Colonnes virtuelles : fonctions qu'Oracle refuse dans l'expression (ORA-54002) et mots d'une
+// expression qui ne sont pas des noms de colonnes.
+const IMPURE = new Set(["SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP",
+  "USER", "UID", "ROWNUM", "ROWID", "SYS_GUID", "DBTIMEZONE", "SESSIONTIMEZONE", "LEVEL"]);
+const EXPRESSION_WORDS = new Set(["AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE", "ESCAPE", "BETWEEN", "CASE",
+  "WHEN", "THEN", "ELSE", "END", "DATE", "TIMESTAMP", "INTERVAL", "DAY", "MONTH", "YEAR", "HOUR", "MINUTE",
+  "SECOND", "TO", "AS", "FROM", "BOTH", "LEADING", "TRAILING", "TRUE", "FALSE"]);
+
+// Clés d'une expression de colonne virtuelle : exacte (jetons en majuscules, parenthèses
+// englobantes retirées, opérandes d'un + ou d'un * de premier niveau triés) et lâche (jetons
+// triés, sans parenthèses) pour repérer deux écritures qu'on ne sait pas comparer.
+function expressionKeys(p, from = 0, to = p.t.length) {
+  const word = ([kind, text]) => (kind === "id" ? text.toUpperCase() : text);
+  let [a, b] = [from, to];
+  while (b - a >= 2 && p.isOp(a, "(") && p.matchParen(a, b) === b - 1) { a++; b--; }
+  const parts = [];
+  const ops = new Set();
+  let start = a;
+  for (let k = a; k < b; k++) {
+    if (p.isOp(k, "(")) { k = p.matchParen(k, b) ?? b; continue; }
+    if (k > start && ["+", "*", "-", "/", "||"].some((op) => p.isOp(k, op))) {
+      ops.add(p.t[k][1]);
+      parts.push([start, k]);
+      start = k + 1;
+    }
+  }
+  parts.push([start, b]);
+  const exact = parts.length === 2 && ops.size === 1 && (ops.has("+") || ops.has("*"))
+    ? `${[...ops][0]}(${parts.map(([x, y]) => expressionKeys(p, x, y)[0]).sort().join(",")})`
+    : p.t.slice(a, b).map(word).join(" ");
+  const loose = p.t.slice(from, to).filter((_, i) => !p.isOp(from + i, "(") && !p.isOp(from + i, ")"))
+    .map(word).sort().join(" ");
+  return [exact, loose];
+}
 const sortedKey = (list) => JSON.stringify([...list].sort());
 
 function literal(value) {
@@ -900,7 +935,8 @@ export class Session {
   }
 
   dml(statement) {
-    const form = readDml(statement, (name) => find(this.tables, name)?.cols.map((c) => c.key) ?? null);
+    const form = readDml(statement, (name) => find(this.tables, name)?.cols.map((c) => c.key) ?? null,
+      (name) => this.virtualOf(name));
     if (form.error) {
       if (form.table && !find(this.tables, form.table) && !find(this.views, form.table)) fail(this.noTable(form.table));
       fail(form.error);
@@ -982,6 +1018,29 @@ export class Session {
       if (through === undefined) throw e;
     }
     return null;
+  }
+
+  // Colonnes virtuelles d'une copie de la table (sans ses déclencheurs), recalculées.
+  recompute(table, copy) {
+    const virtual = table.cols.filter((c) => c.virtual);
+    if (!virtual.length) return;
+    this.sql(`UPDATE ${copy} SET ${virtual.map((c) => `${quote(c.name)} = (${this.translate(c.virtual, table)})`).join(", ")}`);
+  }
+
+  // Colonnes virtuelles d'une table, ou colonnes d'une vue qui en viennent (readView) :
+  // { columns, virtual: Set } pour readDml, ou null.
+  virtualOf(name) {
+    const table = find(this.tables, name);
+    const view = table ? null : find(this.views, name);
+    const object = table ?? view;
+    if (!object) return null;
+    let flags = object.cols.map((c) => Boolean(c.virtual));
+    if (view && this.tables.some((t) => t.cols.some((c) => c.virtual))) {
+      const origins = this.readView(view.text, view.cols.map((c) => c.key))?.origins ?? [];
+      flags = view.cols.map((_, i) => Boolean(origins[i]?.[1]?.virtual));
+    }
+    if (!flags.some(Boolean)) return null;
+    return { columns: object.cols.map((c) => c.key), virtual: new Set(object.cols.filter((_, i) => flags[i]).map((c) => c.key)) };
   }
 
   // UPDATE (sql) dont une sous-requête relit la table modifiée (table, ou table d'une vue simple),
@@ -1078,6 +1137,7 @@ export class Session {
       // l'état d'avant pour les sous-requêtes.
       this.copyTable(table, "ora__work");
       this.asOracle(statement, prepare, explain, (sql) => this.retarget(sql, () => "ora__work"));
+      this.recompute(table, work);
       const differs = (c) => `m.${c} IS NOT s.${c}`;
       this.sql(`CREATE TEMP TABLE ora__keys AS SELECT s.rowid AS ora__r, ${cols.map((c) => `s.${c} AS ${c}`).join(", ")}` +
         ` FROM ${work} s JOIN main.${name} m ON m.rowid = s.rowid WHERE ${cols.map(differs).join(" OR ")}`);
@@ -1527,6 +1587,7 @@ export class Session {
     let lost;
     try {
       write();
+      this.recompute(table, `temp.${name}`);
       this.sql(`CREATE TEMP TABLE ora__final AS SELECT rowid AS ora__r, ${cols.join(", ")} FROM temp.${name}` +
         " WHERE rowid IN (SELECT ora__r FROM ora__upd)");
       lost = this.checkViolations(checks, "SELECT ora__r FROM ora__upd", 1);
@@ -1795,7 +1856,9 @@ export class Session {
         const real = (key) => (base ? view.base[view.cols.findIndex((c) => c.key === key)]?.key : null) ?? key;
         const list = p.t.slice(p.k).map(([kind, text]) => (kind === "qid" ? unquote(text) : text).toUpperCase()).map(real);
         const where = list.indexOf("WHERE");
-        const changed = where >= 0 ? list.slice(0, where) : list;
+        const set = where >= 0 ? list.slice(0, where) : list;
+        // Une clé virtuelle change avec les colonnes qu'elle lit.
+        const changed = [...set, ...set.flatMap((k) => this.readers(table, k).map((c) => c.key))];
         parent = referenced.some((k) => changed.includes(k));
       }
       if (parent) {
@@ -2179,6 +2242,7 @@ export class Session {
     let constrained = false;
     while (!p.done()) {
       if (p.accept("DEFAULT")) {
+        if (col.virtual) fail("ORA-02254: DEFAULT <expression> not allowed here");
         if (constrained) fail("ORA-03076: unexpected item DEFAULT in a column definition or inline constraint");
         if (defaulted || nullable !== null) fail("ORA-03099: unexpected item DEFAULT in a column definition");
         defaulted = true;
@@ -2192,9 +2256,19 @@ export class Session {
         nullable = true;
       } else if (p.peek("COLLATE")) {
         fail("ORA-43929: Collation cannot be specified if parameter MAX_STRING_SIZE=STANDARD");
+      } else if (((p.peek("GENERATED", "ALWAYS", "AS") && p.isOp(p.k + 3, "(")) || (p.peek("AS") && p.isOp(p.k + 1, "("))) &&
+          !constrained && !col.virtual) {
+        // Colonne virtuelle : [GENERATED ALWAYS] AS (expression) [VIRTUAL], contrôlée par virtualColumns.
+        if (defaulted) fail("ORA-03099: unexpected item AS in a column definition");
+        p.accept("GENERATED", "ALWAYS");
+        p.expect("AS");
+        const [x, y] = p.parenthesized();
+        if (x === y) fail("ORA-00936: missing expression");
+        col.virtual = p.text(x, y);
+        p.accept("VIRTUAL");
       } else if (p.peek("GENERATED") || p.peek("AS")) {
-        fail(`${NOT_SIMULATED}colonne ${p.peek("AS") || !p.text(p.k, p.end).toUpperCase().includes("IDENTITY")
-          ? "virtuelle" : "identité"} : déclarez une colonne ordinaire`);
+        fail(`${NOT_SIMULATED}colonne ${p.text(p.k, p.end).toUpperCase().includes("IDENTITY")
+          ? "identité : déclarez une colonne ordinaire" : "virtuelle : écrivez nom [type] AS (expression)"}`);
       } else {
         const name = p.accept("CONSTRAINT") ? p.name() : null;
         if (!name) unexpectedInColumn(p);
@@ -2213,7 +2287,6 @@ export class Session {
   // référencée (clé étrangère) ou de son expression (virtuelle), est refusée explicitement.
   typedColumns(parts) {
     const kinds = parts.length ? parts[0].columnKinds(parts.map((q) => [q.k, q.end])) : [];
-    let inherited = false;
     let invalid = null;   // premier type inconnu (ORA-00902), signalé avant un type non simulé
     for (const [i, q] of parts.entries()) {
       if (kinds[i] === "constraint") continue;
@@ -2242,12 +2315,8 @@ export class Session {
         }
         fail(UNTYPED_COLUMN);
       }
-      if (kinds[i] === "inherited" && q.isWord(q.k + 1, "AS", "GENERATED")) inherited = true;
     }
     if (invalid) throw invalid;
-    if (inherited) {
-      fail(`${NOT_SIMULATED}colonne virtuelle sans type : déclarez son type`);
-    }
   }
 
   // Élément de CREATE TABLE ou de ALTER TABLE … ADD.
@@ -2264,7 +2333,7 @@ export class Session {
       // Sans type (typedColumns l'a admis : clé étrangère) : celui de la colonne référencée,
       // fixé par inheritTypes une fois toute la liste lue.
       const untyped = p.done() || !["id"].includes(p.t[p.k][0]) || ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK",
-        "NOT", "NULL", "DEFAULT", "REFERENCES", "VISIBLE", "INVISIBLE"].some((w) => p.peek(w));
+        "NOT", "NULL", "DEFAULT", "REFERENCES", "VISIBLE", "INVISIBLE", "AS", "GENERATED"].some((w) => p.peek(w));
       const col = { key: name.toUpperCase(), name, spelling, default: null,
         ...(untyped ? { type: null, size: null, precision: null, scale: null } : parseType(p)) };
       cols.push(col);
@@ -2276,7 +2345,7 @@ export class Session {
   // Colonnes sans type d'une clé étrangère : Oracle leur donne le type de la colonne
   // référencée (REFERENCES en ligne ou FOREIGN KEY (col) de la liste ; vérifié sous Oracle).
   inheritTypes(table, cols, constraints) {
-    for (const col of cols.filter((c) => c.type === null)) {
+    for (const col of cols.filter((c) => c.type === null && !c.virtual)) {
       const c = constraints.find((x) => x.type === "R" && x.cols.includes(col.key));
       if (!c) fail(UNTYPED_COLUMN);
       const refName = c.refName ?? c.ref;
@@ -2297,6 +2366,93 @@ export class Session {
       }
       const { type, size, precision, scale, chars } = ref;
       Object.assign(col, { type, size, precision, scale, ...(chars ? { chars } : {}) });
+    }
+  }
+
+  // Colonnes virtuelles ajoutées (col.virtual : texte de l'expression), contrôlées comme Oracle 23ai :
+  // sous-requête (ORA-54016), fonction non déterministe (ORA-54002), agrégat (ORA-00934), colonne
+  // inconnue (ORA-00904) ou virtuelle (ORA-54012), même expression qu'une autre colonne virtuelle
+  // (ORA-54015 ; casse, espaces, parenthèses et ordre des opérandes de + ou * ignorés ; deux
+  // expressions faites des mêmes éléments autrement : non simulé). Type : déclaré, ou celui de
+  // l'expression (columnType, comme un CREATE TABLE … AS SELECT) ; texte plus long que la taille
+  // déclarée : ORA-12899. table.cols contient déjà les colonnes ajoutées.
+  virtualColumns(table, added) {
+    const virtual = added.filter((c) => c.virtual);
+    if (!virtual.length) return;
+    // t.a : Oracle admet le nom de la table en préfixe ; il est retiré du texte gardé.
+    for (const col of virtual) {
+      const q = new Parser(col.virtual);
+      let text = col.virtual;
+      for (let k = q.t.length - 2; k >= 0; k--) {
+        const [kind, word] = q.t[k];
+        const name = kind === "qid" ? word.slice(1, -1) : kind === "id" ? word.toUpperCase() : null;
+        if (name === table.name && q.isOp(k + 1, ".") && !q.isOp(k - 1, ".")) {
+          text = text.slice(0, q.t[k][2]) + text.slice(q.t[k + 1][3]);
+        }
+      }
+      col.virtual = text;
+    }
+    const keys = new Map();
+    for (const col of table.cols.filter((c) => c.virtual)) {
+      const q = new Parser(col.virtual);
+      for (let k = 0; k < q.t.length; k++) {
+        const [kind, text] = q.t[k];
+        if (kind !== "id" && kind !== "qid") continue;
+        const word = kind === "id" ? text.toUpperCase() : null;
+        if (!virtual.includes(col)) continue;
+        if (word === "SELECT" || word === "WITH") fail("ORA-54016: Invalid column expression was specified");
+        if (word && IMPURE.has(word)) {
+          fail("ORA-54002: only pure functions can be specified in a virtual column expression");
+        }
+        if (q.isOp(k + 1, "(")) {
+          if (word && AGGREGATES.has(word)) fail("ORA-00934: group function is not allowed here");
+          continue;
+        }
+        if (word && EXPRESSION_WORDS.has(word)) continue;
+        // Nom d'Oracle : "Aa" tel quel, aa en majuscules (aa ne désigne pas "Aa").
+        const key = kind === "qid" ? text.slice(1, -1) : word;
+        if (q.isOp(k + 1, ".")) {
+          // Colonne qualifiée par sa table (t.a), admise par Oracle ; le préfixe est retiré.
+          if (key !== table.name) fail(`ORA-00904: ${kind === "qid" ? text : `"${key}"`}: invalid identifier`);
+          continue;
+        }
+        const ref = table.cols.find((c) => c.name === key);
+        if (!ref) fail(`ORA-00904: ${kind === "qid" ? text : `"${key}"`}: invalid identifier`);
+        if (ref.virtual) fail("ORA-54012: virtual column is referenced in a column expression");
+      }
+      const [exact, loose] = expressionKeys(q);
+      if (keys.has(exact)) fail("ORA-54015: Duplicate column expression was specified.");
+      if ([...keys.values()].includes(loose)) {
+        fail(`${NOT_SIMULATED}deux colonnes virtuelles faites des mêmes éléments (${col.virtual}) : ` +
+          "Oracle refuse deux expressions équivalentes (ORA-54015)");
+      }
+      keys.set(exact, loose);
+    }
+    for (const col of virtual) {
+      const listed = this.tables.includes(table);
+      if (!listed) this.tables.push(table);
+      let spec;
+      try {
+        const name = IDENT_RE.test(table.name) && table.name === table.name.toUpperCase() ? table.name : `"${table.name}"`;
+        const q = new Parser(`SELECT ${col.virtual} FROM ${name}`);
+        q.k = 0;
+        const items = this.selectItems(q);
+        spec = items ? this.columnType(q, items[0], items.sources) : null;
+      } finally {
+        if (!listed) remove(this.tables, table);
+      }
+      // Constante : Oracle donne à la colonne la longueur de sa valeur (AS (1) : 2 octets).
+      if (!conditionColumns(table, col.virtual).length) {
+        fail(`${NOT_SIMULATED}colonne virtuelle constante (${col.key}) : déclarez une colonne ordinaire avec DEFAULT`);
+      }
+      if (col.type === null) {
+        if (!spec) fail(`${NOT_SIMULATED}type de la colonne virtuelle ${col.key} : déclarez-le (nom type AS (…))`);
+        const { type, size, precision, scale, chars } = spec;
+        Object.assign(col, { type, size, precision, scale, ...(chars ? { chars } : {}) });
+      } else if (spec && col.size !== null && family(col) === "text" && family(spec) === "text" &&
+          spec.size !== null && spec.size > col.size) {
+        fail(`ORA-12899: value too large for column "${col.key}" (actual: ${spec.size}, maximum: ${col.size})`);
+      }
     }
   }
 
@@ -2409,9 +2565,9 @@ export class Session {
     const padding = (col, value) => (col.type === "CHAR" && !col.chars
       ? [`length(CAST(${value} AS BLOB))`, `length(${value}) + ${col.size} - length(CAST(${value} AS BLOB))`]
       : [`length(${value})`, `${col.size}`]);
-    // Valeur stockée d'une colonne : NUMBER(p, s) arrondi, CHAR complété par des espaces.
-    const stored = (col) => {
-      const value = `NEW.${quote(col.name)}`;
+    // Valeur stockée d'une colonne (value : son expression SQL, NEW.col par défaut) : NUMBER(p, s)
+    // arrondi, CHAR complété par des espaces.
+    const storedAs = (col, value) => {
       if (family(col) === "number" && col.type === "NUMBER" && col.scale !== null) {
         return `CASE WHEN typeof(${value}) IN ('integer', 'real') THEN ORA_ROUND(${value}, ${col.scale}) ELSE ${value} END`;
       }
@@ -2421,22 +2577,33 @@ export class Session {
       }
       return value;
     };
+    // Colonne virtuelle : son expression, calculée sur les valeurs stockées de la nouvelle ligne
+    // (contrôles BEFORE) ; les autres colonnes : NEW.col.
+    const base = table.cols.filter((col) => !col.virtual);
+    const newRow = `(SELECT ${base.map((col) => `${storedAs(col, `NEW.${quote(col.name)}`)} AS ${quote(col.name)}`).join(", ")}) AS ${name}`;
+    const valueOf = (col) => (col.virtual
+      ? `(SELECT ${this.translate(col.virtual, table)} FROM ${newRow})`
+      : `NEW.${quote(col.name)}`);
+    const stored = (col) => storedAs(col, valueOf(col));
     // Aliasée du nom de la table : un CHECK peut écrire t.col.
     const row = `(SELECT ${table.cols.map((col) => `${stored(col)} AS ${quote(col.name)}`).join(", ")}) AS ${name}`;
     for (const event of ["INSERT", "UPDATE"]) {
       const trigger = this.triggerName(table, event);
       const checker = this.triggerName(table, `${event}_CONTROLES`);
       const self = "rowid = NEW.rowid";
-      const checks = [];
+      const early = [];
       const body = [];
+      // Type et taille d'une colonne virtuelle : contrôlés après NOT NULL et CHECK (relevé sous Oracle).
+      const late = [];
       for (const col of table.cols) {
         const c = quote(col.name);
         const kind = col.type;
-        const value = `NEW.${c}`;
+        const value = valueOf(col);
+        const checks = col.virtual ? late : early;
         if (family(col) === "number") {
           checks.push(`${raise(`ORA-01722: invalid number - la colonne ${col.key} est numérique : ` +
             "la valeur doit être un nombre, pas un texte")} WHERE typeof(${value}) = 'text'`);
-          if (kind === "NUMBER" && col.scale !== null) {
+          if (kind === "NUMBER" && col.scale !== null && !col.virtual) {
             const rounded = `ORA_ROUND(${c}, ${col.scale})`;
             body.push(`UPDATE ${name} SET ${c} = ${rounded} WHERE ${self} AND ${c} <> ${rounded}`);
           }
@@ -2455,13 +2622,14 @@ export class Session {
           const message = raise(`ORA-12899: value too large for column "${table.key}"."${col.key}"` +
             ` (maximum: ${col.size})`);
           checks.push(`${message} WHERE ${length} > ${col.size}`);
-          if (kind === "CHAR" || kind === "NCHAR") {
+          if ((kind === "CHAR" || kind === "NCHAR") && !col.virtual) {
             const [now, target] = padding(col, c);
             body.push(`UPDATE ${name} SET ${c} = ORA_RPAD(${c}, ${target}, ' ')` +
               ` WHERE ${self} AND ${now} < ${col.size}`);
           }
         }
       }
+      const checks = early;
       const required = [];
       for (const c of table.cons) {
         if (c.type === "P" || c.notnull) for (const k of c.cols) if (!required.includes(k)) required.push(k);
@@ -2473,7 +2641,7 @@ export class Session {
             "(NOT NULL ou clé primaire) : donnez-lui une valeur, ou nommez les colonnes de l'INSERT"
           : `ORA-01407: cannot update ${where} to NULL - la colonne ${key} est obligatoire ` +
             "(NOT NULL ou clé primaire)";
-        checks.push(`${raise(message)} WHERE NEW.${quote(key)} IS NULL`);
+        checks.push(`${raise(message)} WHERE ${valueOf(find(table.cols, key))} IS NULL`);
       }
       for (const c of table.cons) {
         if (c.type === "C" && !c.notnull) {
@@ -2485,12 +2653,19 @@ export class Session {
       for (const c of this.uniqueKeys(table)) {
         if (c.type === "U" && c.cols.length > 1) {
           // Oracle : (A, NULL) deux fois viole l'unicité ; SQLite l'accepte.
-          const same = c.cols.map((k) => `${quote(k)} IS NEW.${quote(k)}`).join(" AND ");
-          const some = c.cols.map((k) => `NEW.${quote(k)} IS NOT NULL`).join(" OR ");
+          const same = c.cols.map((k) => `${quote(k)} IS ${valueOf(find(table.cols, k))}`).join(" AND ");
+          const some = c.cols.map((k) => `${valueOf(find(table.cols, k))} IS NOT NULL`).join(" OR ");
           body.push(`${raise(`ORA-00001: unique constraint (${c.name ?? c.key}) violated - une ligne de ${table.name} ` +
             `a déjà ces valeurs de (${c.cols.map((k) => find(table.cols, k)?.name ?? k).join(", ")}) : ${c.index === true ? "un index" : "une contrainte"} UNIQUE n'admet pas de doublon`)} WHERE (${some}) AND EXISTS` +
             ` (SELECT 1 FROM ${name} WHERE rowid <> NEW.rowid AND ${same})`);
         }
+      }
+      checks.push(...late);
+      // Valeur des colonnes virtuelles, recalculée sur la ligne écrite (arrondie, complétée).
+      const virtual = table.cols.filter((col) => col.virtual);
+      if (virtual.length) {
+        body.push(`UPDATE ${name} SET ${virtual.map((col) => `${quote(col.name)} = ` +
+          `${storedAs(col, `(${this.translate(col.virtual, table)})`)}`).join(", ")} WHERE ${self}`);
       }
       this.sql(`DROP TRIGGER IF EXISTS ${checker}`);
       if (checks.length) this.sql(`CREATE TRIGGER ${checker} BEFORE ${event} ON ${name} WHEN ORA__CONTROLES() BEGIN ${checks.join("; ")}; END`);
@@ -2534,6 +2709,8 @@ export class Session {
     for (const c of added) {
       if (c.notnull || c.type === "P") {
         for (const key of c.cols) {
+          // Colonne virtuelle ajoutée : calculée après (alterTable), contrôlée par les déclencheurs.
+          if (find(table.cols, key)?.virtual && !find(before.cols, key)) continue;
           if (this.exists(table, `${quote(key)} IS NULL`)) {
             if (!find(before.cols, key)) fail("ORA-01758: table must be empty to add mandatory (NOT NULL) column");
             fail(c.type === "P" ? "ORA-01449: column contains NULL values; cannot alter to NOT NULL"
@@ -2574,6 +2751,8 @@ export class Session {
     const table = { key: name.toUpperCase(), name, spelling, cols: [], cons: [], created: false };
     this.inheritTypes(table, cols, constraints);
     this.addColumns(table, cols);
+    if (cols.every((c) => c.virtual)) fail("ORA-54037: table must have at least 1 column that is not virtual");
+    this.virtualColumns(table, cols);
     this.addConstraints(table, constraints);
     table.created = true;
     this.tables.push(table);
@@ -3036,6 +3215,7 @@ export class Session {
       for (const part of parts) this.element(part, cols, added);
       this.inheritTypes(table, cols, added);
       this.addColumns(table, cols);
+      this.virtualColumns(table, cols);
       this.addConstraints(table, added);
     } else if (p.accept("MODIFY")) {
       if (p.peek("COLUMN")) fail("ORA-00905: missing keyword - sous Oracle, MODIFY s'écrit sans COLUMN");
@@ -3055,13 +3235,26 @@ export class Session {
         ? " - sous Oracle, un type se change par MODIFY (colonne nouveau_type)" : ""));
     }
     this.rebuild(table, before, added);
+    // Colonne virtuelle ajoutée : calculée pour les lignes déjà là (déclencheurs de la table).
+    const fresh = table.cols.filter((c) => c.virtual && !find(before.cols, c.key));
+    const first = table.cols.find((c) => !c.virtual);
+    if (fresh.length) this.sql(`UPDATE ${quote(table.name)} SET ${quote(first.name)} = ${quote(first.name)}`);
+  }
+
+  // Colonnes virtuelles de la table qui lisent la colonne key.
+  readers(table, key) {
+    return table.cols.filter((c) => c.virtual && conditionColumns(table, c.virtual).includes(key));
   }
 
   modifyColumn(table, p, added) {
     const col = column(table, p.name());
+    if (col.virtual) fail(`${NOT_SIMULATED}MODIFY d'une colonne virtuelle : supprimez-la puis recréez-la`);
     const constraintFirst = ["DEFAULT", "NULL", "NOT", "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES"]
       .some((w) => p.peek(w));
     if (!p.done() && !constraintFirst) {
+      if (this.readers(table, col.key).length) {
+        fail("ORA-54033: column to be modified is used in a virtual column expression");
+      }
       const { chars, ...kept } = col;   // la sémantique de taille vient du nouveau type
       const changed = { ...kept, ...parseType(p, true) };
       this.checkTypeChange(table, col, changed);
@@ -3099,6 +3292,12 @@ export class Session {
       p.finish();
       const keys = names.map((n) => column(table, n).key);
       if (keys.length >= table.cols.length) fail("ORA-12983: cannot drop all columns in a table");
+      if (keys.some((k) => this.readers(table, k).some((c) => !keys.includes(c.key)))) {
+        fail("ORA-54031: column to be dropped or modified is used in a virtual column expression");
+      }
+      if (table.cols.every((c) => c.virtual || keys.includes(c.key))) {
+        fail("ORA-54037: table must have at least 1 column that is not virtual");
+      }
       for (const c of [...table.cons]) {
         if (!c.cols.some((k) => keys.includes(k))) continue;
         if (c.type === "P" || c.type === "U") {
@@ -4178,7 +4377,12 @@ export class Session {
     if (view.check && cond) {
       const message = raise("ORA-01402: view WITH CHECK OPTION where-clause violation - la ligne écrite " +
         `ne vérifierait pas la condition de la vue ${view.spelling ?? view.name} (WITH CHECK OPTION) : elle n'y serait plus visible.`);
-      const fields = simple.table.cols.map((col) => `${shown.has(col.key) ? typed(col) : col.default ? `(${this.translate(col.default)})` : "NULL"} AS ${quote(col.name)}`);
+      // Colonne virtuelle : calculée sur les autres valeurs de la ligne écrite.
+      const given = simple.table.cols.filter((col) => !col.virtual).map((col) =>
+        `${shown.has(col.key) ? typed(col) : col.default ? `(${this.translate(col.default)})` : "NULL"} AS ${quote(col.name)}`);
+      const fields = simple.table.cols.map((col) => (col.virtual
+        ? `(SELECT ${this.translate(col.virtual, simple.table)} FROM (SELECT ${given.join(", ")}) AS ${alias}) AS ${quote(col.name)}`
+        : given.find((f) => f.endsWith(` AS ${quote(col.name)}`))));
       check = `${message} WHERE NOT EXISTS (SELECT 1 FROM (SELECT ${fields.join(", ")}) AS ${alias} WHERE ${cond}); `;
       // En UPDATE, Oracle contrôle la ligne de base (types, CHECK, clés étrangères) avant
       // WITH CHECK OPTION ; en INSERT, WITH CHECK OPTION d'abord.
@@ -4190,12 +4394,14 @@ export class Session {
         after += `; ${raise("ORA-02291: integrity constraint violated - parent key not found")} WHERE ${given}` +
           ` AND NOT EXISTS (SELECT 1 FROM ${quote(c.ref)} WHERE ${match})`;
       }
-      const same = simple.cols.map((b) => `${quote(b.name)} IS ${typed(b)}`).join(" AND ");
+      const same = simple.cols.filter((b) => !b.virtual).map((b) => `${quote(b.name)} IS ${typed(b)}`).join(" AND ");
       after += `; ${message} WHERE NOT EXISTS (SELECT 1 FROM ${base} AS ${alias} WHERE ${same} AND (${cond}))`;
     }
-    const cols = simple.cols.map((b) => quote(b.name)).join(", ");
-    const values = simple.cols.map((b) => `NEW.${shown.get(b.key)}`).join(", ");
-    const sets = simple.cols.map((b) => `${quote(b.name)} = NEW.${shown.get(b.key)}`).join(", ");
+    // Une colonne virtuelle n'est pas écrite : la table la calcule (readDml refuse d'y écrire).
+    const written = simple.cols.filter((b) => !b.virtual);
+    const cols = written.map((b) => quote(b.name)).join(", ");
+    const values = written.map((b) => `NEW.${shown.get(b.key)}`).join(", ");
+    const sets = written.map((b) => `${quote(b.name)} = NEW.${shown.get(b.key)}`).join(", ");
     for (const [event, body] of [
       ["INSERT", `${check}INSERT INTO ${base} (${cols}) VALUES (${values})`],
       ["UPDATE", `UPDATE ${base} SET ${sets} WHERE rowid = ${row}${after}`],
