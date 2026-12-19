@@ -620,6 +620,15 @@ function lexicalError(q) {
   return null;
 }
 
+// ORA-30926 d'un UPDATE dont la sous-requête d'un SET rend plusieurs lignes pour une même ligne de la
+// table (setSubqueryRows d'oracle-run.js) : Oracle 23ai lit l'UPDATE comme une jointure.
+export function updatedTwice(table) {
+  return "ORA-30926: The operation attempted to update the same row twice - la sous-requête du SET rend " +
+    `plusieurs lignes pour une même ligne de ${table} : Oracle lit cet UPDATE comme une jointure et ne ` +
+    "modifie pas une ligne deux fois. Restreignez la sous-requête (condition plus précise, agrégat) pour " +
+    "qu'elle rende au plus une ligne par ligne modifiée.";
+}
+
 // Refus d'un contrôle strict (checkOracle) : une erreur de lecture ou un mot-clé mal orthographié
 // passe avant (« GROUPE BY » fait de GROUPE un alias, et le contrôle croit au GROUP BY manquant).
 export function explainStrict(sql, strict, schema = () => ({})) {

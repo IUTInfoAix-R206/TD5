@@ -16,8 +16,9 @@
 
 import {
   checkOracle, translateOracle, expandJoinStars, oracleHeaders, sqliteColumns, scalarMessage, untranslatedHierarchy,
+  Rewriter, SINGLE_ROW_ERROR,
 } from "./oracle-compat.js";
-import { explainError, explainStrict, schemaOf, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
+import { explainError, explainStrict, schemaOf, updatedTwice, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
 import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, TYPES } from "./oracle-types.js";
 import { readQuery } from "./query-reading.js";
@@ -49,6 +50,20 @@ export function runOracle(db, statement, {
   const strict = checkOracle(statement, known, schema) ?? internalTable(statement);
   if (strict) return { error: explainStrict(statement, strict, schema) };
   const prepared = prepare ? prepare(statement) : statement;
+  // UPDATE dont un SET reçoit une sous-requête seule : ORA-30926 ou ORA-01427 d'Oracle quand elle rend
+  // plusieurs lignes pour une ligne (setSubqueryRows), après les erreurs d'analyse de l'UPDATE. Un
+  // SET scalaire n'est contrôlé que si SQLite lève ORA-01427 (base dans l'état d'avant l'instruction) ;
+  // un n-uplet, que SQLite accepterait (première ligne), est contrôlé avant, et l'UPDATE annulé s'il réussit.
+  const form = readSetSubqueries(statement);
+  const verdict = () => setSubqueryRows(form, (sql) => {
+    const r = runOracle(db, sql, { known, columns, types, chars, spent });
+    return r.error ? null : r.rows;
+  }, schema);
+  const early = form?.tuple ? verdict() : null;
+  if (early) db.run("SAVEPOINT ora__set_rows");
+  const undo = () => {
+    if (early) db.run("ROLLBACK TO ora__set_rows; RELEASE ora__set_rows");
+  };
   let translated = null;
   try {
     // Texte comparé à une colonne numérique : ORA-01722 à l'évaluation (rewriteTextLiterals),
@@ -61,11 +76,20 @@ export function runOracle(db, statement, {
       numericColumns(schema())), schema()), chars ? chars() : null);
     if (finish) translated = finish(translated);
     const last = executeAll(db, translated, map, spent);
+    if (early) {
+      undo();
+      return { error: early };
+    }
     if (!last) return { cols: [], rows: [], empty: true, translated };
     return { cols: oracleHeaders(statement, last.cols, columnsOf), rows: last.rows, translated };
   } catch (e) {
+    undo();
     if (e.interrupted) return { error: e.message, interrupted: true };
     const message = scalarMessage(String(e.message ?? e), statement);
+    if (form && message.startsWith("ORA-01427")) {
+      const rows = early ?? verdict();
+      if (rows) return { error: rows };
+    }
     // Requête hiérarchique de forme non simulée : laissée telle quelle par la traduction, ou
     // sur une vue (sans rowid) ; l'erreur de SQLite n'en dit rien d'utile.
     if (translated !== null && (untranslatedHierarchy(translated) ||
@@ -75,6 +99,139 @@ export function runOracle(db, statement, {
     // Schéma relu : les instructions exécutées avant l'erreur ont pu le changer.
     return { error: explain ? explain(message) : explainError(statement, message, () => schemaOf(db)) };
   }
+}
+
+// UPDATE dont un SET reçoit une sous-requête seule (c = (SELECT …), (a, b) = (SELECT …)) :
+// { table, qualifier (alias, sinon la table), target (texte de la cible), where (texte, ou null),
+// subs (textes des sous-requêtes), tuple (l'une affecte un n-uplet) }, ou null.
+export function readSetSubqueries(statement) {
+  const r = new Rewriter(statement);
+  const t = r.t;
+  const statements = r.reading().statements.filter((st) => st.end > st.start);
+  if (!r.isWord(0, "UPDATE") || statements.length !== 1) return null;
+  const last = statements[0].end;                // « ; » final exclu
+  const name = (k) => (t[k][0] === "qid" ? t[k][1].slice(1, -1) : t[k][1].toUpperCase());
+  let k = r.isOp(2, ".") ? 3 : 1;
+  if (!["id", "qid"].includes(t[k]?.[0])) return null;
+  const table = name(k++);
+  let qualifier = table;
+  if (["id", "qid"].includes(t[k]?.[0]) && !r.isWord(k, "SET")) qualifier = name(k++);
+  if (!r.isWord(k, "SET")) return null;
+  const set = k;
+  let end = k + 1;
+  for (let depth = 0; end < last && !(depth === 0 && r.isWord(end, "WHERE", "RETURNING")); end++) {
+    depth += (r.isOp(end, "(") ? 1 : 0) - (r.isOp(end, ")") ? 1 : 0);
+  }
+  const subs = [];
+  let tuple = false;
+  for (const [a, b] of r.splitTop(set + 1, end)) {
+    let eq = a;
+    for (let depth = 0; eq < b && !(depth === 0 && r.isOp(eq, "=")); eq++) depth += (r.isOp(eq, "(") ? 1 : 0) - (r.isOp(eq, ")") ? 1 : 0);
+    let [x, y] = [eq + 1, b];
+    while (x < y && r.isOp(x, "(") && r.matchParen(x, y) === y - 1 && !r.isWord(x + 1, "SELECT", "WITH")) [x, y] = [x + 1, y - 1];
+    if (x + 1 < y - 1 && r.isOp(x, "(") && r.matchParen(x, y) === y - 1) {
+      subs.push(statement.slice(t[x + 1][2], t[y - 1][2]));
+      tuple ||= r.isOp(a, "(");
+    }
+  }
+  if (!subs.length) return null;
+  let stop = t.findIndex((_, m) => m > end && m < last && r.isWord(m, "RETURNING"));
+  if (stop < 0) stop = last;
+  if (r.isWord(end, "WHERE") && end + 1 >= stop) return null;   // WHERE vide : erreur de l'UPDATE
+  const where = r.isWord(end, "WHERE") ? statement.slice(t[end + 1][2], t[stop - 1][3]) : null;
+  return { table, qualifier, target: statement.slice(t[1][2], t[set][2]), where, subs, tuple };
+}
+
+// Sous-requêtes d'un SET (readSetSubqueries) qui rendent plus d'une ligne pour une ligne modifiée.
+// Oracle 23ai réécrit en jointure celle qu'il peut (joined) et lève alors ORA-30926 (ligne modifiée
+// deux fois) ; sinon ORA-01427, qui l'emporte dès qu'une sous-requête non réécrite rend plusieurs
+// lignes. rows(sql) : lignes d'une requête Oracle, null si elle échoue (l'UPDATE dira son erreur).
+// Rend le message d'Oracle, ou null. Relevé sous Oracle 23ai (sonde « UPDATE dont la sous-requête du
+// SET rend plusieurs lignes ») ; écart connu : Oracle ne lève rien quand la première valeur écrite
+// dans une ligne est sa valeur actuelle (selon le plan d'exécution).
+export function setSubqueryRows(form, rows, schema = () => ({})) {
+  const { table, qualifier, target, where, subs } = form;
+  let twice = false;
+  for (const sub of subs) {
+    // Retours à la ligne : un commentaire « -- » en fin de texte ne masque pas la suite.
+    const found = rows(`SELECT 1 FROM ${target} WHERE ${where === null ? "" : `(${where}\n) AND `}` +
+      `(SELECT COUNT(*) FROM (${sub}\n)) > 1 FETCH FIRST 1 ROWS ONLY`);
+    if (found === null) return null;
+    if (!found.length) continue;
+    if (!joined(sub, qualifier, table, schema)) return SINGLE_ROW_ERROR;
+    twice = true;
+  }
+  return twice ? updatedTwice(table) : null;
+}
+
+// Fonctions et opérateurs qui changent NULL en valeur : Oracle ne réécrit pas en jointure une
+// sous-requête dont la liste en a (relevé sous Oracle 23ai), ni une liste qui a une sous-requête.
+const NULL_AWARE = ["NVL", "NVL2", "COALESCE", "DECODE", "NULLIF", "CASE", "CONCAT", "REPLACE", "SELECT"];
+
+// La sous-requête (texte) d'un SET qu'Oracle 23ai réécrit en jointure : un seul bloc SELECT (WITH,
+// jointures, DISTINCT et vues admis ; sans GROUP BY, HAVING, FETCH, CONNECT BY ni opération
+// ensembliste), dont le WHERE est une conjonction (AND, sans OR au premier niveau) qui a une égalité
+// entre la table modifiée et ses relations, et dont la liste ne lit pas la table modifiée ni n'a de
+// fonction de NULL_AWARE ou de ||. Une colonne non qualifiée est de la table modifiée quand aucune
+// relation de la sous-requête ne l'a (relation inconnue du schéma : réputée l'avoir).
+function joined(sub, qualifier, table, schema) {
+  const s = new Rewriter(sub);
+  const q = s.reading();
+  const main = q.selects.filter((sel) => q.blockOf(sel.k) === 0);
+  if (main.length !== 1) return false;
+  const [sel] = main;
+  if (["GROUP", "HAVING", "FETCH", "OFFSET", "LIMIT", "CONNECT", "START"].some((c) => sel.clauses[c] !== undefined)) return false;
+  const tables = schema();
+  const columnsOf = (n) => {
+    const key = Object.keys(tables).find((x) => x.toUpperCase() === n.toUpperCase());
+    return key === undefined ? null : tables[key].map((c) => String(c).toUpperCase());
+  };
+  const own = columnsOf(table) ?? [];
+  const ctes = new Set(q.ctes.map((c) => s.t[c.name][1].toUpperCase()));
+  const inner = sel.from.map((rel) => (rel.table === null || ctes.has(s.t[rel.table][1].toUpperCase()) ? null
+    : columnsOf(s.t[rel.table][0] === "qid" ? s.t[rel.table][1].slice(1, -1) : s.t[rel.table][1])));
+  const unq = (k) => (s.t[k][0] === "qid" ? s.t[k][1].slice(1, -1) : s.t[k][1].toUpperCase());
+  // Une relation de la sous-requête nommée comme la table modifiée (ou son alias) la masque.
+  const hidden = sel.from.some((rel) => [rel.alias, rel.alias === null ? rel.table : null]
+    .some((m) => m !== null && m !== undefined && unq(m) === qualifier));
+  // Le jeton k (du bloc principal) lit la table modifiée.
+  const outer = (k) => {
+    if (!["id", "qid"].includes(s.t[k][0]) || q.blockOf(k) !== 0) return false;
+    if (s.isOp(k + 1, ".")) return !hidden && unq(k) === qualifier;
+    if (s.isOp(k - 1, ".") || s.isOp(k + 1, "(")) return false;
+    const c = unq(k);
+    return own.includes(c) && inner.every((cols) => cols !== null && !cols.includes(c));
+  };
+  const reads = (a, b) => {
+    for (let m = a; m < b; m++) if (outer(m)) return true;
+    return false;
+  };
+  const [ia, ib] = [sel.k + 1, sel.first];
+  for (let m = ia; m < ib; m++) {
+    if (s.isOp(m, "||") || (s.t[m][0] === "id" && NULL_AWARE.includes(s.t[m][1].toUpperCase()))) return false;
+  }
+  if (reads(ia, ib)) return false;
+  const region = sel.region("WHERE");
+  if (!region) return false;
+  const [wa, wb] = region;
+  const parts = [];
+  let start = wa;
+  for (let m = wa, depth = 0; m <= wb; m++) {
+    if (m < wb && s.isOp(m, "(")) depth++;
+    else if (m < wb && s.isOp(m, ")")) depth--;
+    else if (m === wb || (depth === 0 && s.isWord(m, "AND"))) {
+      parts.push([start, m]);
+      start = m + 1;
+    } else if (depth === 0 && s.isWord(m, "OR")) return false;
+  }
+  return parts.some(([a, b]) => {
+    let eq = -1;
+    for (let m = a, depth = 0; m < b; m++) {
+      depth += (s.isOp(m, "(") ? 1 : 0) - (s.isOp(m, ")") ? 1 : 0);
+      if (depth === 0 && s.isOp(m, "=")) { eq = m; break; }
+    }
+    return eq > a && reads(a, eq) !== reads(eq + 1, b);
+  });
 }
 
 // Noms des vues de la base (majuscules), pour CONNECT BY sur une vue (translateOracle) ;
