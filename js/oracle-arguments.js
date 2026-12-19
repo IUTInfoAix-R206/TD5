@@ -78,14 +78,14 @@ const mismatch = (r, span, is, want, hint) =>
   `ORA-00932: expression${cited(r, span)} is of data type ${is}, which is incompatible with expected data type ${want} - ${hint}`;
 const NAMES = { NUMBER: "un nombre", CHAR: "un texte", DATE: "une date" };
 
-function checkCalls(r, { close, callName, caseEdge, kindOf }, wraps) {
+function checkCalls(r, { close, callName, caseEdge, kindOf, yields }, wraps) {
   // Valeurs qui prennent le type de la première, comme NVL : conversion, ou refus nombre / date.
   const follow = (first, others, fn) => {
     const want = family(kindOf(...first));
     if (!want) return null;
     for (const span of others) {
       const is = family(kindOf(...span));
-      if (!is || is === want) continue;
+      if (!is || is === want || yields(...span)) continue;
       if (is === "CHAR") wraps.push([span[0], span[1], want === "NUMBER" ? "ORA_ARG_NUM(" : "ORA_ARG_DATE(", `, '${fn}')`]);
       else if (want === "CHAR") { if (is === "DATE") wraps.push([span[0], span[1], "ORA_DATE_TEXT(", ")"]); }
       else return mismatch(r, span, is, want, `${fn} rend ${NAMES[want]} ici : donnez-lui des valeurs du même type.`);
@@ -99,7 +99,7 @@ function checkCalls(r, { close, callName, caseEdge, kindOf }, wraps) {
       const is = family(kindOf(...span));
       if (!is) continue;
       want ??= is;
-      if (is === want) continue;
+      if (is === want || yields(...span)) continue;
       return mismatch(r, span, is, want, `${fn} demande des valeurs du même type, sans conversion : la première est ${NAMES[want]}, ` +
         `celle-ci ${NAMES[is]}. Convertissez-les (TO_CHAR, TO_NUMBER, TO_DATE).`);
     }

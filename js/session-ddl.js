@@ -531,7 +531,7 @@ export class DdlRunner {
         fail(`${NOT_SIMULATED}CREATE TABLE … AS SELECT : type de la colonne ${key} (déclarez la table, ` +
           "puis faites INSERT INTO … SELECT)");
       }
-      if (spec.size === 0) fail("ORA-01723: zero-length columns are not allowed");
+      if (spec.size === 0 || spec.empty) fail("ORA-01723: zero-length columns are not allowed");
       const { notNull: required, ...type } = spec;
       const col = { key, name: colName, ...(spelling ? { spelling } : {}), default: null, ...type };
       cols.push(col);

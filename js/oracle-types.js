@@ -362,7 +362,7 @@ const ARITHMETIC = ["+", "-", "*", "/", "||"];
 // Types des opérandes d'un SQL traduit, lus par rewriteMixedOperands et rewriteArguments
 // (oracle-arguments.js) : kindOf(a, b), famille de l'expression [a, b[ (NUMBER, CHAR, DATE,
 // TIMESTAMP, ou null : inconnue, ou NULL) ; endingAt(k), startingAt(k), opérande qui finit ou
-// commence en k ([début, fin[, null s'il n'est pas lu en entier) ; branches(open), requêtes SELECT
+// commence en k ([début, fin[, null s'il n'est pas lu en entier) ; yields(a, b) : NULL + 1, qui suit tout type ; branches(open), requêtes SELECT
 // de la sous-requête entre parenthèses ; close(k), parenthèse fermante ; callName(k), fonction
 // appelée en k ; caseEdge(k, ±1), autre bout d'un CASE … END.
 export function operandTypes(r, schema) {
@@ -398,6 +398,10 @@ export function operandTypes(r, schema) {
   const { family, column } = resolver(r, reading, schema, { exactDate: true, express: kindOf });
   // Famille d'un nœud (expression-reading.js), lue sur le SQL traduit.
   const familyOf = (node) => BY_KIND[node.kind]?.(node) ?? null;
+  // NULL seul, ou un texte qui n'en contient pas d'autre (NULL || NULL, UPPER(NULL)) : sans type pour Oracle.
+  // TO_CHAR(NULL) et CAST(NULL AS VARCHAR2(5)) ont le type que leur nom donne.
+  const untyped = ({ kind, name, args }) => kind === "null" || (kind === "call" && CHAR_CALLS.has(name) && !/TO_CHAR|CAST_TEXT/.test(name) && args.length > 0 &&
+    (/CONCAT$/.test(name) ? args : args.slice(0, 1)).every(untyped));
   const firstOf = (nodes) => { for (const n of nodes) { const k = familyOf(n); if (k) return k; } return null; };
   const BY_KIND = {
     number: () => "NUMBER",
@@ -413,13 +417,21 @@ export function operandTypes(r, schema) {
       const items = node.parentheses ? branches(node.start - 1)[0]?.items : null;
       return items?.length === 1 ? kindOf(...items[0]) : null;
     },
-    call: ({ name, args }) => CALL_FAMILY[name]?.(args) ?? null,
+    call: (node) => (untyped(node) ? null : CALL_FAMILY[node.name]?.(node.args) ?? null),
   };
   const kind = (a, b) => familyOf(readExpression(r, a, b));
+  // NULL + 1, NULL * 2 : un nombre, qui prend le type d'une valeur placée avant lui.
+  const isNullSum = (node) => {
+    const { name, args } = node.kind === "cast" ? node.operand : node;   // * est traduit en CAST(ORA_MUL(…) AS NUMERIC)
+    const operands = ["ORA_ADD", "ORA_SUB", "ORA_MUL", "ORA_DIV"].includes(name) ? args : [];
+    const isNull = (x) => untyped(x) || isNullSum(x);
+    return operands.some(isNull) && operands.every((x) => isNull(x) || x.kind === "number");
+  };
+  const yields = (a, b) => isNullSum(readExpression(r, a, b));
 
-  // ORA_ADD, ORA_SUB : une date et un nombre font une date ; deux dates, un nombre.
+  // ORA_ADD, ORA_SUB : une date et un nombre font une date ; deux dates, un nombre. NULL y vaut un nombre.
   const sum = (args) => {
-    const [x, y] = args.map(familyOf);
+    const [x, y] = args.map((node) => (untyped(node) ? "NUMBER" : familyOf(node)));
     if (args.length !== 2 || !x || !y || x === "TIMESTAMP" || y === "TIMESTAMP") return null;
     return (x === "DATE") !== (y === "DATE") ? "DATE" : "NUMBER";
   };
@@ -463,7 +475,7 @@ export function operandTypes(r, schema) {
     else span = k < t.length ? columnStartingAt(r, k) : null;
     return span && !r.isOp(span[1], ...ARITHMETIC) && !r.isWord(span[1], "OVER") ? span : null;
   };
-  return { close, callName, caseEdge, kindOf, branches, endingAt, startingAt, column };
+  return { close, callName, caseEdge, kindOf, yields, branches, endingAt, startingAt, column };
 }
 
 // Types (NUMBER, CHAR, DATE ou null) des colonnes cols que rend une requête traduite.

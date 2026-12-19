@@ -53,9 +53,10 @@ export class Catalog {
   oracleTypes(schema) {
     return Object.fromEntries(Object.entries(schema).map(([name, cols]) => {
       // Vue : type d'une colonne venue d'une colonne de table ; inconnu pour une expression, dont
-      // le type n'est que déduit de la première ligne (une date y est du texte).
+      // le type n'est que déduit de la première ligne (une date y est du texte) ; inconnu aussi pour une
+      // colonne de vue qui vaut NULL (taille 0), qu'Oracle laisse prendre le type des autres valeurs.
       const table = find(this.tables, name) ?? find(this.views, name);
-      return [name, cols.map((c) => { const col = table ? find(table.cols, c) : null; return col && !col.deduced ? col.type ?? null : null; })];
+      return [name, cols.map((c) => { const col = table ? find(table.cols, c) : null; return col && !col.deduced && col.size !== 0 ? col.type ?? null : null; })];
     }));
   }
 

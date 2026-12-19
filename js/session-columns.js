@@ -15,11 +15,12 @@ const CONSTANT_CALLS = ["UPPER", "LOWER", "INITCAP", "TRIM", "LTRIM", "RTRIM", "
   "TO_CHAR", "LENGTH", "INSTR", "ROUND", "TRUNC", "ABS", "MOD", "POWER", "SIGN", "CEIL", "FLOOR", "SQRT", "TO_NUMBER", "NVL", "COALESCE"];
 // Colonne recopiée d'une table ou d'une vue : son type, et son NOT NULL s'il est déclaré (pas celui d'une
 // clé primaire, ni du côté complété d'une jointure externe : relevé sous Oracle). Dans une vue, le
-// dictionnaire confond NOT NULL déclaré et clé primaire de la table de base : null.
+// dictionnaire confond NOT NULL déclaré et clé primaire de la table de base : null. empty : colonne d'une vue
+// qui vaut NULL + 1, refusée dans une table comme l'expression elle-même.
 function recopiedColumn([table, col, outer]) {
   const declared = () => table.cons.some((c) => c.notnull && c.cols[0] === col.key);
   const notNull = outer ? false : table.cons ? declared() : col.notNull ? null : false;
-  return notNull === null ? null : { ...copyOf(col), notNull };
+  return notNull === null ? null : { ...copyOf(col), notNull, ...(col.empty ? { empty: true } : {}) };
 }
 
 export class ColumnReader {
@@ -160,7 +161,6 @@ export class ColumnReader {
     const constants = new Map();
     const typeOf = resultTypes({
       family,
-      emptyColumn: () => fail("ORA-01723: zero-length columns are not allowed"),
       column: (node) => {
         const origin = node.kind === "name" ? this.columnAt(p, node.start, node.end, sources) : null;
         return origin ? recopiedColumn(origin) : undefined;

@@ -10,7 +10,16 @@
 //   "call" { name, args, windowed }
 //   "modified" { word, operand }   argument précédé de DISTINCT / ALL ou suivi de IGNORE / RESPECT NULLS
 //   "unknown"                      forme que la Lecture ne connaît pas : jamais une erreur
+// Une portion d'un même texte n'est lue qu'une fois : sans cela, chaque CASE relirait tous ceux qu'il contient.
+const READ = new WeakMap();   // text → Map("start,end" → nœud)
 export function readExpression(text, start, end) {
+  if (!READ.has(text)) READ.set(text, new Map());
+  const known = READ.get(text), key = `${start},${end}`;
+  if (!known.has(key)) known.set(key, readNode(text, start, end));
+  return known.get(key);
+}
+
+function readNode(text, start, end) {
   const node = (kind, more = {}) => ({ kind, start, end, parentheses, ...more });
   const read = (a, b) => readExpression(text, a, b);
   const readAll = (ranges) => ranges.map(([a, b]) => read(a, b));
