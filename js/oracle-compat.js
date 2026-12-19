@@ -342,9 +342,19 @@ export class Rewriter {
       return `${name === "GREATEST" ? "MAX" : "MIN"}(${texts.join(", ")})`;
     }
     const { target, min, max, defaults = [], nls } = FUNCTIONS[name];
+    if (n > 1 && GIVEN_ARGS[name] < n) texts[GIVEN_ARGS[name]] = this.given(args[GIVEN_ARGS[name]], texts[GIVEN_ARGS[name]]);
     if (n === 3 && nls) return `${nls}(${texts.join(", ")})`;
     if (n < min || n > max) return null;
     return `${target}(${texts.concat(defaults.slice(n - min)).join(", ")})`;
+  }
+
+  // Argument facultatif écrit par l'étudiant : NULL y rend NULL sous Oracle, alors que le NULL
+  // ajouté pour un argument omis veut dire « valeur par défaut » : ORA_GIVEN les distingue.
+  given([a, b], text) {
+    const alone = b === a + 1 ? this.t[a] : null;
+    if (alone?.[0] === "num") return text;
+    if (alone?.[0] === "str") return /^[Nn]?''$/.test(alone[1]) ? "''" : text;
+    return `ORA_GIVEN(${text})`;
   }
 
   // TRIM([LEADING|TRAILING|BOTH] [c] FROM s) et TRIM(s) → ORA_TRIM(mode, c, s) : SQLite ne
@@ -389,9 +399,17 @@ export class Rewriter {
     }
     if (["INTEGER", "INT", "SMALLINT"].includes(tname)) return `ORA_ROUND(${expr}, 0)`;
     if (FLOAT_TYPES.includes(tname)) return `ORA_TO_NUMBER(${expr})`;
-    if (["VARCHAR2", "VARCHAR", "NVARCHAR2"].includes(tname)) return `ORA_TO_CHAR(${expr}, NULL)`;
+    // Texte : coupé à la taille du type, en octets, ou en caractères (n CHAR, types nationaux).
+    // unit : 1 pour des caractères, plus 2 pour un type complété par des blancs.
+    const unit = (tname.startsWith("N") || (this.isOp(asIdx + 2, "(") && this.isWord(asIdx + 4, "CHAR")) ? 1 : 0) +
+      (tname.endsWith("CHAR") && tname !== "VARCHAR" ? 2 : 0);
+    const cut = (size) => `ORA_CAST_TEXT(${expr}, ${size}, ${unit})`;
+    if (["VARCHAR2", "VARCHAR", "NVARCHAR2"].includes(tname)) {
+      return params.length ? cut(params[0]) : `ORA_TO_CHAR(${expr}, NULL)`;
+    }
     if (["CHAR", "NCHAR"].includes(tname)) {
-      return `ORA_RPAD(ORA_TO_CHAR(${expr}, NULL), ${params.length ? params[0] : "1"}, ' ')`;
+      const size = params.length ? params[0] : "1";
+      return `ORA_RPAD(${cut(size)}, ${size}, ' ')`;
     }
     // TIMESTAMP : rangé comme une DATE, sans fraction de seconde ni fuseau.
     if (["DATE", "TIMESTAMP"].includes(tname)) return `ORA_CAST_DATE(${expr})`;
@@ -696,6 +714,8 @@ const CONSTANTS = new Set(`
 // Pseudo-colonnes : jamais une colonne inconnue (unknownColumn).
 const PSEUDO_COLUMNS = new Set([...CONSTANTS, "ROWID", "UID", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "ORA_ROWSCN"]);
 // Opérateurs et pseudo-colonnes propres aux requêtes hiérarchiques, avec LEVEL (isLevel).
+// Fonctions dont un argument facultatif écrit NULL rend NULL : sa place (voir given).
+const GIVEN_ARGS = { SUBSTR: 2, ROUND: 1, TRUNC: 1, TO_CHAR: 1, TO_DATE: 1 };
 const HIER_OPS = ["PRIOR", "CONNECT_BY_ROOT", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "SYS_CONNECT_BY_PATH"];
 // Date et heure courantes : toutes l'heure locale à la seconde (SYSTIMESTAMP sans fraction ni fuseau).
 // Deux colonnes peuvent-elles venir de la même relation (null : relation inconnue) ?
@@ -780,7 +800,7 @@ class Checker extends Rewriter {
               "ligne parent : il s'emploie dans CONNECT BY (ou la liste du SELECT), pas dans START WITH, " +
               "qui choisit les racines.";
           }
-          if (word === "CONNECT_BY_ISCYCLE" && !this.isWord(sel.clauses.CONNECT + 2, "NOCYCLE")) {
+          if (word === "CONNECT_BY_ISCYCLE" && !this.isWord(sel.connects.at(-1) + 2, "NOCYCLE")) {
             return "ORA-30930: NOCYCLE keyword is required with CONNECT_BY_ISCYCLE pseudocolumn. - écrivez " +
               "CONNECT BY NOCYCLE … : sans NOCYCLE, une boucle arrête la requête (ORA-01436).";
           }
@@ -814,10 +834,13 @@ class Checker extends Rewriter {
       return "ORA-01787: only one clause allowed per query block - START WITH figure deux fois : " +
         "réunissez les conditions des racines dans un seul START WITH (… OR …).";
     }
+    if (sel.connects.length > 1 && sel.connects.some((p) => sel.regionAt(p, 2)[0] >= sel.regionAt(p, 2)[1])) {
+      return "ORA-00936: missing expression - CONNECT BY doit être suivi de la condition qui relie une ligne à son parent.";
+    }
     if ("WHERE" in c) c.WHERE = own("WHERE").at(-1);
     const hint = " - ordre des clauses d'une requête hiérarchique : SELECT … FROM … WHERE … " +
       "START WITH … CONNECT BY … GROUP BY … HAVING … ORDER BY …";
-    const first = Math.min(c.CONNECT, c.START ?? Infinity), last = Math.max(c.CONNECT, c.START ?? -1);
+    const first = Math.min(c.CONNECT, c.START ?? Infinity), last = Math.max(sel.connects.at(-1), c.START ?? -1);
     if (c.WHERE > first) {
       if ("START" in c && c.START < c.WHERE && c.WHERE < c.CONNECT) {
         return "ORA-01788: CONNECT BY clause required in this query block - WHERE sépare START WITH de " +
@@ -1609,7 +1632,7 @@ class Checker extends Rewriter {
     const parentOf = new Map([...blocks].map(([sel, b]) => [b, own(sel.k)]));
     for (const [sel, b] of blocks) {
       // Conditions du bloc : WHERE, START WITH, CONNECT BY, et ON des jointures du FROM.
-      const ranges = [sel.region("WHERE"), sel.region("START", 2), sel.region("CONNECT", 2), ...sel.ons]
+      const ranges = [sel.region("WHERE"), sel.region("START", 2), ...sel.connects.map((p) => sel.regionAt(p, 2)), ...sel.ons]
         .filter(Boolean);
       for (const [a, z] of ranges) {
         for (let m = a; m < z; m++) {
@@ -2237,8 +2260,11 @@ class Hierarchy extends Checker {
     const copied = sources.some((x) => x.copy);
     // [début, fin[ d'une clause, jusqu'à la clause suivante ou la fin du bloc (sans ce qui en
     // revient à l'opération ensembliste).
-    const region = (name, skip) => !(name in pos) ? null
-      : [pos[name] + skip, Math.min(end, ...Object.values(pos).filter((p) => p > pos[name]))];
+    // CONNECT BY répété : Oracle garde le dernier (relevé sous Oracle 23ai) ; les autres ne sont
+    // pas appliqués, mais leurs noms sont vérifiés (ORA-00904).
+    const connects = sel.connects.filter((p) => p < end);
+    const until = (p) => Math.min(end, ...[...Object.values(pos), ...connects].filter((q) => q > p));
+    const region = (name, skip) => !(name in pos) ? null : [pos[name] + skip, until(pos[name])];
     const from = region("FROM", 1), start = region("START", 2), where = region("WHERE", 1);
     this.plain(...from);
     // FROM où chaque relation recopiée devient son WITH _sN_i, sous son nom ou son alias.
@@ -2265,10 +2291,11 @@ class Hierarchy extends Checker {
       const i = list.findIndex(([x]) => x === key);
       return i >= 0 ? i + 1 : list.push([key, this.text(a, b), more]);
     };
-    let [ca, cb] = region("CONNECT", 2);
+    const last = connects.at(-1);
+    let [ca, cb] = [last + 2, until(last)];
     const nocycle = this.isWord(ca, "NOCYCLE");
     if (nocycle) ca++;
-    const cond = this.replace(ca, cb, (m, b) => {
+    const parentRow = (m, b) => {
       if (this.isOp(m, "(") && this.isSubquery(m)) throw new NotSimulated();
       if (this.isWord(m, "PRIOR")) {
         const next = this.reference(m + 1, b);
@@ -2277,8 +2304,13 @@ class Hierarchy extends Checker {
       if (this.isLevel(m)) return [m + 1, "(_p.LEVEL_ + 1)"];
       if (this.isWord(m, ...HIER_OPS)) throw new NotSimulated();
       return null;
-    });
+    };
+    let cond = this.replace(ca, cb, parentRow);
     const cycle = prior.length;                    // valeurs de CONNECT BY : celles d'une boucle
+    for (const p of connects.slice(0, -1)) {
+      const a = p + (this.isWord(p + 2, "NOCYCLE") ? 3 : 2);
+      cond = `(${cond}) AND (1 OR (${this.replace(a, until(p), parentRow)}))`;
+    }
     const outer = (m, b) => {
       if (this.isWord(m, "PRIOR", "CONNECT_BY_ROOT")) {
         const next = this.reference(m + 1, b);
@@ -3694,7 +3726,7 @@ export function oraLower(s) {
 }
 
 export function oraSubstr(s, p, length) {
-  if (s === null || p === null) return null;
+  if (s === null || p === null || isGivenNull(length)) return null;
   s = text(s);
   p = intArg(p);
   const n = s.length;
@@ -4052,8 +4084,47 @@ function formatNumber(x, fmt) {
   return fm ? out.replace(/^ +| +$/g, "") : out;
 }
 
-export function oraToChar(v, fmt, nls = null) {
+// Argument facultatif que l'étudiant a écrit et qui vaut NULL : la fonction rend NULL. (Omis, il
+// arrive en NULL et prend sa valeur par défaut.) Voir given de Compat.
+const NULL_GIVEN = "\x01NULL";
+export function oraGiven(v) {
+  return v === null ? NULL_GIVEN : v;
+}
+const isGivenNull = (v) => v === NULL_GIVEN || v === "";
+
+// CAST(v AS VARCHAR2(size)) : texte coupé à size octets (unit impair : caractères), sans couper un
+// caractère ; nombre ou date trop longs : erreur (relevé sous Oracle 23ai). Une date, que SQLite
+// range en texte ISO, est reconnue par son type : rewriteDateOperands (oracle-types.js) l'enveloppe
+// dans ORA_CAST_DAY ; un texte '2026-01-15' est coupé comme un autre.
+export function oraCastText(v, size, unit) {
   if (v === null) return null;
+  const number = typeof v === "number";
+  let used = 0, kept = "";
+  for (const c of number ? numText(v) : v) {
+    used += unit % 2 ? 1 : UTF8.encode(c).length;
+    if (used > size) {
+      if (!number) break;
+      throw "ORA-25137: Data value out of range - CAST : le nombre converti en texte ne tient pas dans la " +
+        "taille demandée ; agrandissez le type.";
+    }
+    kept += c;
+  }
+  return nonEmpty(kept);
+}
+export function oraCastDay(v, size, unit) {
+  const day = oraToChar(v, null);
+  if (day !== null && day.length > size) {
+    throw (unit >= 2 ? "ORA-25137: Data value out of range" : "ORA-01801: date format is too long for internal buffer") + " - CAST : la date convertie en texte " +
+      "(DD-MON-RR) ne tient pas dans la taille demandée ; agrandissez le type.";
+  }
+  return day;
+}
+const UTF8 = new TextEncoder();
+
+export function oraToChar(v, fmt, nls = null) {
+  if (v === null || fmt === NULL_GIVEN) return null;
+  // Format '' : NULL pour une date, un nombre n'y tient pas (relevé sous Oracle 23ai).
+  if (fmt === "") return asDate(v) !== null || num(v) === null ? null : "#";
   const dt = asDate(v);
   if (dt !== null) return nonEmpty(formatDate(dt, fmt === null ? "DD-MON-RR" : text(fmt), language(nls)));
   if (nls !== null) throw "TO_CHAR d'un nombre avec un paramètre NLS : la page ne le simule pas";
@@ -4071,7 +4142,7 @@ export function oraToDateNls(v, fmt, nls) {
 }
 
 export function oraToDate(v, fmt, nls = null) {
-  if (v === null) return null;
+  if (v === null || isGivenNull(fmt)) return null;
   const lang = language(nls);
   const s = typeof v === "string" ? v : text(v);   // un texte se lit tel quel
   fmt = fmt === null ? "DD-MON-RR" : text(fmt);
@@ -4246,7 +4317,7 @@ export function oraLastDay(v) {
 }
 
 export function oraTrunc(v, fmt) {
-  if (v === null) return null;
+  if (v === null || isGivenNull(fmt)) return null;
   const dt = asDate(v);
   if (dt !== null) {
     const up = fmt === null ? "DD" : text(fmt).toUpperCase();
@@ -4274,7 +4345,7 @@ export function oraTrunc(v, fmt) {
 
 // ROUND Oracle : arrondi décimal exact, demi vers l'infini ; date → jour le plus proche.
 export function oraRound(v, n) {
-  if (v === null) return null;
+  if (v === null || isGivenNull(n)) return null;
   const dt = asDate(v);
   if (dt !== null) {
     const up = n === null ? "DD" : text(n).toUpperCase();
@@ -4466,7 +4537,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_AS_DATE: oraAsDate, ORA_TEXT_DATE: oraTextDate, ORA_TEXT_DATE_IN: oraTextDateIn, ORA_NUM_IN: oraNumIn, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
   ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle, ORA_LOOP: oraLoop,
-  ORA_NUM_TEXT: oraNumText,
+  ORA_NUM_TEXT: oraNumText, ORA_GIVEN: oraGiven, ORA_CAST_TEXT: oraCastText, ORA_CAST_DAY: oraCastDay,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.

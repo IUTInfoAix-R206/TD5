@@ -172,7 +172,7 @@ export function rewriteDateOperands(sql, schema) {
   const t = r.t;
   // Sans colonne DATE, seules les affectations (nombre rangé dans une colonne de texte) sont réécrites.
   const dates = Object.values(declared).some((cols) => cols.some((d) => FAMILY(d) === "DATE"));
-  if (!dates && !t.some((x, m) => r.isWord(m, "INSERT", "UPDATE"))) return sql;
+  if (!dates && !t.some((x, m) => r.isWord(m, "INSERT", "UPDATE", "ORA_CAST_TEXT"))) return sql;
   if (!t.length || r.isWord(0, "ALTER") || (r.isWord(0, "CREATE") && !r.t.some((x, m) => r.isWord(m, "VIEW")))) return sql;
   const reading = r.reading();
   const { types, family, opening, close, callName, isDate } = dateReader(r, reading, schema);
@@ -235,6 +235,10 @@ export function rewriteDateOperands(sql, schema) {
       const targets = name === "ORA_CONCAT" || name === "CONCAT" ? args : name === "ORA_TRIM" ? args.slice(-1) :
         TEXT_FIRST.includes(name) ? args.slice(0, 1) : [];
       for (const [a, b] of targets) if (isDate(a, b)) toChar(a, b);
+      // CAST d'une date en texte : refusé si elle n'y tient pas, au lieu d'être coupé.
+      if (name === "ORA_CAST_TEXT" && isDate(...args[0])) {
+        wraps.push([...args[0], "ORA_CAST_DAY(", `, ${sql.slice(t[args[1][0]][2], t[args[2][1] - 1][3])})`]);
+      }
       // Argument date d'une fonction de date : un texte y est converti (MONTHS_BETWEEN(d, '01-JAN-85')).
       const dated = name === "ORA_MONTHS_BETWEEN" ? args : DATE_ARG_FIRST.includes(name) ? args.slice(0, 1) : [];
       for (const [a, b] of dated) if (constantText(r, a)?.end === b) asDate(a);

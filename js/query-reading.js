@@ -61,7 +61,9 @@ function nthFrom(rw, m) {
 //   end (« ) », « ; » ou opération ensembliste qui la termine, ou fin du texte), clauses
 //   (mot → position de sa 1re occurrence au premier niveau : FROM WHERE GROUP HAVING ORDER FETCH
 //   OFFSET LIMIT WINDOW CONNECT START ; GROUP et ORDER suivis de BY, ORDER aussi de SIBLINGS BY), first (1re clause ou end),
-//   region(nom, saut = 1) ([début, fin[ d'une clause, null si absente), items ([début, fin,
+//   connects (positions de tous ses CONNECT BY : Oracle en admet plusieurs et garde le dernier),
+//   region(nom, saut = 1) ([début, fin[ d'une clause, null si absente), regionAt(position, saut)
+//   (la même pour une clause donnée par sa position), items ([début, fin,
 //   alias] des éléments du SELECT, alias en majuscules ou null, hors de [début, fin[),
 //   from ([{ start, schema, table, open, after, alias }] : relations du FROM au premier
 //   niveau, après FROM, une virgule ou JOIN ; table : position de la dernière partie du nom
@@ -289,7 +291,7 @@ function readSelect(rw, k) {
       depth--;
     } else if (depth === 0 && (rw.isOp(end, ";") || rw.isWord(end, ...SET_OPS))) break;
   }
-  const clauses = {};
+  const clauses = {}, connects = [];
   for (let m = k + 1, depth = 0; m < end; m++) {
     if (rw.isOp(m, "(")) depth++;
     else if (rw.isOp(m, ")")) depth--;
@@ -301,13 +303,12 @@ function readSelect(rw, k) {
           (up === "ORDER" && rw.isWord(m + 1, "SIBLINGS") && rw.isWord(m + 2, "BY")))) {
         clauses[up] = m;
       }
+      if (up === "CONNECT" && !alias && rw.isWord(m + 1, "BY")) connects.push(m);
     }
   }
-  const region = (name, skip = 1) => {
-    if (!(name in clauses)) return null;
-    const after = Object.values(clauses).filter((p) => p > clauses[name]);
-    return [clauses[name] + skip, after.length ? Math.min(...after) : end];
-  };
+  const regionAt = (at, skip = 1) =>
+    [at + skip, Math.min(end, ...[...Object.values(clauses), ...connects].filter((p) => p > at))];
+  const region = (name, skip = 1) => (name in clauses ? regionAt(clauses[name], skip) : null);
   const first = Object.keys(clauses).length ? Math.min(...Object.values(clauses)) : end;
 
   // Éléments du SELECT : [début, fin, alias], l'alias (et son AS) hors de [début, fin[.
@@ -354,5 +355,5 @@ function readSelect(rw, k) {
       depth += (rw.isOp(m, "(") ? 1 : 0) - (rw.isOp(m, ")") ? 1 : 0);
     }
   }
-  return { k, end, clauses, first, region, items, from, ons };
+  return { k, end, clauses, connects, first, region, regionAt, items, from, ons };
 }
