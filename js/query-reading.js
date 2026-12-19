@@ -18,7 +18,7 @@ const AFTER_ALIAS = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "JOIN", "INNER
   "CROSS", "NATURAL", "ON", "USING", "UNION", "INTERSECT", "MINUS", "EXCEPT", "CONNECT", "START"];
 // FETCH FIRST|NEXT ou OFFSET n en m : la clause, pas un alias (FROM t fetch FETCH FIRST 1 ROWS ONLY).
 const rowLimit = (rw, m) => (rw.isWord(m, "FETCH") && rw.isWord(m + 1, "FIRST", "NEXT")) ||
-  (rw.isWord(m, "OFFSET") && rw.t[m + 1]?.[0] === "num");
+  (rw.isWord(m, "OFFSET") && rw.t[m + 1]?.kind === "num");
 const SELECT_CLAUSES = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "FETCH", "OFFSET", "LIMIT", "WINDOW",
   "CONNECT", "START"];
 // Mots qui terminent la condition ON d'une jointure du FROM.
@@ -105,11 +105,11 @@ export function readQuery(source) {
   // WITH nom [(colonnes)] AS ( … ) ; les sous-requêtes suivantes après une virgule.
   const ctes = [], cteBody = new Set();
   for (let m = 1; m < n; m++) {
-    if (!(rw.isWord(m - 1, "WITH") || rw.isOp(m - 1, ",")) || !["id", "qid"].includes(t[m][0])) continue;
+    if (!(rw.isWord(m - 1, "WITH") || rw.isOp(m - 1, ",")) || !["id", "qid"].includes(t[m].kind)) continue;
     let k = m + 1;
     const columns = [];
     if (rw.isOp(k, "(")) {
-      for (k++; k < n && !rw.isOp(k, ")"); k++) if (["id", "qid"].includes(t[k][0])) columns.push(k);
+      for (k++; k < n && !rw.isOp(k, ")"); k++) if (["id", "qid"].includes(t[k].kind)) columns.push(k);
       k++;
     }
     if (!(rw.isWord(k, "AS") && rw.isOp(k + 1, "("))) continue;
@@ -165,7 +165,7 @@ export function readQuery(source) {
         setSeen.push(false);
         frames.push({ clause: "other", block: blocks.length - 1 });
       } else {
-        const call = m > 0 && t[m - 1][0] === "id" && !KEYWORDS.has(t[m - 1][1].toUpperCase());
+        const call = m > 0 && t[m - 1].kind === "id" && !KEYWORDS.has(t[m - 1].upper);
         // FROM ((SELECT …) k JOIN …) : la parenthèse d'une jointure garde la clause from.
         const joined = top().clause === "from" && rw.isOp(m + 1, "(");
         frames.push({ clause: call ? "call" : joined ? "from" : "other", block: top().block });
@@ -226,8 +226,8 @@ export function readQuery(source) {
 // lecture tolérante des explications d'erreurs, qui suit un texte souvent erroné.
 function readRelations(rw, statements, opensQuery) {
   const t = rw.t;
-  const word = (k) => (k >= 0 && k < t.length && t[k][0] === "id" ? t[k][1].toUpperCase() : null);
-  const isName = (k) => k < t.length && ["id", "qid"].includes(t[k][0]) && !KEYWORDS.has(t[k][1].toUpperCase());
+  const word = (k) => rw.word(k);
+  const isName = (k) => k < t.length && ["id", "qid"].includes(t[k].kind) && !KEYWORDS.has(t[k].upper);
   const heads = new Set(statements.map((s) => s.start));
   const relations = [];
   const groups = new Map();                                // relation → « ( » des jointures qui l'ouvrent
@@ -308,7 +308,7 @@ function depthBetween(rw, a, b) {
 // Requête SELECT dont le mot SELECT est en k (voir selects ci-dessus).
 function readSelect(rw, k) {
   const t = rw.t;
-  const isName = (m) => m >= 0 && m < t.length && (t[m][0] === "id" || t[m][0] === "qid");
+  const isName = (m) => m >= 0 && m < t.length && (t[m].kind === "id" || t[m].kind === "qid");
   let end = k + 1;
   for (let depth = 0; end < t.length; end++) {
     if (rw.isOp(end, "(")) depth++;
@@ -321,8 +321,8 @@ function readSelect(rw, k) {
   for (let m = k + 1, depth = 0; m < end; m++) {
     if (rw.isOp(m, "(")) depth++;
     else if (rw.isOp(m, ")")) depth--;
-    else if (depth === 0 && t[m][0] === "id") {
-      const up = t[m][1].toUpperCase();
+    else if (depth === 0 && t[m].kind === "id") {
+      const up = t[m].upper;
       const alias = ALIAS_WORDS.has(up) && (rw.isWord(m - 1, "AS") || m + 1 >= end ||
         rw.isOp(m + 1, ",", ")", ";", ".") || rw.isWord(m + 1, ...AFTER_ALIAS) || rowLimit(rw, m + 1));
       if (SELECT_CLAUSES.includes(up) && !nthFrom(rw, m) && !alias && !(up in clauses) && (!["GROUP", "ORDER"].includes(up) || rw.isWord(m + 1, "BY") ||
@@ -343,11 +343,11 @@ function readSelect(rw, k) {
   const items = rw.splitTop(a, first).map(([s, e]) => {
     let alias = null;
     if (e - s >= 3 && rw.isWord(e - 2, "AS")) {
-      alias = t[e - 1][1].toUpperCase(); e -= 2;
-    } else if (e - s >= 2 && isName(e - 1) && !(t[e - 1][0] === "id" && KEYWORDS.has(t[e - 1][1].toUpperCase()) &&
-        !ALIAS_WORDS.has(t[e - 1][1].toUpperCase())) &&
-        !(t[e - 2][0] === "op" && t[e - 2][1] !== ")")) {
-      alias = t[e - 1][1].toUpperCase(); e -= 1;
+      alias = t[e - 1].upper; e -= 2;
+    } else if (e - s >= 2 && isName(e - 1) && !(t[e - 1].kind === "id" && KEYWORDS.has(t[e - 1].upper) &&
+        !ALIAS_WORDS.has(t[e - 1].upper)) &&
+        !(t[e - 2].kind === "op" && t[e - 2].text !== ")")) {
+      alias = t[e - 1].upper; e -= 1;
     }
     return [s, e, alias];
   });
@@ -372,9 +372,9 @@ function readSelect(rw, k) {
           const close = rw.matchParen(m, frm[1]);
           item.after = close === null ? frm[1] : close + 1;
         }
-        const word = item.after !== null && item.after < frm[1] && t[item.after][0] === "id" ? t[item.after][1].toUpperCase() : null;
+        const word = item.after !== null && item.after < frm[1] && t[item.after].kind === "id" ? t[item.after].upper : null;
         if (item.after !== null && item.after < frm[1] && isName(item.after) && (!KEYWORDS.has(word) ||
-            (ALIAS_WORDS.has(word) && !rowLimit(rw, item.after) && !(word === "LIMIT" && t[item.after + 1]?.[0] === "num"))))
+            (ALIAS_WORDS.has(word) && !rowLimit(rw, item.after) && !(word === "LIMIT" && t[item.after + 1]?.kind === "num"))))
           item.alias = item.after;
         if (item.after !== null || item.open !== null) from.push(item);
       }

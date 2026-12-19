@@ -42,8 +42,8 @@ function projection(subq) {
 
 // Jeton qui peut terminer une expression, donc précéder un alias écrit sans AS.
 function endsOperand(r, k) {
-  const [kind, text] = r.t[k];
-  if (kind === "id") return text.toUpperCase() === "END" || !KEYWORDS.has(text.toUpperCase());
+  const { kind, upper } = r.t[k];
+  if (kind === "id") return upper === "END" || !KEYWORDS.has(upper);
   return kind === "qid" || kind === "num" || kind === "str" || r.isOp(k, ")");
 }
 
@@ -53,25 +53,25 @@ function endsOperand(r, k) {
 // mots d'une expression, ne sont pas pris pour un alias écrit sans AS.
 function projColname({ r, a, b }) {
   const t = r.t, last = b - 1;
-  if (!NAME.includes(t[last][0])) return null;
-  if (r.isWord(last - 1, "AS")) return last - 1 > a ? t[last][1] : null;      // expr AS alias
+  if (!NAME.includes(t[last].kind)) return null;
+  if (r.isWord(last - 1, "AS")) return last - 1 > a ? t[last].text : null;      // expr AS alias
   if (r.isWord(last, "END", "NULL")) return null;
-  if (last === a) return t[last][0] === "id" && KEYWORDS.has(t[last][1].toUpperCase()) ? null : t[last][1]; // colonne
-  if (last === a + 2 && NAME.includes(t[a][0]) && r.isOp(a + 1, ".")) return t[last][1]; // t.colonne
-  return endsOperand(r, last - 1) ? t[last][1] : null;                        // expr alias
+  if (last === a) return t[last].kind === "id" && KEYWORDS.has(t[last].upper) ? null : t[last].text; // colonne
+  if (last === a + 2 && NAME.includes(t[a].kind) && r.isOp(a + 1, ".")) return t[last].text; // t.colonne
+  return endsOperand(r, last - 1) ? t[last].text : null;                        // expr alias
 }
 
 // Projection `*` ou `t.*` : pas d'alias possible.
 function isStar({ r, a, b }) {
   return (b === a + 1 && r.isOp(a, "*")) ||
-    (b === a + 3 && NAME.includes(r.t[a][0]) && r.isOp(a + 1, ".") && r.isOp(a + 2, "*"));
+    (b === a + 3 && NAME.includes(r.t[a].kind) && r.isOp(a + 1, ".") && r.isOp(a + 2, "*"));
 }
 
 // Expression unique sans nom : ` AS q_` après son dernier jeton (avant un éventuel
 // commentaire) ; null si la projection a plusieurs expressions.
 function aliasProjection(subq, p) {
   if (p.r.splitTop(p.a, p.b).length > 1) return null;
-  const end = p.r.t[p.b - 1][3];
+  const end = p.r.t[p.b - 1].end;
   return subq.slice(0, end) + " AS q_" + subq.slice(end);
 }
 
@@ -139,7 +139,7 @@ function caseOf(r, k) {
 function operandStart(r, c) {
   let start = null;
   for (let m = c - 1; m >= 0; m--) {
-    const [kind, text] = r.t[m];
+    const { kind, upper } = r.t[m];
     if (r.isOp(m, ")")) {
       const open = r.openOf(m);
       if (open === null) return null;
@@ -150,7 +150,7 @@ function operandStart(r, c) {
       start = m = open;
     } else if (r.isOp(m, "(", ",") || r.isWord(m, ...BEFORE_OPERAND)) break;
     else if (r.isOp(m, ...IN_OPERAND)) start = m;
-    else if (kind === "id" && KEYWORDS.has(text.toUpperCase())) return null;
+    else if (kind === "id" && KEYWORDS.has(upper)) return null;
     else if (kind === "id" || kind === "qid" || kind === "num" || kind === "str") start = m;
     else return null;
   }
@@ -161,11 +161,11 @@ function operandStart(r, c) {
 
 // Composantes d'un opérande : n-uplet (a, b) entre parenthèses, sinon l'opérande seul.
 function components(r, sql, start, end) {
-  const whole = sql.slice(r.t[start][2], r.t[end][3]);
+  const whole = sql.slice(r.t[start].start, r.t[end].end);
   if (!r.isOp(start, "(") || r.matchParen(start, end + 1) !== end) return [whole];
   const parts = r.splitTop(start + 1, end);
   if (parts.length < 2) return [whole];
-  return parts.map(([a, b]) => (a < b ? sql.slice(r.t[a][2], r.t[b - 1][3]) : null));
+  return parts.map(([a, b]) => (a < b ? sql.slice(r.t[a].start, r.t[b - 1].end) : null));
 }
 
 const CONTRARY = { "<": ">=", "<=": ">", ">": "<=", ">=": "<", "=": "<>", "<>": "=", "!=": "=" };
@@ -190,9 +190,9 @@ function exactAll(op, xs, subq, cte) {
 // Comparaison quantifiée lue de l'opérande x (jetons start..c-1) à la parenthèse fermante :
 // texte de remplacement, ou null (la comparaison reste telle quelle).
 function exact(r, sql, start, c, kw, subq, cte) {
-  const op = r.t[c][1], xs = components(r, sql, start, c - 1);
+  const op = r.t[c].text, xs = components(r, sql, start, c - 1);
   if (xs.includes(null)) return null;
-  const x = sql.slice(r.t[start][2], r.t[c - 1][3]);
+  const x = sql.slice(r.t[start].start, r.t[c - 1].end);
   const sr = new Rewriter(subq);
   if (!sr.isWord(0, "SELECT", "WITH")) {
     // Liste de valeurs : une comparaison par valeur.
@@ -202,7 +202,7 @@ function exact(r, sql, start, c, kw, subq, cte) {
     // Une sous-requête de la liste est une valeur scalaire (ORA-01427 au-delà d'une ligne) :
     // enveloppée ici, rewriteScalarSubqueries ayant laissé l'intérieur de ALL (…).
     return rewriteScalarSubqueries(
-      `(${items.map(([a, b]) => `${x} ${op} ${subq.slice(sr.t[a][2], sr.t[b - 1][3])}`).join(join)})`);
+      `(${items.map(([a, b]) => `${x} ${op} ${subq.slice(sr.t[a].start, sr.t[b - 1].end)}`).join(join)})`);
   }
   subq = rewriteQuantifiers(subq, `${cte}n`); // quantificateurs imbriqués
   if (op === "=" && kw !== "ALL") return `${x} IN (${subq})`;
@@ -219,23 +219,23 @@ export function rewriteQuantifiers(sql, cte = freshName(sql)) {
     if (!r.isWord(k, ...QUANTIFIERS) || !r.isOp(k - 1, ...CMP) || !r.isOp(k + 1, "(")) continue;
     const close = r.matchParen(k + 1, t.length);
     if (close === null) continue;
-    const kw = t[k][1].toUpperCase();
+    const kw = t[k].upper;
     // ALL ((SELECT …)) : Oracle y lit la sous-requête elle-même, pas une liste d'une valeur.
     let a = k + 1, b = close;
     while (r.isOp(a + 1, "(") && r.matchParen(a + 1, b) === b - 1 && r.isWord(a + 2, "SELECT", "WITH")) { a++; b--; }
-    const subq = sql.slice(t[a][3], t[b][2]);
+    const subq = sql.slice(t[a].end, t[b].start);
     const start = operandStart(r, k - 1);
-    let from = t[k - 1][2], repl = null;
-    if (start !== null && t[start][2] >= i) {
+    let from = t[k - 1].start, repl = null;
+    if (start !== null && t[start].start >= i) {
       repl = exact(r, sql, start, k - 1, kw, subq, cte);
-      if (repl !== null) from = t[start][2];
+      if (repl !== null) from = t[start].start;
     }
     // Sans opérande lisible : ancienne forme (build() rappelle rewriteQuantifiers sur la
     // sous-requête, quantificateurs imbriqués).
-    if (repl === null) repl = build(t[k - 1][1], kw, subq, cte);
+    if (repl === null) repl = build(t[k - 1].text, kw, subq, cte);
     if (repl === null) continue;
     out += sql.slice(i, from) + repl;
-    i = t[close][3];
+    i = t[close].end;
     k = close;
   }
   return out + sql.slice(i);

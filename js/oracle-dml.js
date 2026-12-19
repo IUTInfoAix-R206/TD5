@@ -43,7 +43,7 @@ class DmlReader extends Rewriter {
     return k < this.n ? this.t[k] : null;
   }
 
-  word(k, ...words) {
+  hasWord(k, ...words) {
     return k < this.n && this.isWord(k, ...words);
   }
 
@@ -54,21 +54,21 @@ class DmlReader extends Rewriter {
   // Jeton k : un nom (identifiant non réservé, ou entre guillemets).
   isName(k) {
     const x = this.at(k);
-    return x !== null && (x[0] === "qid" || (x[0] === "id" && !RESERVED.has(x[1].toUpperCase())));
+    return x !== null && (x.kind === "qid" || (x.kind === "id" && !RESERVED.has(x.upper)));
   }
 
   key(k) {
-    const text = this.t[k][1];
-    return this.t[k][0] === "qid" ? text.slice(1, -1) : text.toUpperCase();
+    const text = this.t[k].text;
+    return this.t[k].kind === "qid" ? text.slice(1, -1) : text.toUpperCase();
   }
 
   // Fin du jeton k dans le texte, jusqu'au début du suivant (espaces compris).
   through(k) {
-    return k + 1 < this.t.length ? this.t[k + 1][2] : this.src.length;
+    return k + 1 < this.t.length ? this.t[k + 1].start : this.src.length;
   }
 
   text(a, b) {
-    return a >= b ? "" : this.src.slice(this.t[a][2], this.t[b - 1][3]);
+    return a >= b ? "" : this.src.slice(this.t[a].start, this.t[b - 1].end);
   }
 
   close(k) {
@@ -98,15 +98,15 @@ class DmlReader extends Rewriter {
     if (this.op(k + 3, ".")) return k + 3;      // schema.table.colonne : laissé à SQLite
     const owner = alias ?? table;
     if (this.key(k) !== this.key(owner)) {
-      const show = (m) => (this.t[m][0] === "qid" ? this.t[m][1] : `"${this.key(m)}"`);
+      const show = (m) => (this.t[m].kind === "qid" ? this.t[m].text : `"${this.key(m)}"`);
       fail(`ORA-00904: ${show(k)}.${show(k + 2)}: invalid identifier - ` +
         (alias !== null
-          ? `la table modifiée s'appelle ${this.t[alias][1]} dans cette instruction : qualifiez la colonne ` +
-            `par cet alias (${this.t[alias][1]}.${this.t[k + 2][1]}) ou ne la qualifiez pas.`
-          : `${this.t[k][1]} ne désigne pas la table modifiée (${this.t[table][1]}) : qualifiez la colonne ` +
-            `par ${this.t[table][1]} ou ne la qualifiez pas.`), this.key(table));
+          ? `la table modifiée s'appelle ${this.t[alias].text} dans cette instruction : qualifiez la colonne ` +
+            `par cet alias (${this.t[alias].text}.${this.t[k + 2].text}) ou ne la qualifiez pas.`
+          : `${this.t[k].text} ne désigne pas la table modifiée (${this.t[table].text}) : qualifiez la colonne ` +
+            `par ${this.t[table].text} ou ne la qualifiez pas.`), this.key(table));
     }
-    this.cuts.push([this.t[k][2], this.t[k + 2][2]]);
+    this.cuts.push([this.t[k].start, this.t[k + 2].start]);
     this.assigned.push(this.key(k + 2));
     return k + 3;
   }
@@ -134,7 +134,7 @@ class DmlReader extends Rewriter {
     let k = next;
     let alias = null;
     if (this.isName(k)) alias = k++;
-    if (!this.word(k, "SET")) {
+    if (!this.hasWord(k, "SET")) {
       fail("ORA-00971: missing SET keyword - un UPDATE s'écrit UPDATE table [alias] SET colonne = valeur " +
         "[WHERE …] : sans AS devant l'alias, sans jointure (une sous-requête dans SET ou WHERE lit les " +
         "autres tables).");
@@ -143,20 +143,20 @@ class DmlReader extends Rewriter {
     let first = true;
     for (;;) {
       const x = this.at(k);
-      if (!first && (x === null || this.word(k, "WHERE", "RETURNING", "RETURN", "LOG"))) {
+      if (!first && (x === null || this.hasWord(k, "WHERE", "RETURNING", "RETURN", "LOG"))) {
         fail("ORA-03083: Missing column or expression in the SET clause of an UPDATE statement - " +
-          `virgule en trop avant ${x === null ? "la fin" : x[1].toUpperCase()}.`);
+          `virgule en trop avant ${x === null ? "la fin" : x.upper}.`);
       }
       if (x === null) {
         fail("ORA-00921: unexpected end of SQL command - SET est suivi d'au moins une affectation (colonne = valeur).");
       }
-      if (this.op(k, ",") || (x[0] === "id" && RESERVED.has(x[1].toUpperCase()))) {
-        fail(`ORA-03050: invalid identifier: "${x[0] === "id" ? x[1].toUpperCase() : x[1]}" is a reserved word - ` +
+      if (this.op(k, ",") || (x.kind === "id" && RESERVED.has(x.upper))) {
+        fail(`ORA-03050: invalid identifier: "${x.kind === "id" ? x.upper : x.text}" is a reserved word - ` +
           "une colonne à modifier est attendue ici (colonne = valeur, affectations séparées par des virgules).");
       }
       k = this.op(k, "(") ? this.targets(k, table, alias) : this.target(k, table, alias);
       // Fin de l'affectation : virgule de premier niveau, ou fin de la liste.
-      while (k < this.n && !this.op(k, ",") && !this.word(k, "WHERE", "RETURNING", "RETURN", "LOG")) {
+      while (k < this.n && !this.op(k, ",") && !this.hasWord(k, "WHERE", "RETURNING", "RETURN", "LOG")) {
         k = this.op(k, "(") ? this.close(k) + 1 : k + 1;
       }
       if (!this.op(k, ",")) break;
@@ -172,8 +172,8 @@ class DmlReader extends Rewriter {
   }
 
   insert() {
-    if (this.word(1, "ALL", "FIRST")) return { multi: this.multi() };
-    if (!this.word(1, "INTO")) {
+    if (this.hasWord(1, "ALL", "FIRST")) return { multi: this.multi() };
+    if (!this.hasWord(1, "INTO")) {
       fail("ORA-00925: missing INTO keyword - un INSERT s'écrit INSERT INTO table [(colonnes)] VALUES (…) " +
         "ou INSERT INTO table [(colonnes)] SELECT ….");
     }
@@ -182,16 +182,16 @@ class DmlReader extends Rewriter {
     let alias = null;
     if (this.isName(k)) {
       alias = k;
-      this.cuts.push([this.t[k][2], this.through(k)]);
+      this.cuts.push([this.t[k].start, this.through(k)]);
       k++;
     }
     let list = null;
-    if (this.op(k, "(") && !this.word(k + 1, "SELECT", "WITH")) {
+    if (this.op(k, "(") && !this.hasWord(k + 1, "SELECT", "WITH")) {
       list = k;
       k = this.targets(k, table, alias);
     }
     this.virtualInsert(this.key(table), list, k);
-    if (this.word(k, "VALUES") && this.op(k + 1, "(")) this.defaults(list, k + 1, this.key(table));
+    if (this.hasWord(k, "VALUES") && this.op(k + 1, "(")) this.defaults(list, k + 1, this.key(table));
     return { sql: this.edited() };
   }
 
@@ -208,7 +208,7 @@ class DmlReader extends Rewriter {
     const named = list === null ? info.columns
       : this.splitTop(list + 1, this.close(list)).map(([a, b]) => this.key(this.op(a + 1, ".") ? a + 2 : a));
     const isDefault = ([a, b]) => b === a + 1 && this.isWord(a, "DEFAULT");
-    if (values || (this.word(k, "VALUES") && this.op(k + 1, "("))) {
+    if (values || (this.hasWord(k, "VALUES") && this.op(k + 1, "("))) {
       const parts = values ?? this.splitTop(k + 2, this.close(k + 1));
       if (parts.length !== named.length) return;
       if (parts.some((v, i) => info.virtual.has(named[i]) && !isDefault(v))) refuse();
@@ -221,9 +221,9 @@ class DmlReader extends Rewriter {
     // INSERT INTO t SELECT … : un élément par colonne de la table.
     let a = k;
     while (this.op(a, "(")) a++;
-    if (!this.word(a, "SELECT")) return;
+    if (!this.hasWord(a, "SELECT")) return;
     let b = a + 1;
-    while (b < this.n && !this.word(b, "FROM")) b = this.op(b, "(") ? this.close(b) + 1 : b + 1;
+    while (b < this.n && !this.hasWord(b, "FROM")) b = this.op(b, "(") ? this.close(b) + 1 : b + 1;
     const items = this.splitTop(a + 1, b);
     if (items.some(([x, y]) => this.op(y - 1, "*"))) {
       fail("non simulé : INSERT INTO … SELECT * dans une table qui a des colonnes virtuelles : nommez les " +
@@ -245,7 +245,7 @@ class DmlReader extends Rewriter {
     if (!this.columnsOf(table)) return;               // vue : valeur par défaut de sa table inconnue ici
     if (columns.length !== values.length) {
       // Nombre différent : l'erreur d'Oracle (ORA-00913, ORA-00947) reste à SQLite.
-      for (const [a, b] of values) if (isDefault([a, b])) this.cuts.push([this.t[a][2], this.t[a][3], "NULL"]);
+      for (const [a, b] of values) if (isDefault([a, b])) this.cuts.push([this.t[a].start, this.t[a].end, "NULL"]);
       return;
     }
     const kept = values.map((v, i) => [v, columns[i]]).filter(([v]) => !isDefault(v));
@@ -253,13 +253,13 @@ class DmlReader extends Rewriter {
     const text = kept.length
       ? `(${kept.map(([, c]) => c).join(", ")}) VALUES (${kept.map(([[a, b]]) => this.text(a, b)).join(", ")})`
       : "DEFAULT VALUES";
-    this.cuts = this.cuts.filter(([a]) => a < this.t[from][2] || a >= this.t[close][3]);
-    this.cuts.push([this.t[from][2], this.t[close][3], text]);
+    this.cuts = this.cuts.filter(([a]) => a < this.t[from].start || a >= this.t[close].end);
+    this.cuts.push([this.t[from].start, this.t[close].end, text]);
   }
 
   // INSERT ALL | FIRST : plan des insertions.
   multi() {
-    const first = this.word(1, "FIRST");
+    const first = this.hasWord(1, "FIRST");
     let k = 2;
     const branches = [];
     const missingSelect = () => fail("ORA-00928: SELECT keyword missing - après les clauses INTO, un INSERT " +
@@ -267,19 +267,19 @@ class DmlReader extends Rewriter {
       "ou SELECT * FROM DUAL pour une seule ligne).");
     const intos = (required) => {
       const out = [];
-      if (required && !this.word(k, "INTO")) {
+      if (required && !this.hasWord(k, "INTO")) {
         fail("ORA-00925: missing INTO keyword - chaque branche insère dans au moins une table : INTO table VALUES (…).");
       }
-      while (this.word(k, "INTO")) {
+      while (this.hasWord(k, "INTO")) {
         const [table, next] = this.table(k + 1);
         k = next;
         let columns = null, values = null;
-        if (this.op(k, "(") && !this.word(k + 1, "SELECT", "WITH")) {
+        if (this.op(k, "(") && !this.hasWord(k + 1, "SELECT", "WITH")) {
           const end = this.close(k);
           columns = this.text(k + 1, end);
           k = end + 1;
         }
-        if (this.word(k, "VALUES")) {
+        if (this.hasWord(k, "VALUES")) {
           if (!this.op(k + 1, "(")) missingSelect();
           const end = this.close(k + 1);
           values = this.text(k + 2, end);
@@ -304,28 +304,28 @@ class DmlReader extends Rewriter {
       }
       return out;
     };
-    if (this.word(k, "WHEN")) {
-      while (this.word(k, "WHEN")) {
+    if (this.hasWord(k, "WHEN")) {
+      while (this.hasWord(k, "WHEN")) {
         let m = k + 1;
         let cases = 0;                           // CASE … THEN … END dans la condition
-        while (m < this.n && !(cases === 0 && this.word(m, "THEN", "INTO"))) {
-          if (this.word(m, "CASE")) cases++;
-          else if (this.word(m, "END")) cases--;
+        while (m < this.n && !(cases === 0 && this.hasWord(m, "THEN", "INTO"))) {
+          if (this.hasWord(m, "CASE")) cases++;
+          else if (this.hasWord(m, "END")) cases--;
           m = this.op(m, "(") ? this.close(m) + 1 : m + 1;
         }
-        if (!this.word(m, "THEN")) fail("ORA-02000: missing THEN keyword - chaque condition s'écrit WHEN condition THEN INTO ….");
+        if (!this.hasWord(m, "THEN")) fail("ORA-02000: missing THEN keyword - chaque condition s'écrit WHEN condition THEN INTO ….");
         const when = this.text(k + 1, m);
         k = m + 1;
         branches.push({ when, intos: intos(true) });
       }
-      if (this.word(k, "ELSE")) {
+      if (this.hasWord(k, "ELSE")) {
         k++;
         branches.push({ when: "ELSE", intos: intos(true) });
       }
     } else if (first) {
       fail("ORA-02000: missing WHEN keyword - INSERT FIRST choisit la première branche WHEN … THEN dont la " +
         "condition est vraie : sans condition, écrivez INSERT ALL.");
-    } else if (this.word(k, "INTO")) {
+    } else if (this.hasWord(k, "INTO")) {
       branches.push({ when: null, intos: intos(true) });
     } else {
       fail("ORA-02000: missing WHEN or INTO keyword - INSERT ALL est suivi de clauses INTO table VALUES (…), " +
@@ -334,7 +334,7 @@ class DmlReader extends Rewriter {
     // Requête source : SELECT, WITH, ou entre parenthèses ; jusqu'à la fin de l'instruction.
     let a = k, b = this.n;
     while (this.op(a, "(") && this.close(a) === b - 1) { a++; b--; }
-    if (!this.word(a, "SELECT", "WITH")) missingSelect();
+    if (!this.hasWord(a, "SELECT", "WITH")) missingSelect();
     return { first, branches, source: this.text(a, b) };
   }
 }
@@ -343,8 +343,8 @@ class DmlReader extends Rewriter {
 export function readDml(statement, columnsOf = () => null, virtualOf = () => null) {
   const r = new DmlReader(statement, columnsOf, virtualOf);
   try {
-    if (r.word(0, "UPDATE")) return r.update();
-    if (r.word(0, "INSERT")) return r.insert();
+    if (r.hasWord(0, "UPDATE")) return r.update();
+    if (r.hasWord(0, "INSERT")) return r.insert();
     return { sql: statement };
   } catch (e) {
     if (e && typeof e.error === "string") return { error: e.error, table: e.table };

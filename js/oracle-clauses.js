@@ -46,9 +46,9 @@ function rewriteLoneHaving(sql) {
     const at = sel.clauses.HAVING;
     const where = sel.region("WHERE");
     if (where) {
-      edits.push([r.t[at][2], r.t[at][3], ") AND"], [r.t[where[0]][2], r.t[where[0]][2], "("]);
+      edits.push([r.t[at].start, r.t[at].end, ") AND"], [r.t[where[0]].start, r.t[where[0]].start, "("]);
     } else {
-      edits.push([r.t[at][2], r.t[at][3], "WHERE"]);
+      edits.push([r.t[at].start, r.t[at].end, "WHERE"]);
     }
   }
   for (const [a, b, text] of edits.sort((x, y) => y[0] - x[0])) sql = sql.slice(0, a) + text + sql.slice(b);
@@ -64,7 +64,7 @@ function rewriteGroupConstants(sql) {
   for (const sel of r.reading().selects) {
     const group = sel.region("GROUP", 2);
     if (!group) continue;
-    for (const [a, b] of r.splitTop(...group)) if (b - a === 1 && r.t[a][0] === "num") ends.push(r.t[a][3]);
+    for (const [a, b] of r.splitTop(...group)) if (b - a === 1 && r.t[a].kind === "num") ends.push(r.t[a].end);
   }
   for (const end of ends.sort((x, y) => y - x)) sql = `${sql.slice(0, end)}+0${sql.slice(end)}`;
   return sql;
@@ -79,7 +79,7 @@ function rewriteUnique(sql) {
   for (let k = t.length - 1; k > 0; k--) {
     if (!r.isWord(k, "UNIQUE")) continue;
     if (!(r.isWord(k - 1, "SELECT") || (r.isOp(k - 1, "(") && k > 1 && r.isWord(k - 2, ...AGGREGATES)))) continue;
-    out = out.slice(0, t[k][2]) + "DISTINCT" + out.slice(t[k][3]);
+    out = out.slice(0, t[k].start) + "DISTINCT" + out.slice(t[k].end);
   }
   return out;
 }
@@ -92,10 +92,10 @@ function reorder(sql) {
     const t = r.t;
     const [ha, hb] = sel.region("HAVING");
     const [ga, gb] = sel.region("GROUP", 2);
-    const text = (a, b) => r.src.slice(t[a][2], t[b - 1][3]);
+    const text = (a, b) => r.src.slice(t[a].start, t[b - 1].end);
     // HAVING c GROUP BY g → GROUP BY g HAVING c (les blancs qui suivent g restent en place).
-    sql = sql.slice(0, t[sel.clauses.HAVING][2]) + `GROUP BY ${text(ga, gb)} HAVING ${text(ha, hb)}` +
-      sql.slice(t[gb - 1][3]);
+    sql = sql.slice(0, t[sel.clauses.HAVING].start) + `GROUP BY ${text(ga, gb)} HAVING ${text(ha, hb)}` +
+      sql.slice(t[gb - 1].end);
   }
 }
 
@@ -131,7 +131,7 @@ export function checkClauses(r) {
       if (r.isOp(m, "(")) depth++;
       else if (r.isOp(m, ")")) depth--;
       else if (depth === 0 && ((r.isWord(m, "GROUP") && r.isWord(m + 1, "BY")) || r.isWord(m, "HAVING"))) {
-        const word = t[m][1].toUpperCase();
+        const word = t[m].upper;
         if (seen.has(word)) {
           return `ORA-01787: only one clause allowed per query block - ${word === "GROUP" ? "GROUP BY" : word} ` +
             "figure deux fois : une requête n'a qu'un GROUP BY et qu'un HAVING (réunissez les conditions par AND).";
@@ -145,10 +145,10 @@ export function checkClauses(r) {
     // sa dernière branche. Entre parenthèses, Oracle attend la « ) » : ORA-00907.
     if (ends.length && sel.end < t.length && r.isWord(sel.end, ...SET_OPS) && kind !== "top") {
       return "ORA-00907: missing right parenthesis - dans une requête entre parenthèses, ORDER BY, FETCH " +
-        `et OFFSET terminent la requête : placez-les après la dernière branche du ${t[sel.end][1].toUpperCase()}.`;
+        `et OFFSET terminent la requête : placez-les après la dernière branche du ${t[sel.end].upper}.`;
     }
     if (ends.length && sel.end < t.length && r.isWord(sel.end, ...SET_OPS)) {
-      const op = t[sel.end][1].toUpperCase();
+      const op = t[sel.end].upper;
       const what = ends.map((c) => (c === "ORDER" ? "ORDER BY" : c)).join(", ");
       return `ORA-03048: SQL reserved word '${op}' is not syntactically valid following '${r.before(sel.end)}' - ` +
         `${what} porte sur tout le résultat : placez-le après la dernière branche du ${op}.`;
@@ -205,7 +205,7 @@ function misplacedWith(r, q, at, setOpBefore) {
     }
     return -1;
   };
-  const call = (k) => k > 0 && t[k - 1][0] === "id" && !KEYWORDS.has(t[k - 1][1].toUpperCase()) && !r.isWord(k - 1, ...BEFORE_QUERY);
+  const call = (k) => k > 0 && t[k - 1].kind === "id" && !KEYWORDS.has(t[k - 1].upper) && !r.isWord(k - 1, ...BEFORE_QUERY);
   let open = at, bad = false, wrapped = false;
   if (r.isOp(at - 1, "(")) open = at - 1;
   for (;;) {
@@ -255,16 +255,16 @@ function afterOperator(r, k) {
     for (let j = from, depth = 0; j >= 0; j--) {
       if (r.isOp(j, ")")) depth++;
       else if (r.isOp(j, "(") && depth-- === 0) return null;
-      else if (depth === 0 && r.isWord(j, ...words)) return r.t[j][1].toUpperCase();
+      else if (depth === 0 && r.isWord(j, ...words)) return r.t[j].upper;
     }
     return null;
   };
   if (r.isWord(k, "AND")) return back(k - 1, ["BETWEEN", "AND", "OR", "WHERE", "ON", "HAVING", "WHEN", "SELECT"]) === "BETWEEN";
-  if (r.isOp(k, "=") && ["id", "qid"].includes(r.t[k - 1]?.[0])) {
+  if (r.isOp(k, "=") && ["id", "qid"].includes(r.t[k - 1]?.kind)) {
     const name = r.isOp(k - 2, ".") ? k - 3 : k - 1;
     if (r.isWord(name - 1, "SET") || (r.isOp(name - 1, ",") && back(name - 1, ["SET", "WHERE", "SELECT"]) === "SET")) return false;
   }
-  return r.t[k][0] === "op" && !r.isOp(k, ",", ")");
+  return r.t[k].kind === "op" && !r.isOp(k, ",", ")");
 }
 
 // ((SELECT …)) : Oracle y lit (SELECT …). Les parenthèses d'un appel de fonction et de VALUES sont gardées.
@@ -277,14 +277,14 @@ export function rewriteDoubledParens(sql) {
     if (!r.isOp(m, "(") || !r.isOp(m + 1, "(") || q.match(m) < 0 || q.match(m + 1) !== q.match(m) - 1) continue;
     let k = m + 1;
     while (r.isOp(k, "(")) k++;
-    if (!r.isWord(k, "SELECT", "WITH") || (m > 0 && t[m - 1][0] === "id" && !r.isWord(m - 1, ...BEFORE_QUERY))) continue;
+    if (!r.isWord(k, "SELECT", "WITH") || (m > 0 && t[m - 1].kind === "id" && !r.isWord(m - 1, ...BEFORE_QUERY))) continue;
     // Le contenu doit être une requête : ((SELECT …) + 1) n'en est pas une.
     if (!q.blocks.some((b) => b.open === m + 1)) continue;
     drop.push(m + 1, q.match(m + 1));
   }
   if (!drop.length) return sql;
   let out = "", at = 0;
-  for (const k of drop.sort((a, b) => a - b)) { out += sql.slice(at, t[k][2]); at = t[k][3]; }
+  for (const k of drop.sort((a, b) => a - b)) { out += sql.slice(at, t[k].start); at = t[k].end; }
   return out + sql.slice(at);
 }
 
@@ -301,24 +301,24 @@ const LIMIT_HINT = "Oracle n'a pas de LIMIT (MySQL, PostgreSQL, SQLite) : pour g
 function limitClause(r, reading, sel) {
   const t = r.t;
   const top = sel.k + (r.isWord(sel.k + 1, "DISTINCT", "UNIQUE", "ALL") ? 2 : 1);
-  if (r.isWord(top, "TOP") && t[top + 1]?.[0] === "num") {
+  if (r.isWord(top, "TOP") && t[top + 1]?.kind === "num") {
     return "ORA-00923: FROM keyword not found where expected - TOP n est la syntaxe de SQL Server : Oracle " +
       "garde les n premières lignes par FETCH FIRST n ROWS ONLY, à la fin de la requête (après ORDER BY).";
   }
   const k = sel.clauses.LIMIT;
-  const num = t[k + 1]?.[0] === "num", paren = r.isOp(k + 1, "(");
+  const num = t[k + 1]?.kind === "num", paren = r.isOp(k + 1, "(");
   if (k === undefined || !(num || paren || r.isOp(k + 1, "-") || r.isWord(k + 1, "ALL"))) return null;
   if (reading.blocks[reading.blockOf(sel.k)].kind !== "top") {
     return `ORA-00907: missing right parenthesis - ${LIMIT_HINT}`;
   }
   if ((num || paren) && sel.from.some((f) => f.after === k)) {
-    const what = num ? `ORA-03047: number '${t[k + 1][1]}'` : "ORA-03048: SQL reserved word '('";
+    const what = num ? `ORA-03047: number '${t[k + 1].text}'` : "ORA-03048: SQL reserved word '('";
     return `${what} is not syntactically valid following '${r.before(k + 1)}' - ` +
       `Oracle lit LIMIT comme un alias de la table. ${LIMIT_HINT}`;
   }
   // WHERE LIMIT 1, ORDER BY LIMIT 1 : une expression est attendue, Oracle lit LIMIT comme une colonne.
   if (num && r.isWord(k - 1, "WHERE", "AND", "OR", "NOT", "HAVING", "BY", "ON")) {
-    return `ORA-03047: number '${t[k + 1][1]}' is not syntactically valid following '${r.before(k + 1)}' - ` +
+    return `ORA-03047: number '${t[k + 1].text}' is not syntactically valid following '${r.before(k + 1)}' - ` +
       `Oracle lit LIMIT comme une colonne. ${LIMIT_HINT}`;
   }
   const c = sel.clauses;
@@ -327,8 +327,8 @@ function limitClause(r, reading, sel) {
     // Après la hiérarchie, la citation repart d'ORDER BY, FETCH ou OFFSET s'il y en a un.
     const tail = ["ORDER", "FETCH", "OFFSET"].map((x) => c[x]).filter((p) => p > Math.max(c.START, c.CONNECT) && p < k);
     const lead = Math.min(...["START", "CONNECT", "GROUP", "HAVING"].filter((x) => c[x] < k).map((x) => c[x]));
-    const text = tail.length ? r.src.slice(t[Math.min(...tail)][2], t[k][2]) : "";
-    cited = !tail.length ? `...${t[lead][1].toUpperCase()}` : text.length <= 30 ? `...${text}` : cited;
+    const text = tail.length ? r.src.slice(t[Math.min(...tail)].start, t[k].start) : "";
+    cited = !tail.length ? `...${t[lead].upper}` : text.length <= 30 ? `...${text}` : cited;
   }
   return `ORA-03049: SQL keyword 'LIMIT' is not syntactically valid following '${cited}' - ${LIMIT_HINT}`;
 }

@@ -97,17 +97,13 @@ class Query extends Rewriter {
     this.items = this.fromItems();
   }
 
-  word(k) {
-    return k >= 0 && k < this.t.length && this.t[k][0] === "id" ? up(this.t[k][1]) : null;
-  }
-
   isName(k) {
-    return k < this.t.length && ["id", "qid"].includes(this.t[k][0]) && !KEYWORDS.has(up(this.t[k][1]));
+    return k < this.t.length && ["id", "qid"].includes(this.t[k].kind) && !KEYWORDS.has(this.t[k].upper);
   }
 
   bare(k) {
-    const text = this.t[k][1];
-    return this.t[k][0] === "qid" ? text.slice(1, -1) : text;
+    const text = this.t[k].text;
+    return this.t[k].kind === "qid" ? text.slice(1, -1) : text;
   }
 
   // Pour chaque jeton : clause (SELECT, FROM, WHERE, GROUP, HAVING, ORDER, ON, SET, VALUES),
@@ -198,7 +194,7 @@ class Query extends Rewriter {
       if (this.isOp(y - 1, "*") && (y - 1 === x || (this.isOp(y - 2, ".") && y - 3 === x))) {
         return y - 1 === x ? "*" : `${this.bare(x)}.*`;
       }
-      for (let m = y - 1; m >= x; m--) if (["id", "qid"].includes(this.t[m][0])) return this.bare(m);
+      for (let m = y - 1; m >= x; m--) if (["id", "qid"].includes(this.t[m].kind)) return this.bare(m);
       return "?";
     });
   }
@@ -208,7 +204,7 @@ class Query extends Rewriter {
   blocksOf(col) {
     const out = [];
     for (let k = 0; k < this.t.length; k++) {
-      if (["id", "qid"].includes(this.t[k][0]) && same(this.bare(k), col) && !this.isOp(k - 1, ".") &&
+      if (["id", "qid"].includes(this.t[k].kind) && same(this.bare(k), col) && !this.isOp(k - 1, ".") &&
           !this.isOp(k + 1, ".")) out.push(this.info[k].block);
     }
     return out;
@@ -610,7 +606,7 @@ function invalidCharacter(token) {
 
 // Chaîne ou identifiant non refermé, typographie : erreurs de lecture, prioritaires sur toute autre.
 function lexicalError(q) {
-  for (const [kind, text] of q.t) {
+  for (const { kind, text } of q.t) {
     if (kind === "str" && (text.length < 2 || !text.endsWith("'"))) return unterminated(text);
     if (kind === "qid" && text.startsWith('"') && (text.length < 2 || !text.endsWith('"'))) {
       return unrecognized(q, text);
@@ -657,18 +653,18 @@ function isAlias(q, k) {
   const ends = next === null || q.isOp(k + 1, ",", ")", ";") ||
     ["FROM", "WHERE", "GROUP", "ORDER", "HAVING", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
       "NATURAL", "ON", "UNION", "MINUS", "INTERSECT", "EXCEPT", "FETCH", "CONNECT", "START"].includes(q.word(k + 1));
-  return ends && (q.isName(k - 1) || q.isOp(k - 1, ")") || ["num", "str"].includes(q.t[k - 1]?.[0]));
+  return ends && (q.isName(k - 1) || q.isOp(k - 1, ")") || ["num", "str"].includes(q.t[k - 1]?.kind));
 }
 
 function misspelledKeyword(q, schema) {
   const t = q.t;
   const known = new Set(Object.entries(schema).flatMap(([n, cols]) => [n, ...cols]).map(up));
   // Un alias ne compte que s'il sert (« P.col ») : « FROM Pilote WHER » fait de WHER un alias.
-  for (let k = 0; k + 1 < t.length; k++) if (q.isName(k) && q.isOp(k + 1, ".")) known.add(up(t[k][1]));
+  for (let k = 0; k + 1 < t.length; k++) if (q.isName(k) && q.isOp(k + 1, ".")) known.add(t[k].upper);
   for (let k = 0; k < t.length; k++) {
     const w = q.word(k);
     // « DATE '2024-01-01' » : littéral typé, pas UPDATE mal écrit.
-    if (["DATE", "TIMESTAMP", "INTERVAL"].includes(w) && t[k + 1]?.[0] === "str") continue;
+    if (["DATE", "TIMESTAMP", "INTERVAL"].includes(w) && t[k + 1]?.kind === "str") continue;
     if (!w || KEYWORDS.has(w) || known.has(w) || w.length < 4 || q.isOp(k + 1, "(") ||
         q.isOp(k - 1, ".") || q.isOp(k + 1, ".") || isAlias(q, k)) continue;
     const kw = CLAUSE_WORDS.find((c) => c !== w && distance(w, c) <= (c.length >= 6 ? 2 : 1));
@@ -676,7 +672,7 @@ function misspelledKeyword(q, schema) {
     const code = kw === "FROM" && q.info[k].clause === "SELECT"
       ? "ORA-00923: FROM keyword not found where expected"
       : k + 1 < t.length ? q.notValid(k + 1) : "ORA-00933: SQL command not properly ended";
-    return `${code} - ${t[k][1]} n'est pas un mot-clé : vouliez-vous dire ${kw} ?`;
+    return `${code} - ${t[k].text} n'est pas un mot-clé : vouliez-vous dire ${kw} ?`;
   }
   return null;
 }
@@ -690,7 +686,7 @@ function syntax(q, schema, near) {
   if (first && !STATEMENTS.includes(first)) {
     const near1 = closest(first, STATEMENTS);
     return "ORA-00900: invalid SQL statement - " +
-      (near1 ? `${t[0][1]} : vouliez-vous dire ${near1} ?` : `une instruction commence par SELECT, INSERT, UPDATE…`);
+      (near1 ? `${t[0].text} : vouliez-vous dire ${near1} ?` : `une instruction commence par SELECT, INSERT, UPDATE…`);
   }
   // 2. Parenthèses.
   let depth = 0;
@@ -713,7 +709,7 @@ function syntax(q, schema, near) {
     // 4. Virgule en trop.
     if (q.isOp(k, ",") && (k + 1 >= t.length || q.isOp(k + 1, ")") ||
         ["FROM", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "MINUS", "INTERSECT"].includes(q.word(k + 1)))) {
-      const next = k + 1 < t.length ? t[k + 1][1] : "la fin";
+      const next = k + 1 < t.length ? t[k + 1].text : "la fin";
       return `ORA-00936: missing expression - virgule en trop avant ${next}.`;
     }
     // 5. DISTINCT ailleurs qu'en tête du SELECT.
@@ -724,7 +720,7 @@ function syntax(q, schema, near) {
     }
     // 6. IN sans parenthèses.
     if (w === "IN" && k + 1 < t.length && !q.isOp(k + 1, "(")) {
-      const comma = t.findIndex((x, m) => m > k && x[0] === "op" && x[1] === ",");
+      const comma = t.findIndex((x, m) => m > k && x.kind === "op" && x.text === ",");
       return `${comma > 0 ? q.notValid(comma) : "Erreur de syntaxe"} - la liste d'IN s'écrit entre ` +
         "parenthèses : IN ('A', 'B').";
     }
@@ -739,10 +735,10 @@ function syntax(q, schema, near) {
     }
     // 8. Condition sans AND : « salaire > 1000 adresse = 'NICE' ».
     if (["WHERE", "HAVING", "ON"].includes(clause) && k > 0 && q.isName(k) &&
-        (["num", "str", "qid"].includes(t[k - 1][0]) || (q.isName(k - 1) && !q.isOp(k - 2, "."))) &&
-        (COMPARISON.includes(t[k + 1]?.[1]) || ["IS", "LIKE", "IN", "BETWEEN", "NOT"].includes(q.word(k + 1) ?? "")) &&
-        ![...COMPARISON, "("].includes(t[k - 1][1])) {
-      return `${q.notValid(k)} - il manque AND (ou OR) entre deux conditions, avant ${t[k][1]}.`;
+        (["num", "str", "qid"].includes(t[k - 1].kind) || (q.isName(k - 1) && !q.isOp(k - 2, "."))) &&
+        (COMPARISON.includes(t[k + 1]?.text) || ["IS", "LIKE", "IN", "BETWEEN", "NOT"].includes(q.word(k + 1) ?? "")) &&
+        ![...COMPARISON, "("].includes(t[k - 1].text)) {
+      return `${q.notValid(k)} - il manque AND (ou OR) entre deux conditions, avant ${t[k].text}.`;
     }
   }
   // 9. Ordre des clauses et virgule manquante, bloc par bloc.
@@ -768,7 +764,7 @@ function syntax(q, schema, near) {
         else if (!q.isOp(m, ".")) { names.length = 0; break; }
       }
       if (names.length >= 3) {
-        const [x, y, z] = names.map((m) => t[m][1]);
+        const [x, y, z] = names.map((m) => t[m].text);
         return `ORA-00923: FROM keyword not found where expected - virgule manquante entre ${y} et ${z} ? ` +
           `(« ${x} ${y} » se lit : la colonne ${x} renommée ${y}).`;
       }
@@ -776,11 +772,11 @@ function syntax(q, schema, near) {
   }
   // 10. Requête interrompue (WHERE, AND, virgule… en dernier).
   const last = t[t.length - 1];
-  if (near === null && (KEYWORDS.has(up(last[1])) || ["op"].includes(last[0]))) {
-    return `ORA-00936: missing expression - la requête s'arrête après ${last[1]} : il manque la suite.`;
+  if (near === null && (KEYWORDS.has(up(last.text)) || ["op"].includes(last.kind))) {
+    return `ORA-00936: missing expression - la requête s'arrête après ${last.text} : il manque la suite.`;
   }
   // Repli : le jeton signalé par SQLite.
-  const k = near !== null ? t.findIndex(([, text]) => same(text, near)) : -1;
+  const k = near !== null ? t.findIndex(({ text }) => same(text, near)) : -1;
   const advice = "vérifiez ce qui précède (virgule manquante ou en trop, mot-clé mal orthographié, " +
     `parenthèse, apostrophe, ${ORDER_HINT}).`;
   if (k >= 0) return `${q.notValid(k)} - ${advice}`;

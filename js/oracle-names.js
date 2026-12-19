@@ -15,12 +15,12 @@
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 const PSEUDO = new Set(["NULL", "SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "USER", "UID",
   "LEVEL", "ROWNUM", "TRUE", "FALSE"]);
-const isName = (r, k) => ["id", "qid"].includes(r.t[k]?.[0]);
+const isName = (r, k) => ["id", "qid"].includes(r.t[k]?.kind);
 
 // Nom d'un identifiant tel qu'Oracle le range.
 function nameAt(r, k) {
-  const [kind, text] = r.t[k];
-  return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
+  const { kind, text, upper } = r.t[k];
+  return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : upper;
 }
 
 const relName = (r, i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null);
@@ -180,7 +180,7 @@ export function checkNames(r, schema) {
       // seulement au niveau le plus extérieur.
       if (!only || reading.selectOf(sel.k) !== null || reading.selectOf(m) !== sel || r.isOp(m - 1, ".") || r.isOp(m + 1, ".") || r.isOp(m + 1, "(")) continue;
       const c = nameAt(r, m);
-      if (!dups.has(c) || (t[m][0] === "id" && /^(AS|ASC|DESC)$/i.test(t[m][1]))) continue;
+      if (!dups.has(c) || (t[m].kind === "id" && /^(AS|ASC|DESC)$/i.test(t[m].text))) continue;
       // Alias de colonne (déclaré, ou repris par ORDER BY) : pas une citation de la relation.
       if (aliases.has(c) && (sel.items.some(([, e, a]) => a === c && m >= e && m <= e + 1) ||
           (sel.clauses.ORDER !== undefined && m > sel.clauses.ORDER))) continue;
@@ -203,7 +203,7 @@ export function checkNames(r, schema) {
         if (!r.isWord(k, ...SET_OPS)) break;
         const prev = reading.selects.find((s) => s.end === k && reading.blockOf(s.k) === reading.blockOf(first.k));
         if (!prev) { first = null; break; }
-        op = t[k][1].toUpperCase();
+        op = t[k].upper;
         first = prev;
       }
       if (!first || first === last || op === null) continue;
@@ -214,12 +214,12 @@ export function checkNames(r, schema) {
         if (r.isWord(e - 1, "ASC", "DESC")) e--;
         // (k) : la colonne k (Oracle l'admet).
         while (r.isOp(s, "(") && r.matchParen(s, e) === e - 1 && e - s > 2) { s++; e--; }
-        if (e - s === 1 && t[s][0] === "num") continue;
+        if (e - s === 1 && t[s].kind === "num") continue;
         const known = names ? names.filter((x) => x !== null).map((x) => x.toLowerCase()).join(", ") : "";
         const hint = `après ${op === "EXCEPT" ? "MINUS" : op}, ORDER BY ne connaît que les colonnes de la première requête` +
           `${known ? ` (${known})` : ""}, par leur nom ou leur numéro (ORDER BY 1)`;
         // NULL, SYSDATE… : des expressions, pas des noms de colonnes.
-        if (e - s === 1 && isName(r, s) && !(t[s][0] === "id" && PSEUDO.has(t[s][1].toUpperCase()))) {
+        if (e - s === 1 && isName(r, s) && !(t[s].kind === "id" && PSEUDO.has(t[s].upper))) {
           const c = nameAt(r, s);
           if (!names || names.includes(c)) continue;
           return `ORA-00904: "${c}": invalid identifier - ${hint}.`;

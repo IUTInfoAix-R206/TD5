@@ -121,12 +121,12 @@ export function readSetSubqueries(statement) {
   const statements = r.reading().statements.filter((st) => st.end > st.start);
   if (!r.isWord(0, "UPDATE") || statements.length !== 1) return null;
   const last = statements[0].end;                // « ; » final exclu
-  const name = (k) => (t[k][0] === "qid" ? t[k][1].slice(1, -1) : t[k][1].toUpperCase());
+  const name = (k) => (t[k].kind === "qid" ? t[k].text.slice(1, -1) : t[k].upper);
   let k = r.isOp(2, ".") ? 3 : 1;
-  if (!["id", "qid"].includes(t[k]?.[0])) return null;
+  if (!["id", "qid"].includes(t[k]?.kind)) return null;
   const table = name(k++);
   let qualifier = table;
-  if (["id", "qid"].includes(t[k]?.[0]) && !r.isWord(k, "SET")) qualifier = name(k++);
+  if (["id", "qid"].includes(t[k]?.kind) && !r.isWord(k, "SET")) qualifier = name(k++);
   if (!r.isWord(k, "SET")) return null;
   const set = k;
   let end = k + 1;
@@ -141,7 +141,7 @@ export function readSetSubqueries(statement) {
     let [x, y] = [eq + 1, b];
     while (x < y && r.isOp(x, "(") && r.matchParen(x, y) === y - 1 && !r.isWord(x + 1, "SELECT", "WITH")) [x, y] = [x + 1, y - 1];
     if (x + 1 < y - 1 && r.isOp(x, "(") && r.matchParen(x, y) === y - 1) {
-      subs.push(statement.slice(t[x + 1][2], t[y - 1][2]));
+      subs.push(statement.slice(t[x + 1].start, t[y - 1].start));
       tuple ||= r.isOp(a, "(");
     }
   }
@@ -149,8 +149,8 @@ export function readSetSubqueries(statement) {
   let stop = t.findIndex((_, m) => m > end && m < last && r.isWord(m, "RETURNING"));
   if (stop < 0) stop = last;
   if (r.isWord(end, "WHERE") && end + 1 >= stop) return null;   // WHERE vide : erreur de l'UPDATE
-  const where = r.isWord(end, "WHERE") ? statement.slice(t[end + 1][2], t[stop - 1][3]) : null;
-  return { table, qualifier, target: statement.slice(t[1][2], t[set][2]), where, subs, tuple };
+  const where = r.isWord(end, "WHERE") ? statement.slice(t[end + 1].start, t[stop - 1].end) : null;
+  return { table, qualifier, target: statement.slice(t[1].start, t[set].start), where, subs, tuple };
 }
 
 // Sous-requêtes d'un SET (readSetSubqueries) qui rendent plus d'une ligne pour une ligne modifiée.
@@ -198,16 +198,16 @@ function joined(sub, qualifier, table, schema) {
     return key === undefined ? null : tables[key].map((c) => String(c).toUpperCase());
   };
   const own = columnsOf(table) ?? [];
-  const ctes = new Set(q.ctes.map((c) => s.t[c.name][1].toUpperCase()));
-  const inner = sel.from.map((rel) => (rel.table === null || ctes.has(s.t[rel.table][1].toUpperCase()) ? null
-    : columnsOf(s.t[rel.table][0] === "qid" ? s.t[rel.table][1].slice(1, -1) : s.t[rel.table][1])));
-  const unq = (k) => (s.t[k][0] === "qid" ? s.t[k][1].slice(1, -1) : s.t[k][1].toUpperCase());
+  const ctes = new Set(q.ctes.map((c) => s.t[c.name].upper));
+  const inner = sel.from.map((rel) => (rel.table === null || ctes.has(s.t[rel.table].upper) ? null
+    : columnsOf(s.t[rel.table].kind === "qid" ? s.t[rel.table].text.slice(1, -1) : s.t[rel.table].text)));
+  const unq = (k) => (s.t[k].kind === "qid" ? s.t[k].text.slice(1, -1) : s.t[k].upper);
   // Une relation de la sous-requête nommée comme la table modifiée (ou son alias) la masque.
   const hidden = sel.from.some((rel) => [rel.alias, rel.alias === null ? rel.table : null]
     .some((m) => m !== null && m !== undefined && unq(m) === qualifier));
   // Le jeton k (du bloc principal) lit la table modifiée.
   const outer = (k) => {
-    if (!["id", "qid"].includes(s.t[k][0]) || q.blockOf(k) !== 0) return false;
+    if (!["id", "qid"].includes(s.t[k].kind) || q.blockOf(k) !== 0) return false;
     if (s.isOp(k + 1, ".")) return !hidden && unq(k) === qualifier;
     if (s.isOp(k - 1, ".") || s.isOp(k + 1, "(")) return false;
     const c = unq(k);
@@ -219,7 +219,7 @@ function joined(sub, qualifier, table, schema) {
   };
   const [ia, ib] = [sel.k + 1, sel.first];
   for (let m = ia; m < ib; m++) {
-    if (s.isOp(m, "||") || (s.t[m][0] === "id" && NULL_AWARE.includes(s.t[m][1].toUpperCase()))) return false;
+    if (s.isOp(m, "||") || (s.t[m].kind === "id" && NULL_AWARE.includes(s.t[m].upper))) return false;
   }
   if (reads(ia, ib)) return false;
   const region = sel.region("WHERE");
@@ -259,14 +259,14 @@ export function viewNames(db, sql) {
 function internalTable(statement) {
   const reading = readQuery(statement);
   const nameAt = (k) => {
-    const [kind, text] = reading.tokens[k];
+    const { kind, text } = reading.tokens[k];
     return kind === "qid" ? text.slice(1, -1) : text;
   };
   // Un WITH peut porter ce nom : la relation est alors la sienne.
   const ctes = new Set(reading.ctes.map((c) => nameAt(c.name).toUpperCase()));
   for (const rel of reading.relations) {
     if (rel.table === null) continue;
-    const kind = reading.tokens[rel.table][0];
+    const kind = reading.tokens[rel.table].kind;
     const name = nameAt(rel.table);
     if (!/^(sqlite_|ora__)/i.test(name) || (rel.schema === null && ctes.has(name.toUpperCase()))) continue;
     const shown = kind === "qid" ? name : name.toUpperCase();

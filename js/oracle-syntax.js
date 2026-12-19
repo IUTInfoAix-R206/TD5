@@ -32,8 +32,8 @@ const ENDS = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "UNION", "INTERSECT",
 
 // Mots de structure, jamais un nom de table, d'alias ou de fonction ici.
 const STRUCTURE = new Set([...RESERVED, ...JOIN_WORDS, "JOIN", "OUTER", "USING", "LATERAL", "APPLY"]);
-const name = (r, m) => m >= 0 && m < r.t.length && (r.t[m][0] === "qid" ||
-  (r.t[m][0] === "id" && !STRUCTURE.has(r.t[m][1].toUpperCase())));
+const name = (r, m) => m >= 0 && m < r.t.length && (r.t[m].kind === "qid" ||
+  (r.t[m].kind === "id" && !STRUCTURE.has(r.t[m].upper)));
 
 // Distance d'édition (JION, JOINT → JOIN).
 function distance(a, b) {
@@ -47,8 +47,8 @@ function distance(a, b) {
   return d[a.length][b.length];
 }
 // Explication d'un JOIN absent : le mot qui suit est-il JOIN mal écrit ?
-const misspelt = (r, m) => r.t[m]?.[0] === "id" && distance(r.t[m][1].toUpperCase(), "JOIN") <= 2
-  ? ` (${r.t[m][1]} : vouliez-vous dire JOIN ?)` : "";
+const misspelt = (r, m) => r.t[m]?.kind === "id" && distance(r.t[m].upper, "JOIN") <= 2
+  ? ` (${r.t[m].text} : vouliez-vous dire JOIN ?)` : "";
 
 export function checkSyntax(r) {
   return continuation(r) ?? parentheses(r) ?? missingOperand(r) ?? missingLeft(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
@@ -56,7 +56,7 @@ export function checkSyntax(r) {
 }
 
 function continuation(r) {
-  if (r.t.some(([kind, text]) => kind === "id" && ["BEGIN", "DECLARE"].includes(text.toUpperCase()))) return null;
+  if (r.t.some(({ kind, upper }) => kind === "id" && ["BEGIN", "DECLARE"].includes(upper))) return null;
   let depth = 0;
   for (let m = 0; m < r.t.length; m++) {
     if (r.isOp(m, "(")) depth++;
@@ -65,9 +65,9 @@ function continuation(r) {
       !(r.isWord(m + 1, "CONNECT") && !r.isWord(m + 2, "BY")) &&   // CONNECT utilisateur : SQL*Plus
       // En fin de ligne, le point-virgule termine l'instruction pour SQL*Plus (la suite est une autre
       // instruction) ; au milieu d'une ligne, il est envoyé à Oracle avec elle.
-      !r.src.slice(r.t[m][3], r.t[m + 1][2]).includes("\n")) {
+      !r.src.slice(r.t[m].end, r.t[m + 1].start).includes("\n")) {
       return "ORA-03405: End of query reached; no additional text should follow. - le point-virgule " +
-        `termine la requête : ${r.t[m + 1][1]} qui le suit en fait partie, retirez ce point-virgule.`;
+        `termine la requête : ${r.t[m + 1].text} qui le suit en fait partie, retirez ce point-virgule.`;
     }
   }
   return null;
@@ -90,7 +90,7 @@ function parentheses(r) {
 
 function unclosed(r, open) {
   const k = open[open.length - 1];
-  if (k > 0 && r.t[k - 1][0] === "op" && COMPARISONS.includes(r.t[k - 1][1]) && r.isWord(k + 1, "SELECT", "WITH")) {
+  if (k > 0 && r.t[k - 1].kind === "op" && COMPARISONS.includes(r.t[k - 1].text) && r.isWord(k + 1, "SELECT", "WITH")) {
     return "ORA-00921: unexpected end of SQL command - la sous-requête comparée n'est pas refermée : " +
       "ajoutez la parenthèse fermante à la fin.";
   }
@@ -102,7 +102,7 @@ function unclosed(r, open) {
 function missingOperand(r) {
   const n = r.t.length;
   for (let m = 0; m < n; m++) {
-    const [kind, text] = r.t[m];
+    const { kind, text } = r.t[m];
     const binary = (kind === "op" && BINARY.includes(text)) || r.isWord(m, "AND", "OR");
     if (!binary) continue;
     // (+) : jointure externe d'Oracle, refusée ailleurs ; « / » seul : fin de script SQL*Plus.
@@ -123,12 +123,12 @@ function missingOperand(r) {
 function missingLeft(r) {
   for (let m = 1; m < r.t.length; m++) {
     const word = r.isWord(m, "IN", "LIKE", "BETWEEN", "IS", "AND", "OR");
-    if (!word && !(r.t[m][0] === "op" && COMPARISONS.includes(r.t[m][1]))) continue;
+    if (!word && !(r.t[m].kind === "op" && COMPARISONS.includes(r.t[m].text))) continue;
     const p = word && r.isWord(m - 1, "NOT") ? m - 2 : m - 1;
     if (p < 0 || !(r.isOp(p, "(") || r.isWord(p, "WHERE", "HAVING", "AND", "OR", "NOT", "ON", "WHEN"))) continue;
-    const op = r.src.slice(r.t[p + 1][2], r.t[m][3]).toUpperCase();
+    const op = r.src.slice(r.t[p + 1].start, r.t[m].end).toUpperCase();
     if (["AND", "OR"].includes(op)) {
-      return `ORA-00936: missing expression - ${op} relie deux conditions : il manque celle de gauche, après ${r.t[p][1].toUpperCase()}.`;
+      return `ORA-00936: missing expression - ${op} relie deux conditions : il manque celle de gauche, après ${r.t[p].upper}.`;
     }
     return `ORA-00936: missing expression - il manque ce qui est comparé avant ${op} : après AND, OR ou WHERE, une ` +
       `condition s'écrit en entier (colonne ${op} …), même si c'est la même colonne que la précédente.`;
@@ -148,8 +148,8 @@ function isPredicate(r) {
       const not = r.isWord(k + 1, "NOT");
       const m = k + (not ? 2 : 1);
       if (m < end && r.isWord(m, ...PREDICATES)) continue;
-      const [kind, text] = r.t[m < end ? m : m - 1];
-      const token = kind === "str" ? text.replace(/^[Nn]?'|'$/g, "") : kind === "qid" ? text.slice(1, -1) : text.toUpperCase();
+      const { kind, text, upper } = r.t[m < end ? m : m - 1];
+      const token = kind === "str" ? text.replace(/^[Nn]?'|'$/g, "") : kind === "qid" ? text.slice(1, -1) : upper;
       const near = kind === "id" && m < end && distance(token, "NULL") <= 2 ? ` (${text} : vouliez-vous dire NULL ?)` : "";
       const hint = kind === "str" && token === ""
         ? `sous Oracle, la chaîne vide '' est NULL : écrivez IS ${not ? "NOT " : ""}NULL.`
@@ -165,7 +165,7 @@ function nullWord(r) {
   for (let k = 1; k < r.t.length; k++) {
     const two = r.isWord(k, "NOT") && r.isWord(k + 1, "NULL");
     if (!(two || r.isWord(k, "ISNULL", "NOTNULL")) || r.isOp(k + 1, "(", ".") || r.isOp(k - 1, ".")) continue;
-    if (!name(r, k - 1) && !r.isOp(k - 1, ")") && !["num", "str"].includes(r.t[k - 1][0])) continue;
+    if (!name(r, k - 1) && !r.isOp(k - 1, ")") && !["num", "str"].includes(r.t[k - 1].kind)) continue;
     let m = k - 1;
     for (let depth = 0; m >= 0; m--) {
       if (r.isOp(m, ")")) depth++;
@@ -181,15 +181,15 @@ function nullWord(r) {
 
 function starArgument(r) {
   for (let m = 0; m + 3 < r.t.length; m++) {
-    if (r.t[m][0] !== "id" || !r.isOp(m + 1, "(")) continue;
-    const fn = r.t[m][1].toUpperCase();
+    if (r.t[m].kind !== "id" || !r.isOp(m + 1, "(")) continue;
+    const fn = r.t[m].upper;
     const quantified = r.isWord(m + 2, "DISTINCT", "ALL", "UNIQUE");
     const star = m + 2 + (quantified ? 1 : 0);
     if (!r.isOp(star, "*") || !r.isOp(star + 1, ")")) continue;
     if (fn === "COUNT" && !quantified) continue;
     if (fn === "COUNT") {
       return "ORA-00936: missing expression - COUNT(*) compte les lignes ; pour compter des valeurs " +
-        `distinctes, nommez la colonne : COUNT(${r.t[m + 2][1].toUpperCase()} colonne).`;
+        `distinctes, nommez la colonne : COUNT(${r.t[m + 2].upper} colonne).`;
     }
     return `ORA-00936: missing expression - * ne s'emploie qu'avec COUNT (COUNT(*)) : écrivez ${fn}(colonne).`;
   }
@@ -205,10 +205,10 @@ function misplacedDistinct(r) {
       if (r.isOp(m, "(")) depth++;
       else if (r.isOp(m, ")")) depth--;
       if (depth !== 0 || !r.isWord(m, "DISTINCT", "UNIQUE")) continue;
-      const [kind] = r.t[m - 1];
+      const { kind } = r.t[m - 1];
       if (r.isWord(m - 1, "SELECT", "ALL")) continue;
       if (["id", "qid", "num", "str"].includes(kind) || r.isOp(m - 1, ")")) {
-        const word = r.t[m][1].toUpperCase();
+        const word = r.t[m].upper;
         return `ORA-00923: FROM keyword not found where expected - ${word} se place juste après SELECT ` +
           `(SELECT ${word} a, b) ou dans les parenthèses d'un agrégat (COUNT(${word} a)).`;
       }
@@ -223,7 +223,7 @@ function setOperand(r) {
     let next = m + 1;
     if (r.isWord(m, "UNION") && r.isWord(next, "ALL")) next++;
     if (r.isWord(next, "SELECT", "WITH") || r.isOp(next, "(")) continue;
-    const op = r.t[m][1].toUpperCase();
+    const op = r.t[m].upper;
     return `ORA-00928: SELECT keyword missing - ${op} relie deux requêtes complètes : ` +
       `SELECT … FROM … ${op} SELECT … FROM ….`;
   }
@@ -240,7 +240,7 @@ function joinKeyword(r) {
       if (r.isOp(m, "(")) depth++;
       else if (r.isOp(m, ")")) depth--;
       if (depth !== 0 || !r.isWord(m, ...JOIN_WORDS) || r.isWord(m + 1, "JOIN")) continue;
-      const word = r.t[m][1].toUpperCase();
+      const word = r.t[m].upper;
       // NATURAL [INNER | LEFT | RIGHT | FULL [OUTER]] JOIN : la suite est contrôlée sur son propre mot.
       if (word === "NATURAL" && r.isWord(m + 1, "INNER", "LEFT", "RIGHT", "FULL")) continue;
       if (r.isWord(m + 1, "OUTER")) {
@@ -254,7 +254,7 @@ function joinKeyword(r) {
         return `ORA-02000: missing JOIN keyword - ${word} JOIN table … : JOIN manque ou est mal écrit${misspelt(r, m + 1)}.`;
       }
       // Sans alias, le mot est l'alias de la table ; un nom qui le suit est de trop.
-      if (r.t[m + 1]?.[0] === "id" && !r.isWord(m + 1, "ON", "USING", "WHERE", "GROUP", "HAVING", "ORDER",
+      if (r.t[m + 1]?.kind === "id" && !r.isWord(m + 1, "ON", "USING", "WHERE", "GROUP", "HAVING", "ORDER",
         "CONNECT", "START", "UNION", "INTERSECT", "MINUS", "EXCEPT", "FETCH", "OFFSET", "JOIN")) {
         return `${r.notValid(m + 1)} - ${word} n'est suivi de JOIN : Oracle le lit comme l'alias de la table ` +
           `qui précède ; écrivez ${word === "CROSS" || word === "NATURAL" ? word : `${word} [OUTER]`} JOIN.`;
@@ -268,7 +268,7 @@ function joinKeyword(r) {
 // (SELECT a, b …) = (x, y) : Oracle n'admet la sous-requête de plusieurs colonnes qu'à droite.
 function subqueryThenList(r) {
   for (let m = 1; m + 1 < r.t.length; m++) {
-    if (!(r.t[m][0] === "op" && COMPARISONS.includes(r.t[m][1])) || !r.isOp(m - 1, ")") || !r.isOp(m + 1, "(")) continue;
+    if (!(r.t[m].kind === "op" && COMPARISONS.includes(r.t[m].text)) || !r.isOp(m - 1, ")") || !r.isOp(m + 1, "(")) continue;
     if (r.isWord(m + 2, "SELECT", "WITH")) continue;
     const open = r.openOf(m - 1);
     if (open === null || open < 0 || !r.isWord(open + 1, "SELECT")) continue;
@@ -286,9 +286,9 @@ function subqueryThenList(r) {
 function emptyList(r) {
   for (let m = 1; m + 1 < r.t.length; m++) {
     if (!r.isOp(m, "(") || !r.isOp(m + 1, ")")) continue;
-    const quantified = r.isWord(m - 1, "ANY", "ALL", "SOME") && r.t[m - 2]?.[0] === "op" && COMPARISONS.includes(r.t[m - 2][1]);
+    const quantified = r.isWord(m - 1, "ANY", "ALL", "SOME") && r.t[m - 2]?.kind === "op" && COMPARISONS.includes(r.t[m - 2].text);
     if (!quantified && !r.isWord(m - 1, "IN")) continue;
-    return `ORA-00936: missing expression - la liste après ${r.t[m - 1][1].toUpperCase()} est vide : ` +
+    return `ORA-00936: missing expression - la liste après ${r.t[m - 1].upper} est vide : ` +
       "écrivez au moins une valeur entre les parenthèses.";
   }
   return null;
@@ -302,7 +302,7 @@ function tupleArity(r) {
     let p = m - 1;
     const quantified = r.isWord(p, "ANY", "ALL", "SOME");
     if (quantified) p--;
-    const comparison = r.t[p][0] === "op" && COMPARISONS.includes(r.t[p][1]);
+    const comparison = r.t[p].kind === "op" && COMPARISONS.includes(r.t[p].text);
     if (!comparison && !r.isWord(p, "IN")) continue;
     const select = r.isWord(m + 1, "SELECT");
     if (!select && !(quantified && r.isOp(m + 1, "("))) continue;
@@ -316,14 +316,14 @@ function tupleArity(r) {
     // x op ALL (SELECT a, b …) : une seule valeur comparée.
     if (left < 2) {
       if (quantified && select && !star && items.length > 1) {
-        return `ORA-00913: too many values - la sous-requête de ${r.t[m - 1][1].toUpperCase()} renvoie ` +
+        return `ORA-00913: too many values - la sous-requête de ${r.t[m - 1].upper} renvoie ` +
           `${items.length} colonnes alors qu'il n'en faut qu'une : gardez une seule colonne dans son SELECT, ` +
           "ou comparez une liste, (a, b) = ALL (SELECT a, b …).";
       }
       continue;
     }
     // (a, b) > ALL (…), (a, b) < (SELECT …) : Oracle ne compare une liste que par =, <> ou IN.
-    if (comparison && ORDERING.includes(r.t[p][1])) {
+    if (comparison && ORDERING.includes(r.t[p].text)) {
       return "ORA-01796: this operator cannot be used with lists - une liste (a, b) ne se compare à " +
         "une sous-requête ou par ALL, ANY qu'avec =, <> ou IN, pas avec <, >, <= ou >=.";
     }

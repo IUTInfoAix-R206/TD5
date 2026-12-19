@@ -34,7 +34,7 @@ const AFTER_OPERAND = ["FROM", "WHERE", "AND", "OR", "IS", "IN", "NOT", "LIKE", 
 export function quoteNames(statement, names) {
   const r = new Rewriter(statement);
   const { t } = r;
-  const word = (m) => (m >= 0 && m < t.length && t[m][0] === "id" ? t[m][1].toUpperCase() : null);
+  const word = (m) => r.word(m);
   const first = word(0) ?? word(1);
   const ddl = ["CREATE", "ALTER"].includes(first);
   if (!ddl && !["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "BEGIN", "DROP", "TRUNCATE"].includes(first) && !r.isOp(0, "(")) {
@@ -45,9 +45,9 @@ export function quoteNames(statement, names) {
   for (let m = 1; m < t.length; m++) {
     const w = word(m);
     if (!WORDS.has(w) || !(ddl || names.has(w)) || !isName(r, m, w, ddl)) continue;
-    sql += `${statement.slice(at, t[m][2])}"${w}"`;
-    at = t[m][3];
-    if (!words.has(w)) words.set(w, t[m][1]);
+    sql += `${statement.slice(at, t[m].start)}"${w}"`;
+    at = t[m].end;
+    if (!words.has(w)) words.set(w, t[m].text);
   }
   return { sql: sql + statement.slice(at), words };
 }
@@ -59,14 +59,14 @@ function isName(r, m, w, ddl) {
   const next = (...list) => r.isWord(m + 1, ...list);
   const ends = m + 1 >= t.length;
   if (r.isOp(m - 1, ".")) return true;
-  if (!ends && !["id", "qid", "op"].includes(t[m + 1][0])) return false;   // LIMIT 1, ESCAPE '!'
+  if (!ends && !["id", "qid", "op"].includes(t[m + 1].kind)) return false;   // LIMIT 1, ESCAPE '!'
   if (r.isWord(m - 1, ...BEFORE_TABLE)) {
     if (ddl && r.isWord(m - 1, "TABLE", "VIEW")) return false;   // déjà lu tel quel (écriture gardée)
     // FROM CAST(…), FROM CASE WHEN : dans EXTRACT ou TRIM ; JOIN USING (…) : table oubliée.
     return !(r.isWord(m - 1, "FROM", "JOIN") && (r.isOp(m + 1, "(") || (w === "CASE" && next("WHEN"))));
   }
   if (ddl && next(...TYPE_WORDS)) {   // déclaration de colonne : lue telle quelle, sauf ces mots
-    if (w === "CONSTRAINT") return !(r.isWord(m + 2, ...CONSTRAINT_WORDS) && !RESERVED.has(t[m + 1][1].toUpperCase()));
+    if (w === "CONSTRAINT") return !(r.isWord(m + 2, ...CONSTRAINT_WORDS) && !RESERVED.has(t[m + 1].upper));
     return ["PRIMARY", "FOREIGN", "REFERENCES"].includes(w) &&
       (r.isOp(m - 1, "(") || r.isOp(m - 1, ",") || r.isWord(m - 1, ...BEFORE_DDL));
   }
@@ -74,15 +74,15 @@ function isName(r, m, w, ddl) {
   const operand = r.isWord(m - 1, ...BEFORE_COLUMN) ||
     (r.isWord(m - 1, "UNIQUE") && (r.isWord(m - 2, "SELECT") || r.isOp(m - 2, "(")));
   if (!operand && !(ddl && r.isWord(m - 1, ...BEFORE_DDL)) &&
-      !(t[m - 1][0] === "op" && !r.isOp(m - 1, ")") && !r.isOp(m - 1, ";"))) return false;
+      !(t[m - 1].kind === "op" && !r.isOp(m - 1, ")") && !r.isOp(m - 1, ";"))) return false;
   if (r.isOp(m + 1, "(")) return false;                          // CAST(…), USING (…)
   switch (w) {
     case "CASE":   // colonne : suivie d'un opérateur, d'une clause, ou d'un alias
-      return ends || t[m + 1][0] === "op" || next(...AFTER_OPERAND) ||
+      return ends || t[m + 1].kind === "op" || next(...AFTER_OPERAND) ||
         (!next("WHEN") && (r.isWord(m + 2, "FROM") || r.isOp(m + 2, ",")));
     case "WHEN": return !r.isWord(m - 1, "CASE", "ALL");
     case "PRIMARY": case "FOREIGN": return !next("KEY");
-    case "CONSTRAINT": return !ddl || operand || ends || t[m + 1][0] === "op" || next(...AFTER_OPERAND);
+    case "CONSTRAINT": return !ddl || operand || ends || t[m + 1].kind === "op" || next(...AFTER_OPERAND);
     case "COMMIT": return !(r.isWord(m - 1, "ON") && next("DELETE", "PRESERVE"));
     case "DEFERRABLE": return !r.isWord(m - 1, "NOT");
     case "TRANSACTION": return !next("READ", "ISOLATION", "NAME");

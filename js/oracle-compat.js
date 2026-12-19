@@ -107,6 +107,10 @@ function bracket(text) {
   return text;
 }
 
+// Jetons d'un texte SQL, sans blancs ni commentaires : { kind, text, upper, start, end }.
+//   kind   "id" (mot ou nom), "qid" (nom entre guillemets), "str", "num" ou "op" ;
+//   text   le jeton tel qu'écrit, upper le même en majuscules ;
+//   start, end   ses bornes [début, fin[ dans le texte.
 function tokenize(sql) {
   const toks = [];
   let pos = 0;
@@ -114,7 +118,9 @@ function tokenize(sql) {
     TOKEN_RE.lastIndex = pos;
     const m = TOKEN_RE.exec(sql);
     const kind = Object.keys(m.groups).find((g) => m.groups[g] !== undefined);
-    if (kind !== "ws" && kind !== "comment") toks.push([kind, m[0], m.index, m.index + m[0].length]);
+    if (kind !== "ws" && kind !== "comment") {
+      toks.push({ kind, text: m[0], upper: m[0].toUpperCase(), start: m.index, end: m.index + m[0].length });
+    }
     pos = m.index + m[0].length;
   }
   return toks;
@@ -129,10 +135,10 @@ export function joinOperators(sql) {
   let out = sql;
   for (let k = 0; k + 1 < t.length; k++) {
     const [a, b] = [t[k], t[k + 1]];
-    if (a[0] !== "op" || b[0] !== "op" || !["^=", "!=", "<=", ">=", "<>"].includes(a[1] + b[1])) continue;
-    if (sql.slice(a[3], b[2]).trim() !== "") continue;   // commentaire entre les deux signes
-    const text = a[1] === "^" ? "!=" : a[1] + b[1];
-    out = out.slice(0, a[2]) + text + " ".repeat(b[3] - a[2] - 2) + out.slice(b[3]);
+    if (a.kind !== "op" || b.kind !== "op" || !["^=", "!=", "<=", ">=", "<>"].includes(a.text + b.text)) continue;
+    if (sql.slice(a.end, b.start).trim() !== "") continue;   // commentaire entre les deux signes
+    const text = a.text === "^" ? "!=" : a.text + b.text;
+    out = out.slice(0, a.start) + text + " ".repeat(b.end - a.start - 2) + out.slice(b.end);
   }
   return out;
 }
@@ -154,13 +160,13 @@ export class Rewriter {
   // GENERATED, ou visée par une clé étrangère, REFERENCES en ligne ou FOREIGN KEY (col) de la
   // liste, qui lui donne le type de la colonne référencée) ou "untyped" (ORA-02263).
   columnKinds(items) {
-    const key = (m) => (this.t[m][0] === "qid" ? this.t[m][1].slice(1, -1) : this.t[m][1].toUpperCase());
+    const key = (m) => (this.t[m].kind === "qid" ? this.t[m].text.slice(1, -1) : this.t[m].upper);
     const referenced = new Set();
     for (const [x, y] of items) {
       const f = this.isWord(x, "CONSTRAINT") ? x + 2 : x;
       if (!this.isWord(f, "FOREIGN") || !this.isWord(f + 1, "KEY") || !this.isOp(f + 2, "(")) continue;
       const close = this.matchParen(f + 2, y);
-      for (let m = f + 3; close !== null && m < close; m++) if (this.t[m][0] !== "op") referenced.add(key(m));
+      for (let m = f + 3; close !== null && m < close; m++) if (this.t[m].kind !== "op") referenced.add(key(m));
     }
     return items.map(([x, y]) => {
       if (x >= y) return "empty";
@@ -180,7 +186,7 @@ export class Rewriter {
 
   // Utilitaires sur les jetons
   isOp(k, ...texts) {
-    return k >= 0 && k < this.t.length && this.t[k][0] === "op" && texts.includes(this.t[k][1]);
+    return k >= 0 && k < this.t.length && this.t[k].kind === "op" && texts.includes(this.t[k].text);
   }
 
   // TRIM( … ) est un appel de fonction, pas une table ou un CTE nommés trim (INSERT INTO trim(a),
@@ -204,15 +210,20 @@ export class Rewriter {
     return this.isWord(s, "CREATE") && this.isWord(i, "INDEX");
   }
 
+  // Mot du jeton k en majuscules, null si ce n'est pas un mot (opérateur, texte, nom entre guillemets…).
+  word(k) {
+    return k >= 0 && k < this.t.length && this.t[k].kind === "id" ? this.t[k].upper : null;
+  }
+
   isWord(k, ...words) {
-    return k >= 0 && k < this.t.length && this.t[k][0] === "id" && words.includes(this.t[k][1].toUpperCase());
+    return k >= 0 && k < this.t.length && this.t[k].kind === "id" && words.includes(this.t[k].upper);
   }
 
   // Texte qui précède le jeton k, comme Oracle le cite dans ses erreurs de syntaxe : ses 30
   // derniers caractères après « ... », sans le nom coupé en tête ni les blancs qui le suivent
   // (« '...Pilote WHERE ' », « '..., COUNT(*) FROM Vol GROUPE ' »).
   before(k) {
-    const text = this.src.slice(0, k < this.t.length ? this.t[k][2] : this.src.length);
+    const text = this.src.slice(0, k < this.t.length ? this.t[k].start : this.src.length);
     if (text.length <= 30) return text;
     const tail = text.slice(-30);
     return `...${/[\w$#]/.test(text[text.length - 31]) ? tail.replace(/^[\w$#]*\s*/, "") : tail}`;
@@ -222,19 +233,19 @@ export class Rewriter {
   // se lit pas. Jours à secondes : nombre de jours ; années et mois : ORA_YM(mois), qu'ORA_ADD et
   // ORA_SUB ajoutent à une date comme Oracle (jour inexistant : ORA-01839).
   interval(k, j) {
-    const precision = (m) => (this.isOp(m, "(") && this.t[m + 1]?.[0] === "num" && this.isOp(m + 2, ")") ? m + 3 : m);
+    const precision = (m) => (this.isOp(m, "(") && this.t[m + 1]?.kind === "num" && this.isOp(m + 2, ")") ? m + 3 : m);
     const units = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
     let m = k + 2;
     if (m >= j || !this.isWord(m, ...units)) return null;
-    const first = units.indexOf(this.t[m][1].toUpperCase());
+    const first = units.indexOf(this.t[m].upper);
     m = precision(m + 1);
     let last = first;
     if (this.isWord(m, "TO") && m + 1 < j && this.isWord(m + 1, ...units)) {
-      last = units.indexOf(this.t[m + 1][1].toUpperCase());
+      last = units.indexOf(this.t[m + 1].upper);
       m = precision(m + 2);
     }
     if (last < first || (first < 2) !== (last < 2)) return null;
-    const raw = this.t[k + 1][1].replace(/^[Nn]/, "").slice(1, -1).replace(/''/g, "'").trim();
+    const raw = this.t[k + 1].text.replace(/^[Nn]/, "").slice(1, -1).replace(/''/g, "'").trim();
     const sign = raw.startsWith("-") ? -1 : 1;
     const parts = raw.replace(/^[+-]/, "").split(first < 2 ? "-" : /[\s:]+/);
     if (parts.length !== last - first + 1 || !parts.every((x) => /^\d+(\.\d+)?$/.test(x))) return null;
@@ -249,8 +260,7 @@ export class Rewriter {
 
   // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03047/03048/03049).
   notValid(k) {
-    const [kind, text] = this.t[k];
-    const word = text.toUpperCase();
+    const { kind, text, upper: word } = this.t[k];
     const what = kind === "num" ? `ORA-03047: number '${text}'`
       : kind === "id" && !RESERVED.has(word) ? `ORA-03049: SQL keyword '${word}'`
         : `ORA-03048: SQL reserved word '${kind === "id" ? word : text}'`;
@@ -258,7 +268,7 @@ export class Rewriter {
   }
 
   gap(a, b) {
-    return this.src.slice(this.t[a][3], this.t[b][2]);
+    return this.src.slice(this.t[a].end, this.t[b].start);
   }
 
   // Lecture du texte (query-reading.js), faite une fois : les contrôles et les réécritures
@@ -322,20 +332,20 @@ export class Rewriter {
   }
 
   group(k, m) {
-    if (m === k + 1) return this.t[k][1] + this.gap(k, m) + this.t[m][1];
-    return this.t[k][1] + this.gap(k, k + 1) + this.transform(k + 1, m) +
-      this.gap(m - 1, m) + this.t[m][1];
+    if (m === k + 1) return this.t[k].text + this.gap(k, m) + this.t[m].text;
+    return this.t[k].text + this.gap(k, k + 1) + this.transform(k + 1, m) +
+      this.gap(m - 1, m) + this.t[m].text;
   }
 
   string(k) {
-    return /^[Nn]?''$/.test(this.t[k][1]) ? "NULL" : this.t[k][1].replace(/^[Nn]/, "");
+    return /^[Nn]?''$/.test(this.t[k].text) ? "NULL" : this.t[k].text.replace(/^[Nn]/, "");
   }
 
   call(name, k, m) {
     if (name === "EXTRACT") {
-      if (m - k >= 4 && this.t[k + 1][0] === "id" &&
-          EXTRACT_FIELDS.includes(this.t[k + 1][1].toUpperCase()) && this.isWord(k + 2, "FROM")) {
-        return `ORA_EXTRACT('${this.t[k + 1][1].toUpperCase()}', ${this.transform(k + 3, m)})`;
+      if (m - k >= 4 && this.t[k + 1].kind === "id" &&
+          EXTRACT_FIELDS.includes(this.t[k + 1].upper) && this.isWord(k + 2, "FROM")) {
+        return `ORA_EXTRACT('${this.t[k + 1].upper}', ${this.transform(k + 3, m)})`;
       }
       return null;
     }
@@ -356,7 +366,7 @@ export class Rewriter {
     }
     if ((name === "CONCAT" || name === "ORA_CONCAT") && n === 2) {
       // CONCAT d'Oracle = || : NULL ignoré, résultat vide → NULL (concat de SQLite rend '').
-      const kept = args.map(([a, b], i) => (b === a + 1 && /^[Nn]?''$/.test(this.t[a][1]) ? "''" : texts[i]));
+      const kept = args.map(([a, b], i) => (b === a + 1 && /^[Nn]?''$/.test(this.t[a].text) ? "''" : texts[i]));
       return `ORA_CONCAT(${kept.join(", ")})`;
     }
     if (name === "GREATEST" || name === "LEAST") {
@@ -374,8 +384,8 @@ export class Rewriter {
   // ajouté pour un argument omis veut dire « valeur par défaut » : ORA_GIVEN les distingue.
   given([a, b], text) {
     const alone = b === a + 1 ? this.t[a] : null;
-    if (alone?.[0] === "num") return text;
-    if (alone?.[0] === "str") return /^[Nn]?''$/.test(alone[1]) ? "''" : text;
+    if (alone?.kind === "num") return text;
+    if (alone?.kind === "str") return /^[Nn]?''$/.test(alone.text) ? "''" : text;
     return `ORA_GIVEN(${text})`;
   }
 
@@ -384,7 +394,7 @@ export class Rewriter {
   // caractère (ORA-30001). Une forme invalide (TRIM(FROM s), TRIM(s, c)…) reste à SQLite.
   trim(k, m) {
     let i = k + 1;
-    const mode = this.isWord(i, "LEADING", "TRAILING", "BOTH") ? this.t[i++][1].toUpperCase() : null;
+    const mode = this.isWord(i, "LEADING", "TRAILING", "BOTH") ? this.t[i++].upper : null;
     let from = null, depth = 0;
     for (let x = i; x < m && from === null; x++) {
       depth += (this.isOp(x, "(") ? 1 : 0) - (this.isOp(x, ")") ? 1 : 0);
@@ -406,14 +416,14 @@ export class Rewriter {
       depth += (this.isOp(x, "(") ? 1 : 0) - (this.isOp(x, ")") ? 1 : 0);
       if (depth === 0 && this.isWord(x, "AS")) asIdx = x;
     }
-    if (asIdx === null || asIdx === k + 1 || asIdx + 1 >= m || this.t[asIdx + 1][0] !== "id") return null;
-    const expr = this.transform(k + 1, asIdx), tname = this.t[asIdx + 1][1].toUpperCase();
+    if (asIdx === null || asIdx === k + 1 || asIdx + 1 >= m || this.t[asIdx + 1].kind !== "id") return null;
+    const expr = this.transform(k + 1, asIdx), tname = this.t[asIdx + 1].upper;
     if (this.isWord(k + 1, "ORA_MUL", "ORA_SNAP")) return numeric(expr);   // SQL déjà traduit
     let params = [];
     if (this.isOp(asIdx + 2, "(")) {
       const g = this.matchParen(asIdx + 2, m);
       if (g !== null) {
-        for (let x = asIdx + 3; x < g; x++) if (this.t[x][0] === "num") params.push(this.t[x][1]);
+        for (let x = asIdx + 3; x < g; x++) if (this.t[x].kind === "num") params.push(this.t[x].text);
       }
     }
     if (NUMBER_TYPES.includes(tname)) {
@@ -442,7 +452,7 @@ export class Rewriter {
   // Analyse d'expression arithmétique
   atom(k, j) {
     if (k >= j) return null;
-    const [kind, text] = this.t[k];
+    const { kind, text, upper: up } = this.t[k];
     let nxt, out, callable = false;
     if (this.isOp(k, "(")) {
       const m = this.matchParen(k, j);
@@ -455,19 +465,18 @@ export class Rewriter {
     } else if (kind === "qid") {
       nxt = k + 1; out = bracket(text); callable = true;
     } else if (kind === "id") {
-      const up = text.toUpperCase();
       if (up === "CASE") {
         const m = this.matchCase(k, j);
         if (m === null) return null;
         nxt = m + 1; out = this.group(k, m);
-      } else if (up === "TIMESTAMP" && k + 1 < j && this.t[k + 1][0] === "str" && timestampLiteral(this.t[k + 1][1]) !== null) {
+      } else if (up === "TIMESTAMP" && k + 1 < j && this.t[k + 1].kind === "str" && timestampLiteral(this.t[k + 1].text) !== null) {
         // Littéral TIMESTAMP '…' : texte ISO, minuit réduit à la date (forme des DATE stockées).
-        nxt = k + 2; out = `(${timestampLiteral(this.t[k + 1][1])})`;
-      } else if (up === "INTERVAL" && k + 1 < j && this.t[k + 1][0] === "str" && this.interval(k, j) !== null) {
+        nxt = k + 2; out = `(${timestampLiteral(this.t[k + 1].text)})`;
+      } else if (up === "INTERVAL" && k + 1 < j && this.t[k + 1].kind === "str" && this.interval(k, j) !== null) {
         ({ nxt, out } = this.interval(k, j));
       } else if (KEYWORDS.has(up)) {
         return null;
-      } else if (up === "DATE" && k + 1 < j && this.t[k + 1][0] === "str") {
+      } else if (up === "DATE" && k + 1 < j && this.t[k + 1].kind === "str") {
         // Littéral DATE '…' entre parenthèses : rewriteDateOperands ne le prend pas pour un texte.
         nxt = k + 2; out = `(${this.string(k + 1)})`;
       } else if (CLOCK.includes(up) && !this.isOp(k + 1, "(", ".")) {
@@ -489,8 +498,8 @@ export class Rewriter {
     }
     while (nxt < j) {
       if (this.isOp(nxt, ".") && nxt + 1 < j &&
-          (this.t[nxt + 1][0] === "id" || this.t[nxt + 1][0] === "qid" || this.isOp(nxt + 1, "*"))) {
-        out += this.gap(nxt - 1, nxt) + "." + this.gap(nxt, nxt + 1) + this.t[nxt + 1][1];
+          (this.t[nxt + 1].kind === "id" || this.t[nxt + 1].kind === "qid" || this.isOp(nxt + 1, "*"))) {
+        out += this.gap(nxt - 1, nxt) + "." + this.gap(nxt, nxt + 1) + this.t[nxt + 1].text;
         nxt += 2;
       } else if (callable && this.isOp(nxt, "(")) {
         const m = this.matchParen(nxt, j);
@@ -502,16 +511,16 @@ export class Rewriter {
           if (this.isOp(nxt + 1, "(")) {
             const m2 = this.matchParen(nxt + 1, j);
             if (m2 === null) break;
-            out += this.gap(nxt - 1, nxt) + this.t[nxt][1] + this.gap(nxt, nxt + 1) + this.group(nxt + 1, m2);
+            out += this.gap(nxt - 1, nxt) + this.t[nxt].text + this.gap(nxt, nxt + 1) + this.group(nxt + 1, m2);
             nxt = m2 + 1;
-          } else if (this.t[nxt + 1][0] === "id" && this.isWord(nxt, "OVER")) {
-            out += this.gap(nxt - 1, nxt) + this.t[nxt][1] + this.gap(nxt, nxt + 1) + this.t[nxt + 1][1];
+          } else if (this.t[nxt + 1].kind === "id" && this.isWord(nxt, "OVER")) {
+            out += this.gap(nxt - 1, nxt) + this.t[nxt].text + this.gap(nxt, nxt + 1) + this.t[nxt + 1].text;
             nxt += 2;
           } else {
             break;
           }
         }
-        if (kind === "id" && nxt > k + 1 && FLOATING.includes(text.toUpperCase()) && !this.isOp(k - 1, ".") &&
+        if (kind === "id" && nxt > k + 1 && FLOATING.includes(up) && !this.isOp(k - 1, ".") &&
             !(this.isOp(k - 1, "(") && this.isWord(k - 2, "ORA_SNAP"))) out = numeric(`ORA_SNAP(${out})`);
       } else {
         break;
@@ -526,7 +535,7 @@ export class Rewriter {
     const res = this.atom(k, j);
     if (res === null) return null;
     let [nxt, out] = res;
-    if (k > start) out = this.src.slice(this.t[start][2], this.t[k][2]) + out;
+    if (k > start) out = this.src.slice(this.t[start].start, this.t[k].start) + out;
     return [nxt, out];
   }
 
@@ -536,12 +545,12 @@ export class Rewriter {
     let [nxt, text] = first;
     // '' opérande de || reste '' (ORA_CONCAT rend NULL pour un résultat vide) : Oracle garde CHAR à
     // c || '' (comparaison complétée par des blancs), pas à c || NULL (rewriteBlankPadded).
-    const empty = (a, b) => b === a + 1 && /^[Nn]?''$/.test(this.t[a][1]);
+    const empty = (a, b) => b === a + 1 && /^[Nn]?''$/.test(this.t[a].text);
     let items = [text], ops = [], raw = [empty(k, nxt) ? "''" : null];
     while (nxt < j && this.isOp(nxt, "||", "*", "/", "%", "+", "-")) {
       const right = this.unary(nxt + 1, j);
       if (right === null) break;
-      ops.push([this.t[nxt][1], this.gap(nxt - 1, nxt), this.gap(nxt, nxt + 1)]);
+      ops.push([this.t[nxt].text, this.gap(nxt - 1, nxt), this.gap(nxt, nxt + 1)]);
       items.push(right[1]);
       raw.push(empty(nxt + 1, right[0]) ? "''" : null);
       nxt = right[0];
@@ -583,7 +592,7 @@ export class Rewriter {
       end++;
     }
     if (end === k + 2) return null;
-    let out = this.t[k][1] + this.gap(k, k + 1) + this.t[k + 1][1] + this.gap(k + 1, k + 2);
+    let out = this.t[k].text + this.gap(k, k + 1) + this.t[k + 1].text + this.gap(k + 1, k + 2);
     const parts = this.splitTop(k + 2, end);
     for (let idx = 0; idx < parts.length; idx++) {
       const [a, b] = parts[idx];
@@ -619,12 +628,12 @@ export class Rewriter {
   // (TO_DATE(…), SYSDATE, DATE '…') ou nombre littéral ; null pour toute autre expression.
   conversion(k, nxt) {
     if (this.isWord(k, ...CLOCK)) return nxt === k + 1 ? "ORA_AS_DATE" : null;
-    if (this.isWord(k, "DATE")) return nxt === k + 2 && this.t[k + 1][0] === "str" ? "ORA_AS_DATE" : null;
+    if (this.isWord(k, "DATE")) return nxt === k + 2 && this.t[k + 1].kind === "str" ? "ORA_AS_DATE" : null;
     if (this.isWord(k, "TO_DATE")) {
       return this.isOp(k + 1, "(") && this.matchParen(k + 1, nxt) === nxt - 1 ? "ORA_AS_DATE" : null;
     }
     const n = this.isOp(k, "+", "-") ? k + 1 : k;
-    return nxt === n + 1 && this.t[n][0] === "num" ? "ORA_AS_NUM" : null;
+    return nxt === n + 1 && this.t[n].kind === "num" ? "ORA_AS_NUM" : null;
   }
 
   // Conversion imposée à [k, nxt) par l'opérande situé à sa droite (comparaison ou BETWEEN).
@@ -635,7 +644,7 @@ export class Rewriter {
       if (!this.isWord(m, "BETWEEN")) return null;
     }
     m++;
-    if (m >= j || !(this.t[m][0] === "num" || this.isOp(m, "+", "-") ||
+    if (m >= j || !(this.t[m].kind === "num" || this.isOp(m, "+", "-") ||
         this.isWord(m, "TO_DATE", "SYSDATE", "DATE"))) return null;
     const right = this.expression(m, j);
     return right === null ? null : this.conversion(m, right[0]);
@@ -644,7 +653,7 @@ export class Rewriter {
   // Texte littéral en k qui ressemble à une heure ('18', '18:00', '18h30') et comparé à une
   // expression : texte traduit de celle-ci, sinon null.
   hourOperand(k, j, prevText) {
-    if (this.t[k][0] !== "str" || !HOUR_LITERAL.test(this.t[k][1])) return null;
+    if (this.t[k].kind !== "str" || !HOUR_LITERAL.test(this.t[k].text)) return null;
     if (prevText !== null && (this.isOp(k - 1, ...COMPARISONS) || this.isWord(k - 1, "BETWEEN"))) return prevText;
     if (!this.isOp(k + 1, ...COMPARISONS) || k + 2 >= j) return null;
     const right = this.expression(k + 2, j);
@@ -662,9 +671,9 @@ export class Rewriter {
     if (close === null) return null;
     // Que des heures avec séparateur : un texte numérique ('18') doit garder la conversion de SQLite.
     const items = this.splitTop(m + 2, close);
-    const hours = items.every(([a, b]) => b === a + 1 && this.t[a][0] === "str" &&
-      HOUR_LITERAL.test(this.t[a][1]) && /[:hH]/.test(this.t[a][1]));
-    return hours ? `ORA_NOT_DATE(${text}, ${this.t[m + 2][1]})` : null;
+    const hours = items.every(([a, b]) => b === a + 1 && this.t[a].kind === "str" &&
+      HOUR_LITERAL.test(this.t[a].text) && /[:hH]/.test(this.t[a].text));
+    return hours ? `ORA_NOT_DATE(${text}, ${this.t[m + 2].text})` : null;
   }
 
   transform(i, j) {
@@ -706,13 +715,13 @@ export class Rewriter {
       const res = this.expression(k, j);
       // ROWS 2 * 1 PRECEDING : SQLite refuse un appel de fonction, la constante reste telle quelle.
       if (res !== null && this.isWord(res[0], "PRECEDING", "FOLLOWING") &&
-          this.t.slice(k, res[0]).every(([kind]) => kind === "num" || kind === "op")) {
-        res[1] = this.src.slice(this.t[k][2], this.t[res[0] - 1][3]);
+          this.t.slice(k, res[0]).every(({ kind }) => kind === "num" || kind === "op")) {
+        res[1] = this.src.slice(this.t[k].start, this.t[res[0] - 1].end);
       }
       if (res === null) {
         if (this.isWord(k, "SET")) assigning = true;
         else if (this.isWord(k, "WHERE") || this.isOp(k, ";")) assigning = false;
-        out.push(this.isWord(k, "MINUS") ? "EXCEPT" : this.t[k][1]);
+        out.push(this.isWord(k, "MINUS") ? "EXCEPT" : this.t[k].text);
         k++;
       } else {
         let convert = null;
@@ -734,7 +743,7 @@ export class Rewriter {
   run() {
     if (this.t.length === 0) return this.src;
     const body = this.transform(0, this.t.length);
-    return this.src.slice(0, this.t[0][2]) + body + this.src.slice(this.t[this.t.length - 1][3]);
+    return this.src.slice(0, this.t[0].start) + body + this.src.slice(this.t[this.t.length - 1].end);
   }
 }
 
@@ -759,7 +768,7 @@ const ORA_00979 = (name, where) => `ORA-00979: "${name}": must appear in the GRO
 
 class Checker extends Rewriter {
   text(a, b) {
-    return b > a ? this.src.slice(this.t[a][2], this.t[b - 1][3]) : "";
+    return b > a ? this.src.slice(this.t[a].start, this.t[b - 1].end) : "";
   }
 
   // Texte de [a, b) où f(m, b) remplace les jetons qu'il reconnaît : [suivant, texte], ou null.
@@ -769,7 +778,7 @@ class Checker extends Rewriter {
       if (m > a) out += this.gap(m - 1, m);
       const r = f(m, b);
       if (r) [m, out] = [r[0], out + r[1]];
-      else out += this.t[m++][1];
+      else out += this.t[m++].text;
     }
     return out;
   }
@@ -783,7 +792,7 @@ class Checker extends Rewriter {
         m = this.matchParen(m, b) ?? b;
         continue;
       }
-      if (this.t[m][0] !== "id" || !AGGREGATES.has(this.t[m][1].toUpperCase()) || !this.isOp(m + 1, "(")) continue;
+      if (this.t[m].kind !== "id" || !AGGREGATES.has(this.t[m].upper) || !this.isOp(m + 1, "(")) continue;
       const close = this.matchParen(m + 1, b);
       if (close === null) break;
       if (this.isWord(close + 1, "OVER")) continue;
@@ -804,8 +813,8 @@ class Checker extends Rewriter {
   norm(a, b, bare = false) {
     let s = "";
     for (let m = a; m < b; m++) {
-      if (bare && m + 2 < b && ["id", "qid"].includes(this.t[m][0]) && this.isOp(m + 1, ".")) { m++; continue; }
-      s += this.t[m][0] === "str" ? this.t[m][1] : this.t[m][1].toUpperCase();
+      if (bare && m + 2 < b && ["id", "qid"].includes(this.t[m].kind) && this.isOp(m + 1, ".")) { m++; continue; }
+      s += this.t[m].kind === "str" ? this.t[m].text : this.t[m].upper;
     }
     return s;
   }
@@ -826,7 +835,7 @@ class Checker extends Rewriter {
       const connect = "CONNECT" in sel.clauses, start = sel.region("START", 2);
       for (let m = sel.k + 1; m < sel.end; m++) {
         if (reading.selectOf(m) !== sel) continue;
-        const word = this.isLevel(m) || this.isWord(m, ...HIER_OPS) ? this.t[m][1].toUpperCase() : null;
+        const word = this.isLevel(m) || this.isWord(m, ...HIER_OPS) ? this.t[m].upper : null;
         if (connect) {
           if (word === "PRIOR" && start && start[0] <= m && m < start[1]) {
             return "ORA-00976: Specified pseudocolumn or operator not allowed here. - PRIOR désigne la " +
@@ -882,7 +891,7 @@ class Checker extends Rewriter {
       if (c.WHERE > last && "START" in c) {
         const lead = Math.min(...["START", "CONNECT", "GROUP", "HAVING"].filter((x) => c[x] < c.WHERE).map((x) => c[x]));
         return "ORA-03048: SQL reserved word 'WHERE' is not syntactically valid following " +
-          `'...${this.t[lead][1].toUpperCase()}'${hint}`;
+          `'...${this.t[lead].upper}'${hint}`;
       }
       return `${this.notValid(c.WHERE)}${hint}`;
     }
@@ -905,7 +914,7 @@ class Checker extends Rewriter {
         m = g + 1;
         continue;
       }
-      if (this.t[m][0] === "id" && AGGREGATES.has(this.t[m][1].toUpperCase()) && this.isOp(m + 1, "(")) {
+      if (this.t[m].kind === "id" && AGGREGATES.has(this.t[m].upper) && this.isOp(m + 1, "(")) {
         const g = this.matchParen(m + 1, b);
         if (g !== null && !this.isWord(g + 1, "OVER")) return true;
       }
@@ -917,13 +926,12 @@ class Checker extends Rewriter {
   // Nom en m qui n'est pas une référence de colonne : mot-clé, constante, CASE, type après AS
   // (CAST), DATE '…', champ d'EXTRACT, unité d'INTERVAL '…' DAY. Rend le jeton suivant, ou null.
   notColumn(m, b) {
-    const [kind, text] = this.t[m];
-    const up = text.toUpperCase();
+    const { kind, upper: up } = this.t[m];
     if (up === "NULLS" && this.isWord(m + 1, "FIRST", "LAST")) return m + 2;
     if ((kind === "id" && (KEYWORDS.has(up) || CONSTANTS.has(up) || up === "CASE")) || this.isWord(m - 1, "AS")) return m + 1;
-    if (["DATE", "TIMESTAMP"].includes(up) && m + 1 < b && this.t[m + 1][0] === "str") return m + 2;
+    if (["DATE", "TIMESTAMP"].includes(up) && m + 1 < b && this.t[m + 1].kind === "str") return m + 2;
     if (EXTRACT_FIELDS.includes(up) && this.isWord(m + 1, "FROM")) return m + 1;
-    if (TIME_UNITS.has(up) && m > 0 && (this.t[m - 1][0] === "str" || this.isWord(m - 1, "TO"))) return m + 1;
+    if (TIME_UNITS.has(up) && m > 0 && (this.t[m - 1].kind === "str" || this.isWord(m - 1, "TO"))) return m + 1;
     return null;
   }
 
@@ -933,8 +941,7 @@ class Checker extends Rewriter {
     while (m < b) {
       const part = this.groupedPart(a, m, b, keys);
       if (part !== null) { m = part; continue; }
-      const [kind, text] = this.t[m];
-      const up = text.toUpperCase();
+      const { kind, upper: up } = this.t[m];
       if (this.isOp(m, "(")) {
         const g = this.matchParen(m, b);
         if (g === null) return null;
@@ -977,7 +984,7 @@ class Checker extends Rewriter {
             m += 3;
             continue;
           }
-          qual = up; name = this.t[m + 2][1].toUpperCase(); end = m + 3;
+          qual = up; name = this.t[m + 2].upper; end = m + 3;
         }
         if (name.startsWith('"')) name = name.slice(1, -1);
         const rel = this.relationOf(keys.scope, qual, name);
@@ -1014,8 +1021,8 @@ class Checker extends Rewriter {
       if (this.isWord(m, "USING", "NATURAL")) scope.merged = true;
       if (this.isWord(m, "JOIN")) joined = true;
     }
-    const column = (m) => ["id", "qid"].includes(this.t[m]?.[0]);
-    const bare = (m) => this.t[m][1].replace(/^"|"$/g, "").toUpperCase();
+    const column = (m) => ["id", "qid"].includes(this.t[m]?.kind);
+    const bare = (m) => this.t[m].text.replace(/^"|"$/g, "").toUpperCase();
     for (let m = where ? where[0] : 0; where && !joined && m < where[1]; m++) {
       if (!this.isOp(m, "=") || !column(m - 1) || !column(m + 1) || this.isOp(m + 2, "(")) continue;
       const left = this.isOp(m - 2, ".") ? [bare(m - 3), bare(m - 1)] : [null, bare(m - 1)];
@@ -1033,7 +1040,7 @@ class Checker extends Rewriter {
   // requête ne lit aucune autre colonne ?
   parentKey(scope, child, x, parent, y) {
     const { sel } = scope;
-    const bare = (m) => this.t[m][1].replace(/^"|"$/g, "").toUpperCase();
+    const bare = (m) => this.t[m].text.replace(/^"|"$/g, "").toUpperCase();
     const table = (i) => (sel.from[i].table !== null ? bare(sel.from[i].table) : null);
     const foreign = this.schema?.()[FOREIGN]?.();
     if (!foreign) return true;   // clés inconnues : dans le doute, pas de refus
@@ -1042,7 +1049,7 @@ class Checker extends Rewriter {
     const [from, to] = sel.region("FROM");
     for (let m = sel.k + 1; m < sel.end; m++) {
       if (m >= from && m < to) continue;
-      if (!["id", "qid"].includes(this.t[m][0]) || this.isOp(m - 1, ".") || this.isWord(m - 1, "AS")) continue;
+      if (!["id", "qid"].includes(this.t[m].kind) || this.isOp(m - 1, ".") || this.isWord(m - 1, "AS")) continue;
       const qual = this.isOp(m + 1, ".") ? bare(m) : null;
       const name = qual !== null ? (this.isOp(m + 2, "*") ? "*" : bare(m + 2)) : bare(m);
       if (name !== y && this.relationOf(scope, qual, name) === parent) return false;
@@ -1054,7 +1061,7 @@ class Checker extends Rewriter {
   // ce n'est pas sûr (table dérivée, WITH, table absente du schéma, USING, NATURAL).
   relationOf(scope, q, name) {
     if (!scope) return null;
-    const bare = (k) => this.t[k][1].replace(/^"|"$/g, "").toUpperCase();
+    const bare = (k) => this.t[k].text.replace(/^"|"$/g, "").toUpperCase();
     const from = scope.sel.from;
     if (q !== null) {
       const i = from.findIndex((rel) => (rel.alias !== null ? bare(rel.alias) : rel.table !== null ? bare(rel.table) : null) === q.replace(/^"|"$/g, ""));
@@ -1080,9 +1087,9 @@ class Checker extends Rewriter {
   originsOf(scope, a, b) {
     const out = [];
     for (let m = a; m < b; m++) {
-      if (!["id", "qid"].includes(this.t[m][0])) continue;
-      if (this.isOp(m + 1, ".") && m + 2 < b) { out.push(this.relationOf(scope, this.t[m][1].toUpperCase(), this.t[m + 2][1].replace(/^"|"$/g, "").toUpperCase())); m += 2; continue; }
-      out.push(this.relationOf(scope, null, this.t[m][1].replace(/^"|"$/g, "").toUpperCase()));
+      if (!["id", "qid"].includes(this.t[m].kind)) continue;
+      if (this.isOp(m + 1, ".") && m + 2 < b) { out.push(this.relationOf(scope, this.t[m].upper, this.t[m + 2].text.replace(/^"|"$/g, "").toUpperCase())); m += 2; continue; }
+      out.push(this.relationOf(scope, null, this.t[m].text.replace(/^"|"$/g, "").toUpperCase()));
     }
     return out;
   }
@@ -1142,7 +1149,7 @@ class Checker extends Rewriter {
       for (let m = frm[0]; m < frm[1]; m++) {
         depth += (this.isOp(m, "(") ? 1 : 0) - (this.isOp(m, ")") ? 1 : 0);
         if (depth === 0 && this.isWord(m, "AS")) {
-          return `ORA-03048: SQL reserved word 'AS' is not syntactically valid following '${this.t[m - 1][1]}' - ` +
+          return `ORA-03048: SQL reserved word 'AS' is not syntactically valid following '${this.t[m - 1].text}' - ` +
             "en Oracle, un alias de table s'écrit sans AS : FROM Vol V";
         }
       }
@@ -1156,7 +1163,7 @@ class Checker extends Rewriter {
     // GROUP BY) : ORA-00934.
     for (const [s, e] of group ? this.splitTop(...group) : []) {
       const alias = e - s === 1 && items.find(([, , a]) => a && a.replace(/^"|"$/g, "").toUpperCase() ===
-        this.t[s][1].replace(/^"|"$/g, "").toUpperCase());
+        this.t[s].text.replace(/^"|"$/g, "").toUpperCase());
       if (this.hasAggregate(s, e) || (alias && this.hasAggregate(alias[0], alias[1]))) {
         return "ORA-00934: group function is not allowed here - GROUP BY définit les groupes avant " +
           "tout calcul : il porte sur des colonnes, pas sur COUNT, SUM… (ni sur l'alias d'un agrégat).";
@@ -1166,7 +1173,7 @@ class Checker extends Rewriter {
     const aggregated = group !== null || having !== null || items.some(([s, e]) => this.hasAggregate(s, e));
     if (!aggregated) return this.distinctOrder(sel);
     // GROUP BY 1 : Oracle regroupe par la constante, et le dit par ORA-03162 au lieu d'ORA-00979.
-    const positional = group !== null && this.splitTop(...group).some(([s, e]) => e - s === 1 && this.t[s][0] === "num");
+    const positional = group !== null && this.splitTop(...group).some(([s, e]) => e - s === 1 && this.t[s].kind === "num");
     const err = (message) => this.unknownColumn(message) ??
       (positional ? message.replace(/^ORA-00979/, "ORA-03162") : message);
     if (!group && having) {
@@ -1207,15 +1214,15 @@ class Checker extends Rewriter {
           if (depth === 0 && this.isOp(m, "+", "-", "||", "*", "/")) signs.push(m);
         }
         if (signs.length === 1 && this.isOp(signs[0], "+", "*")) {
-          const swapped = this.norm(signs[0] + 1, e, true) + this.t[signs[0]][1] + this.norm(s, signs[0], true);
+          const swapped = this.norm(signs[0] + 1, e, true) + this.t[signs[0]].text + this.norm(s, signs[0], true);
           keys.add(swapped);
           origin(swapped, [...this.originsOf(keys.scope, signs[0] + 1, e), ...this.originsOf(keys.scope, s, signs[0])]);
         }
-        if (e - s === 1 && ["id", "qid"].includes(this.t[s][0])) {
-          const name = this.t[s][1].toUpperCase().replace(/^"|"$/g, "");
+        if (e - s === 1 && ["id", "qid"].includes(this.t[s].kind)) {
+          const name = this.t[s].upper.replace(/^"|"$/g, "");
           columns.push([null, name, this.relationOf(keys.scope, null, name)]);
         } else if (e - s === 3 && this.isOp(s + 1, ".")) {
-          const qual = this.t[s][1].toUpperCase(), name = this.t[s + 2][1].toUpperCase().replace(/^"|"$/g, "");
+          const qual = this.t[s].upper, name = this.t[s + 2].upper.replace(/^"|"$/g, "");
           columns.push([qual, name, this.relationOf(keys.scope, qual, name)]);
         }
       }
@@ -1280,7 +1287,7 @@ class Checker extends Rewriter {
     const inside = (a, b) => {
       const out = [];
       for (let m = a; m < b; m++) {
-        const agg = t[m][0] === "id" && AGGREGATES.has(t[m][1].toUpperCase()) && this.isOp(m + 1, "(");
+        const agg = t[m].kind === "id" && AGGREGATES.has(t[m].upper) && this.isOp(m + 1, "(");
         if (!agg && !(this.isOp(m, "(") && this.isSubquery(m))) continue;
         const close = this.matchParen(agg ? m + 1 : m, b);
         if (close === null) return out;
@@ -1297,14 +1304,14 @@ class Checker extends Rewriter {
         "sous-requête (SELECT (SELECT COUNT(*) FROM …) / (SELECT COUNT(*) FROM …) FROM DUAL), ou placez la " +
         "sous-requête dans le FROM.";
     }
-    const bare = (k) => t[k][1].replace(/^"|"$/g, "").toUpperCase();
+    const bare = (k) => t[k].text.replace(/^"|"$/g, "").toUpperCase();
     const nameOf = (rel) => (rel.alias !== null ? bare(rel.alias) : rel.table !== null ? bare(rel.table) : null);
     const grouped = new Set(columns.map(([, n]) => n));
     for (const [s, e] of group ? this.splitTop(...group) : []) {
       // GROUP BY alias (Oracle 23ai) : les colonnes de l'élément qu'il nomme.
       const item = e - s === 1 && sel.items.find(([, , a]) => a && a.replace(/^"|"$/g, "").toUpperCase() === bare(s));
       for (const [x, y] of item ? [[s, e], item] : [[s, e]]) {
-        for (let m = x; m < y; m++) if (["id", "qid"].includes(t[m][0])) grouped.add(bare(m));
+        for (let m = x; m < y; m++) if (["id", "qid"].includes(t[m].kind)) grouped.add(bare(m));
       }
     }
     const schema = new Map(Object.entries(this.schema?.() ?? {}).map(([n, cols]) => [n.toUpperCase(), new Set(cols.map((c) => c.toUpperCase()))]));
@@ -1315,15 +1322,15 @@ class Checker extends Rewriter {
     const subs = [...lists, ...(having ? inside(...having) : []), ...(order ? inside(...order) : [])];
     for (const [open, close] of subs) {
       for (let m = open + 1; m < close; m++) {
-        if (t[m][0] === "id" && AGGREGATES.has(t[m][1].toUpperCase()) && this.isOp(m + 1, "(")) {
+        if (t[m].kind === "id" && AGGREGATES.has(t[m].upper) && this.isOp(m + 1, "(")) {
           m = this.matchParen(m + 1, close) ?? close;
           continue;
         }
-        if (!["id", "qid"].includes(t[m][0]) || named.has(m) || this.isOp(m - 1, ".")) continue;
+        if (!["id", "qid"].includes(t[m].kind) || named.has(m) || this.isOp(m - 1, ".")) continue;
         // EXTRACT(YEAR FROM …), INTERVAL '2' DAY TO SECOND : des unités, pas des colonnes.
-        if ((this.isOp(m - 1, "(") && this.isWord(m - 2, "EXTRACT")) || t[m - 1][0] === "str" || this.isWord(m - 1, "TO")) continue;
-        const qualified = this.isOp(m + 1, ".") && ["id", "qid"].includes(t[m + 2]?.[0]) && !this.isOp(m + 3, "(", ".");
-        if (!qualified && (this.isOp(m + 1, "(", ".") || (t[m][0] === "id" && KEYWORDS.has(t[m][1].toUpperCase())))) continue;
+        if ((this.isOp(m - 1, "(") && this.isWord(m - 2, "EXTRACT")) || t[m - 1].kind === "str" || this.isWord(m - 1, "TO")) continue;
+        const qualified = this.isOp(m + 1, ".") && ["id", "qid"].includes(t[m + 2]?.kind) && !this.isOp(m + 3, "(", ".");
+        if (!qualified && (this.isOp(m + 1, "(", ".") || (t[m].kind === "id" && KEYWORDS.has(t[m].upper)))) continue;
         const column = bare(qualified ? m + 2 : m);
         if (grouped.has(column) || PSEUDO_COLUMNS.has(column)) continue;
         // Requêtes traversées, de la sous-requête jusqu'à sel : aucune ne fournit le nom.
@@ -1358,13 +1365,13 @@ class Checker extends Rewriter {
     for (const [s, e, alias] of items) {
       if (alias) columns.push([null, alias.replace(/^"|"$/g, "").toUpperCase()]);
       const last = e - s === 1 ? s : e - s === 3 && this.isOp(s + 1, ".") ? s + 2 : null;
-      if (last !== null && ["id", "qid"].includes(this.t[last][0])) {
-        columns.push([null, this.t[last][1].toUpperCase().replace(/^"|"$/g, "")]);
+      if (last !== null && ["id", "qid"].includes(this.t[last].kind)) {
+        columns.push([null, this.t[last].upper.replace(/^"|"$/g, "")]);
       }
     }
     for (const [s, e] of order) {
-      if (e - s === 1 && this.t[s][0] === "num") continue;
-      if (this.t.slice(s, e).some((t) => t[0] === "id" && t[1].toUpperCase() === "SELECT")) continue;
+      if (e - s === 1 && this.t[s].kind === "num") continue;
+      if (this.t.slice(s, e).some((t) => t.kind === "id" && t.upper === "SELECT")) continue;
       if (keys.has(this.norm(s, e))) continue;        // l'expression même de la liste
       const name = this.uncovered(s, e, keys, columns);
       if (name) {
@@ -1388,17 +1395,17 @@ class Checker extends Rewriter {
     const schema = this.schema();
     const tables = new Map(Object.keys(schema).map((t) => [t.toUpperCase(), schema[t]]));
     const q = this.reading();
-    const ctes = new Set(q.ctes.map((c) => this.t[c.name][1].replace(/^"|"$/g, "").toUpperCase()));
+    const ctes = new Set(q.ctes.map((c) => this.t[c.name].text.replace(/^"|"$/g, "").toUpperCase()));
     const known = new Set();
     for (const rel of q.relations) {
       if (rel.table === null) continue;
-      const table = this.t[rel.table][1].replace(/^"|"$/g, "").toUpperCase();
+      const table = this.t[rel.table].text.replace(/^"|"$/g, "").toUpperCase();
       if (ctes.has(table)) continue;
       if (!tables.has(table)) return null;
     }
     for (const cols of tables.values()) for (const c of cols) known.add(c.toUpperCase());
     for (const sel of q.selects) for (const [, , a] of sel.items) if (a) known.add(a.replace(/^"|"$/g, "").toUpperCase());
-    for (const c of q.ctes) for (const k of c.columns) known.add(this.t[k][1].replace(/^"|"$/g, "").toUpperCase());
+    for (const c of q.ctes) for (const k of c.columns) known.add(this.t[k].text.replace(/^"|"$/g, "").toUpperCase());
     if (known.has(col)) return null;
     const hint = /^[0-9]/.test(col)
       ? `entre guillemets doubles, ${col} est un nom de colonne : un nombre s'écrit sans guillemets (${col})`
@@ -1438,8 +1445,8 @@ class Checker extends Rewriter {
     const keys = new Set(), columns = [];
     for (const [s, e] of this.splitTop(...group)) {
       keys.add(this.norm(s, e));
-      if (e - s === 1) columns.push([null, this.t[s][1].toUpperCase().replace(/^"|"$/g, "")]);
-      else if (e - s === 3 && this.isOp(s + 1, ".")) columns.push([this.t[s][1].toUpperCase(), this.t[s + 2][1].toUpperCase().replace(/^"|"$/g, "")]);
+      if (e - s === 1) columns.push([null, this.t[s].upper.replace(/^"|"$/g, "")]);
+      else if (e - s === 3 && this.isOp(s + 1, ".")) columns.push([this.t[s].upper, this.t[s + 2].upper.replace(/^"|"$/g, "")]);
     }
     for (const c of calls) {
       // Hors des agrégats intérieurs : uncovered les saute.
@@ -1464,13 +1471,13 @@ class Checker extends Rewriter {
   // visible(m) : le nom entre guillemets en position m est défini là où il est employé.
   quotedNames() {
     const n = this.t.length;
-    const quoted = (m) => m < n && this.t[m][0] === "qid" && this.t[m][1].startsWith('"');
+    const quoted = (m) => m < n && this.t[m].kind === "qid" && this.t[m].text.startsWith('"');
     // Fin d'une expression ou d'une table : un nom qui la suit directement en est l'alias.
-    const operandEnd = (m) => ["qid", "num", "str"].includes(this.t[m][0]) || this.isOp(m, ")") ||
-      this.isWord(m, "END") || (this.t[m][0] === "id" && !KEYWORDS.has(this.t[m][1].toUpperCase()));
+    const operandEnd = (m) => ["qid", "num", "str"].includes(this.t[m].kind) || this.isOp(m, ")") ||
+      this.isWord(m, "END") || (this.t[m].kind === "id" && !KEYWORDS.has(this.t[m].upper));
     // Ce qui peut suivre un alias : séparateur, fin de bloc ou mot-clé (FROM, WHERE, JOIN, ORDER…).
     const afterAlias = (m) => m >= n || this.isOp(m, ",") || this.isOp(m, ")") ||
-      this.isOp(m, ";") || (this.t[m][0] === "id" && KEYWORDS.has(this.t[m][1].toUpperCase()));
+      this.isOp(m, ";") || (this.t[m].kind === "id" && KEYWORDS.has(this.t[m].upper));
     // Structure : instructions, blocs, clause de chaque jeton, WITH (Lecture d'une requête).
     // Un alias ou un WITH ne vaut que dans son instruction ; un nom créé par le LDD (table, vue,
     // colonne, contrainte) vaut dans son instruction et dans les suivantes (created).
@@ -1484,8 +1491,8 @@ class Checker extends Rewriter {
     // Rôle imposé par le mot qui précède : relation après INTO, UPDATE, TABLE, VIEW,
     // REFERENCES ou RENAME TO (et ON d'un CREATE INDEX) ; contrainte après CONSTRAINT ;
     // index après INDEX. Un nom qualifié par un schéma (app."Tq") se lit comme sans lui.
-    const schema = (m) => m > 1 && this.isOp(m - 1, ".") && ["id", "qid"].includes(this.t[m - 2][0]);
-    const named = (k) => this.isOp(k + 1, ".") && ["id", "qid"].includes(this.t[k + 2]?.[0]) ? k + 2 : k;
+    const schema = (m) => m > 1 && this.isOp(m - 1, ".") && ["id", "qid"].includes(this.t[m - 2].kind);
+    const named = (k) => this.isOp(k + 1, ".") && ["id", "qid"].includes(this.t[k + 2]?.kind) ? k + 2 : k;
     const forced = new Array(n).fill(null);
     for (let m = 1; m < n; m++) {
       if (!quoted(m)) continue;
@@ -1514,7 +1521,7 @@ class Checker extends Rewriter {
       let k = st;
       if (this.isWord(k, "CREATE") && this.isWord(k + 1, "INDEX", "UNIQUE", "BITMAP")) {
         k = named(k + (this.isWord(k + 1, "INDEX") ? 2 : 3));
-        if (quoted(k)) made.idx.add(this.t[k][1]);
+        if (quoted(k)) made.idx.add(this.t[k].text);
         const on = named(k + 2);
         if (this.isWord(k + 1, "ON") && quoted(on)) forced[on] = "rel";
       } else if (this.isWord(k, "CREATE")) {
@@ -1523,29 +1530,29 @@ class Checker extends Rewriter {
         if (!this.isWord(k, "TABLE", "VIEW")) return;
         const view = this.isWord(k, "VIEW");
         k = named(k + 1);
-        if (quoted(k)) made.rel.add(this.t[k][1]);
+        if (quoted(k)) made.rel.add(this.t[k].text);
         k++;
         if (this.isOp(k, "(")) {
           if (match(k) < 0) return;
-          listed(k).forEach((j) => made.col.add(this.t[j][1]));
+          listed(k).forEach((j) => made.col.add(this.t[j].text));
           k = match(k) + 1;
         }
         if (this.isWord(k, "AS") || view) asQuery.add(s);
-        for (let j = st; j < n && stmtOf(j) === s; j++) if (forced[j] === "con") made.con.add(this.t[j][1]);
+        for (let j = st; j < n && stmtOf(j) === s; j++) if (forced[j] === "con") made.con.add(this.t[j].text);
       } else if (this.isWord(k, "ALTER") && this.isWord(k + 1, "TABLE")) {
         for (let j = k + 2; j < n && stmtOf(j) === s; j++) {
           if (this.isWord(j, "ADD", "MODIFY") && this.isOp(j + 1, "(")) {
-            listed(j + 1).forEach((c) => made.col.add(this.t[c][1]));
+            listed(j + 1).forEach((c) => made.col.add(this.t[c].text));
           } else if (quoted(j) && (this.isWord(j - 1, "ADD") ||
               (this.isWord(j - 1, "TO") && this.isWord(j - 3, "COLUMN")))) {
-            made.col.add(this.t[j][1]);
+            made.col.add(this.t[j].text);
           } else if (quoted(j) && this.isWord(j - 1, "TO") && this.isWord(j - 3, "CONSTRAINT")) {
             forced[j] = "con";
-            made.con.add(this.t[j][1]);
+            made.con.add(this.t[j].text);
           } else if (quoted(j) && forced[j] === "rel" && this.isWord(j - 1, "TO")) {
-            made.rel.add(this.t[j][1]);
+            made.rel.add(this.t[j].text);
           } else if (forced[j] === "con" && !this.isWord(j - 2, "DROP", "ENABLE", "DISABLE", "RENAME", "MODIFY")) {
-            made.con.add(this.t[j][1]);
+            made.con.add(this.t[j].text);
           }
         }
       }
@@ -1554,8 +1561,8 @@ class Checker extends Rewriter {
     const cteBody = new Set();
     for (const { name, columns, body } of q.ctes) {
       cteBody.add(body);
-      if (quoted(name)) { role[name] = "rel"; global[stmtOf(name)].rel.add(this.t[name][1]); }
-      columns.filter(quoted).forEach((c) => { role[c] = "col"; global[stmtOf(name)].col.add(this.t[c][1]); });
+      if (quoted(name)) { role[name] = "rel"; global[stmtOf(name)].rel.add(this.t[name].text); }
+      columns.filter(quoted).forEach((c) => { role[c] = "col"; global[stmtOf(name)].col.add(this.t[c].text); });
     }
     // Noms définis par bloc SELECT : alias de colonne (col ; seule la 1re branche d'une
     // opération ensembliste nomme les colonnes), alias de table (rel), colonnes exposées au
@@ -1568,8 +1575,8 @@ class Checker extends Rewriter {
       else if (this.isOp(m + 1, ".") || inFrom) role[m] = "rel";
       if (m > 0 && (this.isWord(m - 1, "AS") || (operandEnd(m - 1) && afterAlias(m + 1)))) {
         const block = blocks[q.blockOf(m)];
-        if (inFrom) block.rel.add(this.t[m][1]);
-        else if (!q.afterSetOp(m)) block.col.add(this.t[m][1]);
+        if (inFrom) block.rel.add(this.t[m].text);
+        else if (!q.afterSetOp(m)) block.col.add(this.t[m].text);
       }
     }
     // Colonnes exposées : une table dérivée ou une branche entre parenthèses d'une opération
@@ -1588,7 +1595,7 @@ class Checker extends Rewriter {
       for (const name of [...col, ...exported, ...global[s].col]) created[s].col.add(name);
     }
     const visible = (m) => {
-      const text = this.t[m][1], r = role[m];
+      const text = this.t[m].text, r = role[m];
       for (let s = 0; s <= stmtOf(m); s++) if (created[s][r].has(text)) return true;
       if (r === "con" || r === "idx") return false;
       if (global[stmtOf(m)][r].has(text)) return true;
@@ -1612,9 +1619,9 @@ class Checker extends Rewriter {
     const n = this.t.length;
     const op = (m, ...x) => m >= 0 && this.isOp(m, ...x);
     const word = (m, ...x) => m >= 0 && this.isWord(m, ...x);
-    const name = (m) => (this.t[m][0] === "qid" ? this.t[m][1].slice(1, -1) : this.t[m][1].toUpperCase());
-    const isName = (m) => m >= 0 && m < n && ((this.t[m][0] === "qid" && this.t[m][1].startsWith('"')) ||
-      (this.t[m][0] === "id" && !KEYWORDS.has(this.t[m][1].toUpperCase())));
+    const name = (m) => (this.t[m].kind === "qid" ? this.t[m].text.slice(1, -1) : this.t[m].upper);
+    const isName = (m) => m >= 0 && m < n && ((this.t[m].kind === "qid" && this.t[m].text.startsWith('"')) ||
+      (this.t[m].kind === "id" && !KEYWORDS.has(this.t[m].upper)));
     // Colonnes de chaque table du schéma, sous les deux casses (nom SQLite tel qu'écrit,
     // et en majuscules comme Oracle le lit sans guillemets).
     const tableColumns = new Map();
@@ -1656,7 +1663,7 @@ class Checker extends Rewriter {
       for (const it of sel.from) {
         if (it.table === null || !isName(it.start)) continue;
         const t = op(it.start + 1, ".") && isName(it.start + 2) ? it.start + 2 : it.start;  // schéma.table
-        const cols = tableColumns.get(this.t[t][0] === "qid" ? name(t) : this.t[t][1]) ?? tableColumns.get(name(t));
+        const cols = tableColumns.get(this.t[t].kind === "qid" ? name(t) : this.t[t].text) ?? tableColumns.get(name(t));
         if (cols) columns.push(cols);
       }
       blocks.set(sel, { aliases, columns });
@@ -1695,9 +1702,9 @@ class Checker extends Rewriter {
     this.dropped = new Set();   // jetons du nom d'un DROP … IF EXISTS S.T, hors contrôle de casse
     const t = this.t;
     const n = t.length;
-    const up = (m) => (m >= 0 && m < n && t[m][0] === "id" ? t[m][1].toUpperCase() : "");
-    const op = (m, o) => m >= 0 && m < n && t[m][0] === "op" && t[m][1] === o;
-    const isName = (m) => m >= 0 && m < n && (t[m][0] === "id" || t[m][0] === "qid");
+    const up = (m) => (m >= 0 && m < n && t[m].kind === "id" ? t[m].upper : "");
+    const op = (m, o) => m >= 0 && m < n && t[m].kind === "op" && t[m].text === o;
+    const isName = (m) => m >= 0 && m < n && (t[m].kind === "id" || t[m].kind === "qid");
     const BEFORE = new Set(["FROM", "JOIN", "INTO", "UPDATE", "DELETE", "TABLE", "VIEW", "REFERENCES", "INDEX", "EXISTS"]);
     const q = this.reading();
     for (let m = 0; m < n; m++) {
@@ -1722,7 +1729,7 @@ class Checker extends Rewriter {
         (before === "ON" && up(start) === "CREATE" && up(k) === "INDEX");
       // Oracle nomme un « user or role » pour CREATE VIEW IF NOT EXISTS.
       const created = creates && (ifMissing && up(k) === "VIEW" ? "role" : "user");
-      if (creates || relation) return schemaPrefixError(t[m][1], t[m + 2][1], created);
+      if (creates || relation) return schemaPrefixError(t[m].text, t[m + 2].text, created);
     }
     return null;
   }
@@ -1763,13 +1770,13 @@ class Checker extends Rewriter {
     let start = 0;
     for (let k = 0; k + 1 < t.length; k++) {
       if (this.isOp(k, ";")) { start = k + 1; continue; }
-      if (t[k][0] !== "id" || !this.isOp(k + 1, "(")) continue;
-      const up = t[k][1].toUpperCase();
+      if (t[k].kind !== "id" || !this.isOp(k + 1, "(")) continue;
+      const up = t[k].upper;
       if (KEYWORDS.has(up) || NOT_CALLS.has(up) || TYPE_NAMES.has(up)) continue;
-      const prev = k > start ? (t[k - 1][0] === "id" ? t[k - 1][1].toUpperCase() : t[k - 1][1]) : null;
+      const prev = k > start ? (t[k - 1].kind === "id" ? t[k - 1].upper : t[k - 1].text) : null;
       if (prev === "." || ["INTO", "TABLE", "VIEW", "REFERENCES"].includes(prev)) continue;
       // INSERT INTO table alias (colonnes) : l'alias précède la liste de colonnes.
-      if (k - start >= 2 && t[k - 1][0] !== "op" && this.isWord(k - 2, "INTO")) continue;
+      if (k - start >= 2 && t[k - 1].kind !== "op" && this.isWord(k - 2, "INTO")) continue;
       // CREATE TABLE IF NOT EXISTS t (…) : un nom de table.
       if (prev === "EXISTS" && this.isWord(k - 2, "NOT") && this.isWord(k - 3, "IF")) continue;
       // Précision d'un intervalle : INTERVAL '1' DAY(2), INTERVAL DAY(2) TO SECOND(6).
@@ -1799,7 +1806,7 @@ class Checker extends Rewriter {
 
   reservedNames() {
     const t = this.t;
-    const word = (m) => m >= 0 && m < t.length && t[m][0] === "id" ? t[m][1].toUpperCase() : null;
+    const word = (m) => this.word(m);
     const reserved = (m) => RESERVED.has(word(m)) && !STRUCTURE_WORDS.has(word(m));
     const hint = (m) => ` - ${word(m)} est un mot réservé d'Oracle : choisissez un autre nom, ` +
       `ou écrivez-le entre guillemets doubles ("${word(m)}")`;
@@ -1851,19 +1858,19 @@ class Checker extends Rewriter {
       for (const m of [sel.clauses.START, sel.clauses.CONNECT]) {
         if (m === undefined || !clause(m)) continue;
         if (this.isOp(m - 1, ".")) return clauseColumn(m, true);
-        if ((t[m - 1][0] === "op" && !this.isOp(m - 1, ")")) ||
+        if ((t[m - 1].kind === "op" && !this.isOp(m - 1, ")")) ||
             this.isWord(m - 1, "SELECT", "DISTINCT", "UNIQUE", "WHERE", "AND", "OR", "NOT", "BY", "ON", "HAVING")) return clauseColumn(m, false);
         return `${clause(m)}${clauseHint(m)}`;
       }
       for (const [s, e] of this.splitTop(a, sel.first)) {
         const m = e - 1;
         if (e - s >= 2 && clause(m) && (this.isWord(m - 1, "AS") ||
-            (!this.isWord(m - 1, "IS", "NOT") && (t[m - 1][0] !== "op" || this.isOp(m - 1, ")"))))) {
+            (!this.isWord(m - 1, "IS", "NOT") && (t[m - 1].kind !== "op" || this.isOp(m - 1, ")"))))) {
           return `${clause(m)}${clauseHint(m)}`;
         }
         if (e - s < 2 || !reserved(m)) continue;
         if (this.isWord(m - 1, "AS") ||
-            (!this.isWord(m - 1, "IS", "NOT") && (t[m - 1][0] !== "op" || this.isOp(m - 1, ")")))) {
+            (!this.isWord(m - 1, "IS", "NOT") && (t[m - 1].kind !== "op" || this.isOp(m - 1, ")")))) {
           return `ORA-00923: FROM keyword not found where expected${hint(m)}`;
         }
       }
@@ -1883,7 +1890,7 @@ class Checker extends Rewriter {
         // attendu) ; dans une sous-requête entre parenthèses, comme la fin de celle-ci.
         if (this.isWord(start - 1, "JOIN")) return `ORA-02000: missing ON or USING keyword${hint(m)}`;
         if (this.depthAt(k) > 0) return `ORA-00907: missing right parenthesis${hint(m)}`;
-        return `ORA-03048: SQL reserved word '${word(m)}' is not syntactically valid following '${t[m - 1][1]}'${hint(m)}`;
+        return `ORA-03048: SQL reserved word '${word(m)}' is not syntactically valid following '${t[m - 1].text}'${hint(m)}`;
       }
     }
     return null;
@@ -1895,7 +1902,7 @@ class Checker extends Rewriter {
   foreignOperators() {
     for (let m = 0; m < this.t.length; m++) {
       if (this.isOp(m, "%") && m > 0) {
-        const [kind, text] = this.t[m - 1];
+        const { kind, text } = this.t[m - 1];
         const after = kind === "num" ? "<number>" : kind === "id" || kind === "qid" ? "<identifier>"
           : kind === "op" && text === ")" ? ")" : null;
         if (after === null) continue;
@@ -1931,22 +1938,22 @@ class Checker extends Rewriter {
         if (close === null) break;
         let m = k + 2;
         while (m < close) {
-          if (this.isOp(m, "(") && (this.isSubquery(m) || (m > 0 && this.t[m - 1][0] === "id" &&
-              !KEYWORDS.has(this.t[m - 1][1].toUpperCase())))) {
+          if (this.isOp(m, "(") && (this.isSubquery(m) || (m > 0 && this.t[m - 1].kind === "id" &&
+              !KEYWORDS.has(this.t[m - 1].upper)))) {
             // Sous-requête, ou arguments d'une fonction (CAST(x AS VARCHAR2(5 CHAR))…) : non lus.
             m = (this.matchParen(m, close) ?? close) + 1;
             continue;
           }
-          const [kind, text] = this.t[m];
+          const { kind, text, upper } = this.t[m];
           if (kind !== "id" && kind !== "qid") { m++; continue; }
           const next = this.notColumn(m, close);
           if (next !== null) { m = next; continue; }
           // Seul un nom isolé est une colonne : après « ( », « , » ou un opérateur, ni suivi d'une
           // chaîne (N'abc') ou d'une parenthèse (appel), ni séquence (s.NEXTVAL), ni UID.
           const before = this.t[m - 1];
-          const alone = before[0] === "op" && before[1] !== "." && !(m + 1 < close && this.t[m + 1][0] === "str") &&
+          const alone = before.kind === "op" && before.text !== "." && !(m + 1 < close && this.t[m + 1].kind === "str") &&
             !this.isOp(m + 1, "(") && !(this.isOp(m + 1, ".") && this.isWord(m + 2, "NEXTVAL", "CURRVAL")) &&
-            text.toUpperCase() !== "UID";
+            upper !== "UID";
           if (!alone) { m++; continue; }
           return "ORA-00984: column not allowed here - " + (kind === "qid"
             ? `entre guillemets doubles, ${text} désigne une colonne : une chaîne s'écrit entre apostrophes ` +
@@ -1975,8 +1982,8 @@ class Checker extends Rewriter {
     const exact = (x) => (this.known.has(`"${x}"`) ? x : x.toUpperCase());
     const tables = new Map(Object.keys(schema).map((x) => [exact(x), x]));
     const nameAt = (m) => {
-      const [kind, text] = this.t[m];
-      return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
+      const { kind, text, upper } = this.t[m];
+      return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : upper;
     };
     const q = this.reading();
     // Portée : tables du schéma, et unknown quand une relation a des colonnes inconnues ici
@@ -2022,7 +2029,7 @@ class Checker extends Rewriter {
           if (a) return clash(a, near.find((y) => y !== a && y.toUpperCase() === a.toUpperCase()));
           continue;
         }
-        if (!["id", "qid"].includes(this.t[m][0]) || this.isOp(m - 1, ".") || this.isOp(m + 1, ".")) continue;
+        if (!["id", "qid"].includes(this.t[m].kind) || this.isOp(m - 1, ".") || this.isOp(m + 1, ".")) continue;
         const name = nameAt(m);
         const upper = name.toUpperCase();
         if (!mixed.has(upper) || (!unknown && !names.some((level) => level.includes(name)))) continue;
@@ -2042,8 +2049,8 @@ class Checker extends Rewriter {
     for (const text of this.known) mixed.set(text.slice(1, -1).toUpperCase(), text);
     const n = this.t.length;
     const oracle = (m) => {
-      const [kind, text] = this.t[m];
-      if (kind === "id") return KEYWORDS.has(text.toUpperCase()) ? null : text.toUpperCase();
+      const { kind, text, upper } = this.t[m];
+      if (kind === "id") return KEYWORDS.has(upper) ? null : upper;
       if (kind === "qid" && text.startsWith('"') && text.length > 2) {
         const inner = text.slice(1, -1);
         return inner === inner.toUpperCase() ? inner : null;
@@ -2066,8 +2073,8 @@ class Checker extends Rewriter {
     // Nom d'Oracle du jeton m : exact entre guillemets, en majuscules sinon.
     const up = (m) => {
       if (m === null || m === undefined || !this.t[m]) return null;
-      const [kind, text] = this.t[m];
-      return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
+      const { kind, text, upper } = this.t[m];
+      return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : upper;
     };
     for (const sel of q.selects) {
       for (const [, , alias] of sel.items) if (alias) defined.add(alias.toUpperCase());
@@ -2100,7 +2107,7 @@ class Checker extends Rewriter {
       if (tables.has(m)) return `ORA-00942: table or view ${name} does not exist${hint}`;
       // Qualificatif (t.col) qui n'est ni un alias ni une relation : ORA-00904 "T"."COL".
       if (this.isOp(m + 1, ".")) {
-        if (!["id", "qid"].includes(this.t[m + 2]?.[0]) || (m > 0 && this.isOp(m - 1, "."))) continue;
+        if (!["id", "qid"].includes(this.t[m + 2]?.kind) || (m > 0 && this.isOp(m - 1, "."))) continue;
         return `ORA-00904: "${name}"."${up(m + 2)}": invalid identifier${hint}`;
       }
       return `ORA-00904: "${name}": invalid identifier${hint}`;
@@ -2118,7 +2125,7 @@ class Checker extends Rewriter {
     let names = null;
     const unknown = [];
     for (let m = 0; m < this.t.length; m++) {
-      const [kind, text] = this.t[m];
+      const { kind, text } = this.t[m];
       if (kind === "qid" && text.startsWith('"') && text.length >= 2 && !this.dropped.has(m)) {
         const inner = text.slice(1, -1);
         if (inner !== inner.toUpperCase()) {
@@ -2129,16 +2136,16 @@ class Checker extends Rewriter {
     }
     const relation = unknown.find((m) => names.role[m] === "rel" && !this.isOp(m + 1, "."));
     if (relation !== undefined) {
-      return `ORA-00942: table or view ${this.t[relation][1]} does not exist - entre guillemets doubles, ` +
+      return `ORA-00942: table or view ${this.t[relation].text} does not exist - entre guillemets doubles, ` +
         "un nom respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
     const index = unknown.find((m) => names.role[m] === "idx");
     if (index !== undefined) {
-      return `ORA-01418: specified index does not exist - ${this.t[index][1]} : entre guillemets doubles, ` +
+      return `ORA-01418: specified index does not exist - ${this.t[index].text} : entre guillemets doubles, ` +
         "un nom respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
     if (unknown.length) {
-      return `ORA-00904: ${this.t[unknown[0]][1]}: invalid identifier - entre guillemets doubles, un identifiant ` +
+      return `ORA-00904: ${this.t[unknown[0]].text}: invalid identifier - entre guillemets doubles, un identifiant ` +
         "respecte la casse ; les chaînes s'écrivent entre apostrophes ('…')";
     }
     const caseOnly = this.caseOnlyNames();
@@ -2241,11 +2248,11 @@ class Hierarchy extends Checker {
 
   // Référence de colonne en m, qualifiée ou non (opérande de PRIOR, CONNECT_BY_ROOT) : suivant.
   reference(m, b) {
-    const name = (x) => x < b && ["id", "qid"].includes(this.t[x][0]);
+    const name = (x) => x < b && ["id", "qid"].includes(this.t[x].kind);
     if (!name(m)) throw new NotSimulated();
     if (this.isOp(m + 1, ".") && name(m + 2)) return m + 3;
-    const up = this.t[m][1].toUpperCase();
-    if (this.t[m][0] === "id" && (KEYWORDS.has(up) || CONSTANTS.has(up) || this.isOp(m + 1, "("))) {
+    const up = this.t[m].upper;
+    if (this.t[m].kind === "id" && (KEYWORDS.has(up) || CONSTANTS.has(up) || this.isOp(m + 1, "("))) {
       throw new NotSimulated();
     }
     return m + 1;
@@ -2260,9 +2267,9 @@ class Hierarchy extends Checker {
     return sel.from.map((r, i) => {
       if (r.schema !== null || (i > 0 && !this.isWord(r.start - 1, "JOIN"))) throw new NotSimulated();
       if (r.table === null && !this.isWord(r.open + 1, "SELECT", "WITH")) throw new NotSimulated();
-      const bare = r.table === null ? null : unquoteId(this.t[r.table][1]).toUpperCase();
+      const bare = r.table === null ? null : unquoteId(this.t[r.table].text).toUpperCase();
       const copy = r.table === null || ctes.has(this.norm(r.table, r.table + 1)) || !!this.views?.has(bare);
-      const name = r.alias !== null ? this.t[r.alias][1] : r.table !== null ? this.t[r.table][1] : `_d${n}_${i + 1}`;
+      const name = r.alias !== null ? this.t[r.alias].text : r.table !== null ? this.t[r.table].text : `_d${n}_${i + 1}`;
       return { name, a: r.start, b: r.after, copy };
     });
   }
@@ -2285,7 +2292,7 @@ class Hierarchy extends Checker {
       .filter((c) => c in pos && !(c === "ORDER" && this.isWord(pos.ORDER + 1, "SIBLINGS"))).map((c) => pos[c]));
     let rest = "";
     if (outerAt < end) {
-      rest = this.gap(outerAt - 1, outerAt) + this.src.slice(this.t[outerAt][2], this.t[end - 1][3]);
+      rest = this.gap(outerAt - 1, outerAt) + this.src.slice(this.t[outerAt].start, this.t[end - 1].end);
       end = outerAt;
       for (const c of Object.keys(pos)) if (pos[c] >= end) delete pos[c];
     }
@@ -2310,19 +2317,19 @@ class Hierarchy extends Checker {
     const from = region("FROM", 1), start = region("START", 2), where = region("WHERE", 1);
     this.plain(...from);
     // FROM où chaque relation recopiée devient son WITH _sN_i, sous son nom ou son alias.
-    let fromText = "", cut = this.t[from[0]][2];
+    let fromText = "", cut = this.t[from[0]].start;
     const copies = [];
     sources.forEach((x, i) => {
       if (!x.copy) return;
       const copy = `_s${n}_${i + 1}`;
       copies.push(`${copy} AS MATERIALIZED (SELECT *, ROW_NUMBER() OVER () AS [ora-rid] FROM ${this.text(x.a, x.b)})`);
-      fromText += this.src.slice(cut, this.t[x.a][2]) + `${copy} ${x.name}`;
+      fromText += this.src.slice(cut, this.t[x.a].start) + `${copy} ${x.name}`;
       let at = x.b;
       if (this.isWord(at, "AS")) at++;
-      if (at < from[1] && this.t[at][1] === x.name) at++;
-      cut = this.t[at - 1][3];
+      if (at < from[1] && this.t[at].text === x.name) at++;
+      cut = this.t[at - 1].end;
     });
-    fromText += this.src.slice(cut, this.t[from[1] - 1][3]);
+    fromText += this.src.slice(cut, this.t[from[1] - 1].end);
     const rid = (i) => `${names[i]}.${sources[i].copy ? "[ora-rid]" : "rowid"}`;
     if (start) this.plain(...start);
     const h = `_h${n}`;
@@ -2377,7 +2384,7 @@ class Hierarchy extends Checker {
     // * de la liste : les colonnes de la table seule (celles de la hiérarchie sont internes).
     const list = this.replace(k + 1, pos.FROM, (m, b) => {
       // alias.* d'une relation recopiée : il montrerait [ora-rid].
-      if (this.isOp(m, "*") && this.isOp(m - 1, ".") && sources.some((x) => x.copy && x.name === this.t[m - 2]?.[1])) {
+      if (this.isOp(m, "*") && this.isOp(m - 1, ".") && sources.some((x) => x.copy && x.name === this.t[m - 2]?.text)) {
         throw new NotSimulated();
       }
       if (!this.isOp(m, "*") || !(this.isOp(m - 1, ",") || this.isWord(m - 1, "SELECT", "DISTINCT", "UNIQUE", "ALL"))) {
@@ -2396,9 +2403,9 @@ class Hierarchy extends Checker {
       // Position ou alias du SELECT : son expression (la fenêtre de SQLite ne les connaît pas).
       siblings = this.splitTop(oa, ob).map(([x, y]) => {
         const alone = x + 1 === y || this.isWord(x + 1, "ASC", "DESC", "NULLS");
-        const item = !alone ? null : this.t[x][0] === "num" ? sel.items[Number(this.t[x][1]) - 1]
-          : this.t[x][0] === "id" ? sel.items.find(([, , alias]) => alias === this.t[x][1].toUpperCase()) : null;
-        if (alone && this.t[x][0] === "num" && !item) throw new NotSimulated();
+        const item = !alone ? null : this.t[x].kind === "num" ? sel.items[Number(this.t[x].text) - 1]
+          : this.t[x].kind === "id" ? sel.items.find(([, , alias]) => alias === this.t[x].upper) : null;
+        if (alone && this.t[x].kind === "num" && !item) throw new NotSimulated();
         return item ? `(${this.replace(item[0], item[1], outer)})` +
             (x + 1 < y ? this.gap(x, x + 1) + this.replace(x + 1, y, outer) : "")
           : this.replace(x, y, outer);
@@ -2478,7 +2485,7 @@ class Hierarchy extends Checker {
       if (blocks.some((b) => k < b.k && b.k < end)) continue;   // du plus imbriqué vers l'extérieur
       try {
         const text = this.translateBlock(sel, n);
-        return this.src.slice(0, this.t[k][2]) + text + this.src.slice(this.t[end - 1][3]);
+        return this.src.slice(0, this.t[k].start) + text + this.src.slice(this.t[end - 1].end);
       } catch (e) {
         if (!(e instanceof NotSimulated)) throw e;
       }
@@ -2521,7 +2528,7 @@ class Nested extends Checker {
     const outerAt = !member ? Infinity : Math.min(...["ORDER", "FETCH", "OFFSET"].filter((c) => c in pos).map((c) => pos[c]));
     let rest = "";
     if (outerAt < end) {
-      rest = this.gap(outerAt - 1, outerAt) + this.src.slice(this.t[outerAt][2], this.t[end - 1][3]);
+      rest = this.gap(outerAt - 1, outerAt) + this.src.slice(this.t[outerAt].start, this.t[end - 1].end);
       end = outerAt;
       for (const c of Object.keys(pos)) if (pos[c] >= end) delete pos[c];
     }
@@ -2537,7 +2544,7 @@ class Nested extends Checker {
       const close = this.matchParen(m, b) ?? b - 1;
       return [close + 1, this.text(m, close + 1)];
     };
-    const call = (m) => this.t[m][0] === "id" && AGGREGATES.has(this.t[m][1].toUpperCase()) && this.isOp(m + 1, "(")
+    const call = (m) => this.t[m].kind === "id" && AGGREGATES.has(this.t[m].upper) && this.isOp(m + 1, "(")
       ? this.matchParen(m + 1, this.t.length) : null;
     // Dans un agrégat extérieur : agrégats intérieurs, colonnes et sous-requêtes (qui ne lisent
     // que des colonnes groupées) passent par la table dérivée, calculés pour chaque groupe.
@@ -2548,10 +2555,10 @@ class Nested extends Checker {
       }
       const close = call(m);
       if (close !== null) return [close + 1, carry(m, close + 1)];
-      if (!["id", "qid"].includes(this.t[m][0]) || this.isOp(m + 1, "(")) return null;
+      if (!["id", "qid"].includes(this.t[m].kind) || this.isOp(m + 1, "(")) return null;
       const skip = this.notColumn(m, b);
       if (skip !== null) return [skip, this.text(m, skip)];
-      const next = this.isOp(m + 1, ".") && m + 2 < b && ["id", "qid"].includes(this.t[m + 2][0]) ? m + 3 : m + 1;
+      const next = this.isOp(m + 1, ".") && m + 2 < b && ["id", "qid"].includes(this.t[m + 2].kind) ? m + 3 : m + 1;
       return [next, carry(m, next)];
     };
     const outer = (m, b) => {
@@ -2576,7 +2583,7 @@ class Nested extends Checker {
     for (const sel of blocks) {
       if (blocks.some((b) => sel.k < b.k && b.k < sel.end)) continue;   // du plus imbriqué vers l'extérieur
       const text = this.translateBlock(sel, n);
-      return this.src.slice(0, this.t[sel.k][2]) + text + this.src.slice(this.t[sel.end - 1][3]);
+      return this.src.slice(0, this.t[sel.k].start) + text + this.src.slice(this.t[sel.end - 1].end);
     }
     return null;
   }
@@ -2617,7 +2624,7 @@ class QueryMembers extends Rewriter {
     let p = as ? k - 1 : k;
     if (p > 0 && this.isOp(p - 1, ")")) p = this.openOf(p - 1) ?? 0;
     let n = p - 1;
-    if (n < 0 || !["id", "qid"].includes(this.t[n][0])) return false;
+    if (n < 0 || !["id", "qid"].includes(this.t[n].kind)) return false;
     if (n > 1 && this.isOp(n - 1, ".")) n -= 2;
     if (n < 1) return false;
     return as ? this.isWord(n - 1, "VIEW", "TABLE")
@@ -2662,7 +2669,7 @@ class QueryMembers extends Rewriter {
       if (k > i) out += this.gap(k - 1, k);
       const span = this.member(k, j);
       if (span === null) {
-        out += this.t[k][1];
+        out += this.t[k].text;
         k++;
       } else {
         const [a, b, m, simple] = span;
@@ -2676,8 +2683,8 @@ class QueryMembers extends Rewriter {
 
   run() {
     if (this.t.length === 0) return this.src;
-    return this.src.slice(0, this.t[0][2]) + this.normalize(0, this.t.length) +
-      this.src.slice(this.t[this.t.length - 1][3]);
+    return this.src.slice(0, this.t[0].start) + this.normalize(0, this.t.length) +
+      this.src.slice(this.t[this.t.length - 1].end);
   }
 }
 
@@ -2703,7 +2710,7 @@ export function translateOracle(sql, { views = null } = {}) {
 function quoteAliasWords(sql) {
   const r = new Rewriter(sql);
   const t = r.t;
-  const word = (m) => (m >= 0 && m < t.length && t[m][0] === "id" ? t[m][1].toUpperCase() : null);
+  const word = (m) => r.word(m);
   if (!t.some((_, m) => ALIAS_WORDS.has(word(m)))) return sql;
   const q = r.reading();
   const marks = new Set();
@@ -2736,8 +2743,8 @@ function quoteAliasWords(sql) {
   if (!marks.size) return sql;
   let out = "", at = 0;
   for (const m of [...marks].sort((a, b) => a - b)) {
-    out += sql.slice(at, t[m][2]) + `[${word(m)}]`;
-    at = t[m][3];
+    out += sql.slice(at, t[m].start) + `[${word(m)}]`;
+    at = t[m].end;
   }
   return out + sql.slice(at);
 }
@@ -2751,8 +2758,8 @@ const NO_OP = 'SAVEPOINT "ora-noop"; RELEASE "ora-noop"';
 function rewriteDropPrefixed(sql) {
   const r = new Rewriter(sql);
   const t = r.t;
-  const up = (m) => (m < t.length && t[m][0] === "id" ? t[m][1].toUpperCase() : "");
-  const isName = (m) => m < t.length && (t[m][0] === "id" || t[m][0] === "qid");
+  const up = (m) => (m < t.length && t[m].kind === "id" ? t[m].upper : "");
+  const isName = (m) => m < t.length && (t[m].kind === "id" || t[m].kind === "qid");
   let out = "";
   let last = 0;
   for (let m = 0; m < t.length; m++) {
@@ -2763,8 +2770,8 @@ function rewriteDropPrefixed(sql) {
     if (up(e) === "CASCADE" && up(e + 1) === "CONSTRAINTS") e += 2;
     if (up(m + 1) === "TABLE" && up(e) === "PURGE") e++;
     if (e < t.length && !r.isOp(e, ";")) continue;
-    out += sql.slice(last, t[m][2]) + NO_OP;
-    last = t[e - 1][3];
+    out += sql.slice(last, t[m].start) + NO_OP;
+    last = t[e - 1].end;
     m = e - 1;
   }
   return out + sql.slice(last);
@@ -2803,10 +2810,6 @@ export const SINGLE_ROW_ERROR = "ORA-01427: single-row subquery returns more tha
   "plusieurs valeurs, utilisez IN (ou = ANY, > ALL…) ; sinon, restreignez-la (condition plus précise, agrégat)";
 
 class Scalar extends Rewriter {
-  word(k) {
-    return k >= 0 && k < this.t.length && this.t[k][0] === "id" ? this.t[k][1].toUpperCase() : null;
-  }
-
   // Une seule ligne par construction : requête d'agrégat sans GROUP BY ni opérateur ensembliste
   // (SELECT MAX(x) …, SELECT CASE WHEN COUNT(*) = 0 … END … : checkOracle refuse déjà une colonne
   // non agrégée à côté d'un agrégat).
@@ -2852,7 +2855,7 @@ class Scalar extends Rewriter {
   tuple(open, close) {
     if (open === null || close === null || ["SELECT", "WITH"].includes(this.word(open + 1))) return false;
     const before = open > 0 ? this.t[open - 1] : null;
-    if (before !== null && before[0] === "id" && !KEYWORDS.has(before[1].toUpperCase())) return false;
+    if (before !== null && before.kind === "id" && !KEYWORDS.has(before.upper)) return false;
     let depth = 0;
     for (let m = open + 1; m < close; m++) {
       if (this.isOp(m, "(")) depth++;
@@ -2889,14 +2892,14 @@ class Scalar extends Rewriter {
       if (!this.isOp(k, "(")) continue;
       const prev = k > 0 ? t[k - 1] : null;
       const prevWord = this.word(k - 1);
-      const call = prev !== null && prev[0] === "id" && !KEYWORDS.has(prevWord) && !NOT_SCALAR.includes(prevWord);
+      const call = prev !== null && prev.kind === "id" && !KEYWORDS.has(prevWord) && !NOT_SCALAR.includes(prevWord);
       // Position d'argument de TRIM : après son FROM ou son mode, ou dans une parenthèse de
       // groupement qui y figure (FROM ((SELECT …))) ; la sous-requête y est une valeur.
       const trimArg = (top.trim && ["FROM", "LEADING", "TRAILING", "BOTH"].includes(prevWord)) ||
         (top.trimArg && this.isOp(k - 1, "("));
       stack.push({ clause: top.clause, call, trim: prevWord === "TRIM" && this.trimCall(k - 1), trimArg });
       if (!["SELECT", "WITH"].includes(this.word(k + 1))) continue;
-      if (this.word(k + 1) === "WITH" && (t[k + 2]?.[1] ?? "").startsWith(CTE)) continue;   // déjà enveloppée
+      if (this.word(k + 1) === "WITH" && (t[k + 2]?.text ?? "").startsWith(CTE)) continue;   // déjà enveloppée
       const close = this.matchParen(k, t.length);
       if (close === null || prev === null) continue;
       // SELECT ALL (…) est un élément du SELECT ; UNION ALL (…), > ALL (…) ne le sont pas.
@@ -2914,15 +2917,15 @@ class Scalar extends Rewriter {
         const end = tupleBefore ? close : this.matchParen(close + 2, t.length);
         if (nested || start === null || end === null ||
             (this.word(end + 1) === "AND" && this.word(end + 2) === "ORA_SINGLE")) continue;   // déjà contrôlée
-        const sub = this.src.slice(t[k][2], t[close][3]);
-        inserts.push([t[start][2], "("]);
-        inserts.push([t[end][3], ` AND ORA_SINGLE((SELECT COUNT(*) FROM ${sub})))`]);
+        const sub = this.src.slice(t[k].start, t[close].end);
+        inserts.push([t[start].start, "("]);
+        inserts.push([t[end].end, ` AND ORA_SINGLE((SELECT COUNT(*) FROM ${sub})))`]);
         continue;
       }
       if (this.columns(k + 1, close) > 1) continue;
       const next = close + 1 < t.length ? t[close + 1] : null;
-      const opBefore = prev[0] === "op" && SCALAR_OPS.includes(prev[1]);
-      const opAfter = next !== null && ((next[0] === "op" && SCALAR_OPS.includes(next[1])) ||
+      const opBefore = prev.kind === "op" && SCALAR_OPS.includes(prev.text);
+      const opAfter = next !== null && ((next.kind === "op" && SCALAR_OPS.includes(next.text)) ||
         SCALAR_AFTER.includes(this.word(close + 1)));
       const inList = SCALAR_BEFORE.includes(prevWord) || selectAll || trimArg ||
         (this.isOp(k - 1, ",", "(") && (top.call || ["SELECT", "SET", "VALUES", "ORDER"].includes(top.clause)));
@@ -2930,8 +2933,8 @@ class Scalar extends Rewriter {
       if (this.singleRow(k + 1, close)) continue;
       n++;
       const cte = `[${tag} #${n}]`;
-      inserts.push([t[k][3], `WITH ${cte}([ora-01427]) AS (`]);
-      inserts.push([t[close][2], `) SELECT [ora-01427] FROM ${cte} WHERE ORA_SINGLE((SELECT COUNT(*) FROM ${cte}))`]);
+      inserts.push([t[k].end, `WITH ${cte}([ora-01427]) AS (`]);
+      inserts.push([t[close].start, `) SELECT [ora-01427] FROM ${cte} WHERE ORA_SINGLE((SELECT COUNT(*) FROM ${cte}))`]);
     }
     let out = this.src;
     for (const [pos, text] of inserts.sort((x, y) => y[0] - x[0])) out = out.slice(0, pos) + text + out.slice(pos);
@@ -3006,13 +3009,13 @@ class Headers extends Checker {
       k++;
       if (this.isWord(k, "RECURSIVE")) k++;
       for (;;) {
-        if (k >= this.t.length || !["id", "qid"].includes(this.t[k][0])) return null;
-        const name = unquoteId(this.t[k][1]);
+        if (k >= this.t.length || !["id", "qid"].includes(this.t[k].kind)) return null;
+        const name = unquoteId(this.t[k].text);
         let m = k + 1, list = null;
         if (this.isOp(m, "(")) {
           const close = this.matchParen(m, this.t.length);
           if (close === null) return null;
-          list = this.splitTop(m + 1, close).map(([x, y]) => (y === x + 1 ? unquoteId(this.t[x][1]) : null));
+          list = this.splitTop(m + 1, close).map(([x, y]) => (y === x + 1 ? unquoteId(this.t[x].text) : null));
           m = close + 1;
         }
         if (!this.isWord(m, "AS") || !this.isOp(m + 1, "(")) return null;
@@ -3021,12 +3024,12 @@ class Headers extends Checker {
         const body = m + 2;
         k = close + 1;
         // SEARCH … SET o, CYCLE … SET c TO v DEFAULT v d'un élément récursif : colonnes o, c ajoutées.
-        const recursive = this.t.slice(body, close).some(([kind, x]) => ["id", "qid"].includes(kind) && unquoteId(x) === name);
+        const recursive = this.t.slice(body, close).some(({ kind, text: x }) => ["id", "qid"].includes(kind) && unquoteId(x) === name);
         while (list && this.isWord(k, "SEARCH", "CYCLE")) {
           let set = k;
           while (set < this.t.length && !this.isWord(set, "SET")) set++;
           if (set + 1 >= this.t.length) return null;
-          if (recursive) list = [...list, unquoteId(this.t[set + 1][1])];
+          if (recursive) list = [...list, unquoteId(this.t[set + 1].text)];
           k = this.isWord(k, "CYCLE") ? set + 6 : set + 2;
         }
         this.ctes.set(name, list && !list.includes(null) ? () => list : () => this.query(body));
@@ -3075,9 +3078,9 @@ class Headers extends Checker {
         const inner = m + 1;
         headers = () => this.query(inner);
         m = close + 1;
-      } else if (["id", "qid"].includes(this.t[m][0])) {
-        while (this.isOp(m + 1, ".") && ["id", "qid"].includes(this.t[m + 2]?.[0])) m += 2;
-        const name = unquoteId(this.t[m][1]);
+      } else if (["id", "qid"].includes(this.t[m].kind)) {
+        while (this.isOp(m + 1, ".") && ["id", "qid"].includes(this.t[m + 2]?.kind)) m += 2;
+        const name = unquoteId(this.t[m].text);
         names.push(name);
         const cte = this.ctes.get(name);
         headers = cte ?? (() => this.columnsOf?.(name) ?? null);
@@ -3086,8 +3089,8 @@ class Headers extends Checker {
         return null;
       }
       if (this.isWord(m, "AS")) m++;
-      if (m < b && ["id", "qid"].includes(this.t[m][0]) && !this.isWord(m, "ON", ...JOIN_WORDS, "NATURAL", "USING")) {
-        names.push(unquoteId(this.t[m][1]));
+      if (m < b && ["id", "qid"].includes(this.t[m].kind) && !this.isWord(m, "ON", ...JOIN_WORDS, "NATURAL", "USING")) {
+        names.push(unquoteId(this.t[m].text));
         m++;
       }
       out.push({ names, headers });
@@ -3116,7 +3119,7 @@ class Headers extends Checker {
   // full : l'autre relation d'une colonne fusionnée par FULL JOIN. aliases :
   // [[« ) » d'une table dérivée sans alias, alias interne qu'elle doit recevoir]].
   joinColumns([a, b]) {
-    const isName = (m) => m < b && ["id", "qid"].includes(this.t[m][0]) &&
+    const isName = (m) => m < b && ["id", "qid"].includes(this.t[m].kind) &&
       !this.isWord(m, "ON", "USING", "NATURAL", "LATERAL", "AS", ...JOIN_WORDS);
     let fused = false;
     const aliases = [];
@@ -3137,13 +3140,13 @@ class Headers extends Checker {
         names = this.query(m + 1);
       } else if (isName(m)) {
         while (this.isOp(m + 1, ".") && isName(m + 2)) m += 2;
-        const name = unquoteId(this.t[m][1]);
+        const name = unquoteId(this.t[m].text);
         const cte = this.ctes.get(name);
         names = cte ? cte() : this.columnsOf?.(name) ?? null;
-        qualifier = this.t[m][1];
+        qualifier = this.t[m].text;
         next = m + 1;
       } else return null;
-      if (isName(next)) qualifier = this.t[next++][1];
+      if (isName(next)) qualifier = this.t[next++].text;
       else if (qualifier === null) aliases.push([next - 1, qualifier = `"ora_d${m}"`]);
       if (!names || new Set(names).size !== names.length || names.some((n) => n.includes('"'))) return null;
       const cols = names.map((name) => ({
@@ -3163,7 +3166,7 @@ class Headers extends Checker {
         while (m < b && this.isWord(m, "NATURAL", ...JOIN_WORDS)) m++;
         if (m === from || !this.isWord(m - 1, "JOIN")) return null;
         // Mots de cette jointure, pas ceux d'une jointure entre parenthèses de son opérande.
-        const words = this.t.slice(from, m).map(([, text]) => text.toUpperCase());
+        const words = this.t.slice(from, m).map(({ upper }) => upper);
         const has = (w) => words.includes(w);
         const right = operand(m);
         if (!right) return null;
@@ -3177,7 +3180,7 @@ class Headers extends Checker {
           const close = this.isOp(m + 1, "(") ? this.matchParen(m + 1, b) : null;
           if (close === null) return null;
           fused = true;
-          common = this.splitTop(m + 2, close).map(([x, y]) => (y === x + 1 ? unquoteId(this.t[x][1]) : null));
+          common = this.splitTop(m + 2, close).map(([x, y]) => (y === x + 1 ? unquoteId(this.t[x].text) : null));
           m = close + 1;
         } else if (this.isWord(m, "ON")) {
           let depth = 0;
@@ -3222,24 +3225,24 @@ class Headers extends Checker {
       const hierarchical = "CONNECT" in sel.clauses && this.isWord(sel.clauses.CONNECT + 1, "BY");
       const stars = list.items.filter(([s, e]) => e - s === 1 && this.isOp(s, "*"));
       const qualified = !hierarchical ? [] : list.items.filter(([s, e]) => e - s === 3 && this.isOp(e - 1, "*") &&
-        this.isOp(e - 2, ".") && ["id", "qid"].includes(this.t[s][0]));
+        this.isOp(e - 2, ".") && ["id", "qid"].includes(this.t[s].kind));
       if (!stars.length && !qualified.length) continue;
       const found = this.joinColumns(list.from);
       if (!found || (!found.fused && !hierarchical)) continue;
       for (const [s, e] of qualified) {
-        const name = unquoteId(this.t[s][1]);
+        const name = unquoteId(this.t[s].text);
         const cols = found.cols.filter((c) => !c.merged && c.source.toUpperCase() === name.toUpperCase());
-        if (cols.length) edits.push([this.t[s][2], this.t[e - 1][3], cols.map((c) => c.expr).join(", ")]);
+        if (cols.length) edits.push([this.t[s].start, this.t[e - 1].end, cols.map((c) => c.expr).join(", ")]);
       }
       if (!stars.length) {
-        for (const [close, alias] of found.aliases) edits.push([this.t[close][3], this.t[close][3], ` ${alias}`]);
+        for (const [close, alias] of found.aliases) edits.push([this.t[close].end, this.t[close].end, ` ${alias}`]);
         continue;
       }
       const single = (c) => found.cols.filter((x) => x.name.toUpperCase() === c.name.toUpperCase()).length === 1;
       // Fusionnée et seule de son nom : SQLite la lit sans qualificatif, comme Oracle.
       const text = found.cols.map((c) => (c.merged ? `${single(c) ? `"${c.name}"` : c.expr} AS "${c.name}"` : c.expr)).join(", ");
-      for (const [s] of stars) edits.push([this.t[s][2], this.t[s][3], text]);
-      for (const [close, alias] of found.aliases) edits.push([this.t[close][3], this.t[close][3], ` ${alias}`]);
+      for (const [s] of stars) edits.push([this.t[s].start, this.t[s].end, text]);
+      for (const [close, alias] of found.aliases) edits.push([this.t[close].end, this.t[close].end, ` ${alias}`]);
     }
     let out = "", at = 0;
     for (const [from, to, text] of edits.sort((x, y) => x[0] - y[0])) {
@@ -3265,7 +3268,7 @@ class Headers extends Checker {
       if (!sources) return null;
       let picked = sources;
       if (item[1] - item[0] > 1) {
-        const qual = unquoteId(this.t[item[1] - 3][1]);
+        const qual = unquoteId(this.t[item[1] - 3].text);
         picked = sources.filter((src) => src.names.includes(qual));
         if (picked.length !== 1) return null;
       }
@@ -3283,22 +3286,21 @@ class Headers extends Checker {
     // Alias : « AS x », ou identifiant final juste après la fin d'une expression (« ) »,
     // nombre, chaîne, identifiant, END), jamais après un opérateur ou un mot comme IS,
     // AND, COLLATE, PRIOR (a IS NULL, a BETWEEN 1 AND b, PRIOR nom : expressions).
-    if (e - s >= 3 && this.isWord(e - 2, "AS") && ["id", "qid"].includes(t[e - 1][0])) return unquoteId(t[e - 1][1]);
+    if (e - s >= 3 && this.isWord(e - 2, "AS") && ["id", "qid"].includes(t[e - 1].kind)) return unquoteId(t[e - 1].text);
     const last = t[e - 1], prev = e - s >= 2 ? t[e - 2] : null;
-    const word = (x) => x[1].toUpperCase();
-    if (prev && (last[0] === "qid" || (last[0] === "id" && (!KEYWORDS.has(word(last)) || ALIAS_WORDS.has(word(last))) &&
-        !["NULL", "TRUE", "FALSE"].includes(word(last)))) &&
-        ((prev[0] === "op" && prev[1] === ")") || ["num", "str", "qid"].includes(prev[0]) ||
-         (prev[0] === "id" && (word(prev) === "END" || (!KEYWORDS.has(word(prev)) && !PREFIX_WORDS.includes(word(prev))))))) {
-      return unquoteId(last[1]);
+    if (prev && (last.kind === "qid" || (last.kind === "id" && (!KEYWORDS.has(last.upper) || ALIAS_WORDS.has(last.upper)) &&
+        !["NULL", "TRUE", "FALSE"].includes(last.upper))) &&
+        ((prev.kind === "op" && prev.text === ")") || ["num", "str", "qid"].includes(prev.kind) ||
+         (prev.kind === "id" && (prev.upper === "END" || (!KEYWORDS.has(prev.upper) && !PREFIX_WORDS.includes(prev.upper)))))) {
+      return unquoteId(last.text);
     }
     // Colonne seule, éventuellement qualifiée : a, t.a, "T"."a".
     let plain = (e - s) % 2 === 1;
     for (let m = s; m < e; m++) {
-      if ((m - s) % 2 === 0 ? !["id", "qid"].includes(t[m][0]) : !this.isOp(m, ".")) plain = false;
+      if ((m - s) % 2 === 0 ? !["id", "qid"].includes(t[m].kind) : !this.isOp(m, ".")) plain = false;
     }
-    if (plain) return unquoteId(t[e - 1][1]);
-    return this.src.slice(t[s][2], t[e - 1][3]).replace(/\s+/g, "").toUpperCase();
+    if (plain) return unquoteId(t[e - 1].text);
+    return this.src.slice(t[s].start, t[e - 1].end).replace(/\s+/g, "").toUpperCase();
   }
 
   headers(names) {
@@ -3392,7 +3394,7 @@ export function sqliteColumns(db, { quoted = true } = {}) {
       while (k < r.t.length && !r.isWord(k, "AS") && !r.isOp(k, "(")) k++;
       if (r.isOp(k, "(")) {
         const close = r.matchParen(k, r.t.length);
-        const list = close === null ? [] : r.splitTop(k + 1, close).map(([x, y]) => (y === x + 1 ? unquoteId(r.t[x][1]) : null));
+        const list = close === null ? [] : r.splitTop(k + 1, close).map(([x, y]) => (y === x + 1 ? unquoteId(r.t[x].text) : null));
         return list.length === names.length && !list.includes(null) ? list : upper;
       }
       const heads = r.isWord(k, "AS") ? r.query(k + 1) : null;
@@ -3400,11 +3402,11 @@ export function sqliteColumns(db, { quoted = true } = {}) {
     }
     // Colonnes déclarées entre guillemets : premier jeton de chaque élément de la liste
     // (pas une contrainte, ni un nom cité dans CHECK ou REFERENCES).
-    const open = r.t.findIndex(([kind, t]) => kind === "op" && t === "(");
+    const open = r.t.findIndex((_, k) => r.isOp(k, "("));
     const close = open < 0 ? null : r.matchParen(open, r.t.length);
     const kept = new Set(close === null ? [] : r.splitTop(open + 1, close)
-      .filter(([x, y]) => y > x && r.t[x][0] === "qid")
-      .map(([x]) => unquoteId(r.t[x][1])));
+      .filter(([x, y]) => y > x && r.t[x].kind === "qid")
+      .map(([x]) => unquoteId(r.t[x].text)));
     return names.map((n, i) => (kept.has(n) ? n : upper[i]));
   };
   return (name) => columnsOf(name);

@@ -195,7 +195,7 @@ export function splitScript(text) {
 const quote = (name) => `[${name}]`;
 const unquote = (text) => text.replace(/^"+|"+$/g, "");
 // Nom d'un identifiant tel qu'Oracle le range : entre guillemets tel quel, sinon en majuscules.
-const oracleName = ([kind, text]) => (kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase());
+const oracleName = ({ kind, text, upper }) => (kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : upper);
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const remove = (list, item) => list.splice(list.indexOf(item), 1);
 
@@ -211,7 +211,7 @@ const EXPRESSION_WORDS = new Set(["AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE"
 // englobantes retirées, opérandes d'un + ou d'un * de premier niveau triés) et lâche (jetons
 // triés, sans parenthèses) pour repérer deux écritures qu'on ne sait pas comparer.
 function expressionKeys(p, from = 0, to = p.t.length) {
-  const word = ([kind, text]) => (kind === "id" ? text.toUpperCase() : text);
+  const word = ({ kind, text, upper }) => (kind === "id" ? upper : text);
   let [a, b] = [from, to];
   while (b - a >= 2 && p.isOp(a, "(") && p.matchParen(a, b) === b - 1) { a++; b--; }
   const parts = [];
@@ -220,7 +220,7 @@ function expressionKeys(p, from = 0, to = p.t.length) {
   for (let k = a; k < b; k++) {
     if (p.isOp(k, "(")) { k = p.matchParen(k, b) ?? b; continue; }
     if (k > start && ["+", "*", "-", "/", "||"].some((op) => p.isOp(k, op))) {
-      ops.add(p.t[k][1]);
+      ops.add(p.t[k].text);
       parts.push([start, k]);
       start = k + 1;
     }
@@ -277,14 +277,14 @@ export class Parser extends Rewriter {
   finish() {
     if (!this.done()) {
       fail("ORA-03048: SQL reserved word or symbol is not syntactically valid" +
-        ` - « ${this.t[this.k][1]} » inattendu`);
+        ` - « ${this.t[this.k].text} » inattendu`);
     }
   }
 
   name(error = "ORA-00904: invalid identifier") {
-    if (this.done() || !["id", "qid"].includes(this.t[this.k][0])) fail(error);
-    const kind = this.t[this.k][0];
-    let text = this.t[this.k][1];
+    if (this.done() || !["id", "qid"].includes(this.t[this.k].kind)) fail(error);
+    const kind = this.t[this.k].kind;
+    let text = this.t[this.k].text;
     if (kind === "id" && RESERVED.has(text.toUpperCase())) {
       if (error.includes("ORA-00903")) fail(error);
       const hint = text.toUpperCase() === "COLUMN" ? " - sous Oracle, ADD et MODIFY s'écrivent sans COLUMN" : "";
@@ -317,7 +317,7 @@ export class Parser extends Rewriter {
       this.k++;
       this.name("ORA-00903: invalid table name");
       if (ifExists) return null;
-      fail(schemaPrefixError(this.t[at][1], this.t[at + 2][1], created));
+      fail(schemaPrefixError(this.t[at].text, this.t[at + 2].text, created));
     }
     return name;
   }
@@ -333,13 +333,13 @@ export class Parser extends Rewriter {
   }
 
   text(a, b) {
-    return a < b ? this.src.slice(this.t[a][2], this.t[b - 1][3]) : "";
+    return a < b ? this.src.slice(this.t[a].start, this.t[b - 1].end) : "";
   }
 
   names() {
     const [a, b] = this.parenthesized();
     return this.splitTop(a, b).map(([x, y]) => {
-      if (y - x !== 1 || !["id", "qid"].includes(this.t[x][0])) fail("ORA-00904: invalid identifier");
+      if (y - x !== 1 || !["id", "qid"].includes(this.t[x].kind)) fail("ORA-00904: invalid identifier");
       return oracleName(this.t[x]);
     });
   }
@@ -364,8 +364,8 @@ const UNSIMULATED_TYPES = words(`RAW LONG BLOB NCLOB BFILE BOOLEAN BOOL JSON XML
 //   un MODIFY : modify) ; INT(n) : ORA-03061 ; FLOAT(p, s) : ORA-00907 ;
 // - TIMESTAMP WITH [LOCAL] TIME ZONE, INTERVAL, LONG, RAW, BLOB… : non simulés.
 function parseType(p, modify = false) {
-  if (p.done() || p.t[p.k][0] !== "id") fail(UNTYPED_COLUMN);
-  const written = p.t[p.k][1].toUpperCase();
+  if (p.done() || p.t[p.k].kind !== "id") fail(UNTYPED_COLUMN);
+  const written = p.t[p.k].upper;
   let name = written;
   p.k++;
   if (name === "DOUBLE") {
@@ -401,8 +401,8 @@ function parseType(p, modify = false) {
       let m = x;
       const sign = p.isOp(m, "-") ? -1 : 1;
       if (sign < 0) m++;
-      if (m < y && p.t[m][1] === "*" && sign > 0) args.push(null);
-      else if (m < y && /^[0-9]+$/.test(p.t[m][1])) args.push(sign * Number(p.t[m][1]));
+      if (m < y && p.t[m].text === "*" && sign > 0) args.push(null);
+      else if (m < y && /^[0-9]+$/.test(p.t[m].text)) args.push(sign * Number(p.t[m].text));
       else fail("ORA-02017: integer value required");
       // VARCHAR2(10 CHAR | BYTE) : taille en caractères ou en octets.
       if (m + 1 < y && !(TEXT_TYPES.includes(name) && m + 2 === y && p.isWord(m + 1, "CHAR", "BYTE"))) {
@@ -458,8 +458,8 @@ function defaultEnd(p) {
   let inCase = 0;
   let operand = false;
   for (let m = p.k; m < p.end; m++) {
-    const [kind, text] = p.t[m];
-    const word = kind === "id" ? text.toUpperCase() : null;
+    const { kind, text, upper } = p.t[m];
+    const word = kind === "id" ? upper : null;
     if (depth === 0) {
       if (DEFAULT_STOPS.includes(word) || (word === "NOT" && p.isWord(m + 1, "NULL") && !inCase) ||
           (word === "NULL" && m > p.k && !inCase)) return m;
@@ -470,7 +470,7 @@ function defaultEnd(p) {
     if (word === "CASE") inCase++;
     else if (word === "END" && inCase) inCase--;
     // DATE '…', TIMESTAMP '…', INTERVAL '…' : le mot et la chaîne ne font qu'un littéral.
-    const typed = ["DATE", "TIMESTAMP", "INTERVAL"].includes(word) && m + 1 < p.end && p.t[m + 1][0] === "str";
+    const typed = ["DATE", "TIMESTAMP", "INTERVAL"].includes(word) && m + 1 < p.end && p.t[m + 1].kind === "str";
     operand = kind !== "op" ? !CASE_WORDS.includes(word) && !typed : text === ")";
   }
   return p.end;
@@ -480,17 +480,17 @@ function defaultEnd(p) {
 // Éléments de colonne valides sous Oracle mais non simulés (état de contrainte, index…).
 const COLUMN_OPTIONS = words("DISABLE ENABLE VALIDATE NOVALIDATE RELY NORELY USING VISIBLE INVISIBLE ENCRYPT DECRYPT");
 function unexpectedInColumn(p) {
-  if (!p.done() && p.t[p.k][0] === "id" && COLUMN_OPTIONS.has(p.t[p.k][1].toUpperCase())) {
-    fail(`${NOT_SIMULATED}${p.t[p.k][1].toUpperCase()} dans la définition d'une colonne`);
+  if (!p.done() && p.t[p.k].kind === "id" && COLUMN_OPTIONS.has(p.t[p.k].upper)) {
+    fail(`${NOT_SIMULATED}${p.t[p.k].upper} dans la définition d'une colonne`);
   }
   if (p.peek("NOT") && !p.peek("NOT", "NULL") && !p.peek("NOT", "DEFERRABLE")) fail("ORA-02000: missing NULL keyword");
   if (p.peek("PRIMARY") || p.peek("UNIQUE") || p.peek("CHECK") || p.peek("REFERENCES") || p.peek("NOT")) return;
-  const [kind, text] = p.t[p.k];
-  if (kind === "id" && !KEYWORDS.has(text.toUpperCase()) && !RESERVED.has(text.toUpperCase()) &&
-      text.toUpperCase() !== "IDENTITY") {
+  const { kind, upper } = p.t[p.k];
+  if (kind === "id" && !KEYWORDS.has(upper) && !RESERVED.has(upper) &&
+      upper !== "IDENTITY") {
     fail("ORA-03062: missing comma or right parenthesis");
   }
-  fail(`ORA-03099: unexpected item ${text.toUpperCase()} in a column definition`);
+  fail(`ORA-03099: unexpected item ${upper} in a column definition`);
 }
 
 // Clauses physiques après la liste de colonnes d'un CREATE TABLE (stockage, journalisation,
@@ -503,15 +503,15 @@ const TABLE_OPTIONS = words(`ORGANIZATION ENABLE DISABLE READ RESULT_CACHE ROWDE
 const FLAGS = words("LOGGING NOLOGGING NOCOMPRESS CACHE NOCACHE NOPARALLEL MONITORING NOMONITORING");
 function tableClauses(p, beforeAs = false) {
   const integer = (low, high, error) => {
-    if (p.done() || !/^[0-9]+$/.test(p.t[p.k][1]) || Number(p.t[p.k][1]) < low || Number(p.t[p.k][1]) > high) {
+    if (p.done() || !/^[0-9]+$/.test(p.t[p.k].text) || Number(p.t[p.k].text) < low || Number(p.t[p.k].text) > high) {
       fail(error);
     }
     p.k++;
   };
   while (!p.done() && !(beforeAs && p.peek("AS"))) {
     if (p.accept("TABLESPACE")) {
-      if (p.done() || !["id", "qid"].includes(p.t[p.k][0])) fail("ORA-02216: tablespace name expected");
-      const name = unquote(p.t[p.k][1]).toUpperCase();
+      if (p.done() || !["id", "qid"].includes(p.t[p.k].kind)) fail("ORA-02216: tablespace name expected");
+      const name = unquote(p.t[p.k].text).toUpperCase();
       if (!TABLESPACES.includes(name)) fail(`ORA-00959: tablespace '${name}' does not exist`);
       p.k++;
     } else if (p.accept("PCTFREE")) {
@@ -527,14 +527,14 @@ function tableClauses(p, beforeAs = false) {
     } else if (p.accept("COMPRESS")) {
       p.accept("BASIC");
       if (p.peek("FOR")) fail(`${NOT_SIMULATED}COMPRESS FOR …`);
-    } else if (!p.done() && p.t[p.k][0] === "id" && TABLE_OPTIONS.has(p.t[p.k][1].toUpperCase())) {
-      fail(`${NOT_SIMULATED}option de table ${p.t[p.k][1].toUpperCase()}`);
+    } else if (!p.done() && p.t[p.k].kind === "id" && TABLE_OPTIONS.has(p.t[p.k].upper)) {
+      fail(`${NOT_SIMULATED}option de table ${p.t[p.k].upper}`);
     } else if (p.accept("DEFAULT", "COLLATION")) {
       fail("ORA-43929: Collation cannot be specified if parameter MAX_STRING_SIZE=STANDARD");
     } else if (p.accept("PARALLEL")) {
       if (p.atOp("(")) fail(`${NOT_SIMULATED}PARALLEL (…)`);
-      if (!p.done() && /^[0-9]+$/.test(p.t[p.k][1])) p.k++;
-    } else if (!p.done() && p.t[p.k][0] === "id" && FLAGS.has(p.t[p.k][1].toUpperCase())) {
+      if (!p.done() && /^[0-9]+$/.test(p.t[p.k].text)) p.k++;
+    } else if (!p.done() && p.t[p.k].kind === "id" && FLAGS.has(p.t[p.k].upper)) {
       p.k++;
     } else {
       fail("ORA-00922: missing or invalid option");
@@ -549,13 +549,13 @@ const CONDITION_WORDS = words(`DATE TIMESTAMP INTERVAL TRUE FALSE LEADING TRAILI
   DBTIMEZONE SESSIONTIMEZONE`);
 function otherNames(cond, own) {
   const t = new Rewriter(cond).t;
-  return t.some(([kind, text], m) => {
+  return t.some(({ kind, text, upper }, m) => {
     if (kind !== "id" && kind !== "qid") return false;
-    if (m + 1 < t.length && (t[m + 1][1] === "(" || t[m + 1][1] === ".")) return false;   // fonction, table.
-    if (m + 1 < t.length && kind === "id" && t[m + 1][0] === "str") return false;          // N'x', q'[x]'
-    if (m > 0 && t[m - 1][1] === ".") return false;
-    if (m > 0 && t[m - 1][0] === "id" && t[m - 1][1].toUpperCase() === "AS") return false;  // CAST(a AS type)
-    const key = kind === "qid" ? text.slice(1, -1) : text.toUpperCase();
+    if (m + 1 < t.length && (t[m + 1].text === "(" || t[m + 1].text === ".")) return false;   // fonction, table.
+    if (m + 1 < t.length && kind === "id" && t[m + 1].kind === "str") return false;          // N'x', q'[x]'
+    if (m > 0 && t[m - 1].text === ".") return false;
+    if (m > 0 && t[m - 1].kind === "id" && t[m - 1].upper === "AS") return false;  // CAST(a AS type)
+    const key = kind === "qid" ? text.slice(1, -1) : upper;
     if (kind === "id" && (KEYWORDS.has(key) || RESERVED.has(key) || CONDITION_WORDS.has(key))) return false;
     // La session range les colonnes en majuscules, même entre guillemets (voir #518 n° 11).
     return key.toUpperCase() !== own;
@@ -604,8 +604,8 @@ function column(table, name) {
 
 export function conditionColumns(table, cond) {
   const used = new Rewriter(cond).t
-    .filter(([kind]) => kind === "id" || kind === "qid")
-    .map(([, text]) => unquote(text).toUpperCase());
+    .filter(({ kind }) => kind === "id" || kind === "qid")
+    .map(({ text }) => unquote(text).toUpperCase());
   return table.cols.map((c) => c.key).filter((key) => used.includes(key));
 }
 
@@ -778,7 +778,7 @@ export class Session {
     } else if (p.accept("ALTER")) {
       if (p.accept("TABLE")) return this.ddl(() => this.alterTable(p), p);
       if (p.accept("SESSION")) return null;
-      if (p.done() || !ORACLE_ALTER.has(p.t[p.k][1].toUpperCase())) fail("ORA-00940: invalid ALTER command");
+      if (p.done() || !ORACLE_ALTER.has(p.t[p.k].upper)) fail("ORA-00940: invalid ALTER command");
     } else if (p.accept("DROP")) {
       if (p.accept("TABLE")) return this.ddl(() => this.dropTable(p));
       if (p.accept("VIEW")) return this.ddl(() => this.dropView(p));
@@ -791,9 +791,9 @@ export class Session {
       fail(`${NOT_SIMULATED}MERGE (hors programme) : écrivez un UPDATE des lignes présentes, puis un ` +
         "INSERT … SELECT … WHERE NOT EXISTS (…) des autres");
     } else {
-      fail(`SP2-0734: unknown command beginning « ${p.t[0][1]} »`);
+      fail(`SP2-0734: unknown command beginning « ${p.t[0].text} »`);
     }
-    return fail(NOT_SIMULATED + p.t.slice(0, 3).map(([, text]) => text).join(" ").toUpperCase());
+    return fail(NOT_SIMULATED + p.t.slice(0, 3).map(({ text }) => text).join(" ").toUpperCase());
   }
 
   // ── Transactions ───────────────────────────────────────────────────────────
@@ -844,7 +844,7 @@ export class Session {
       fail("ORA-06550: PLS-00103 - un bloc se termine par « END; »");
     }
     const bodyEnd = p.end - 2;
-    const body = p.t.slice(p.k, bodyEnd).map(([, text]) => text.toUpperCase()).join(" ");
+    const body = p.t.slice(p.k, bodyEnd).map(({ upper }) => upper).join(" ");
     // Boucle de nettoyage des scripts du cours : suppression de toutes les vues.
     if (new RegExp("^FOR (\\S+) IN \\( SELECT VIEW_NAME FROM USER_VIEWS \\) LOOP EXECUTE IMMEDIATE" +
         " 'DROP VIEW \"' \\|\\| \\1 \\. VIEW_NAME \\|\\| '\"' ; END LOOP ;$").test(body)) {
@@ -871,7 +871,7 @@ export class Session {
         fail("ORA-06550: PLS-00103 - pas de LDD ni de commande SQL*Plus dans un bloc");
       }
       if (!p.isWord(a, "INSERT", "UPDATE", "DELETE", "COMMIT", "ROLLBACK", "SAVEPOINT", "NULL")) {
-        fail(`${NOT_SIMULATED}${p.t[a][1].toUpperCase()} dans un bloc PL/SQL` +
+        fail(`${NOT_SIMULATED}${p.t[a].upper} dans un bloc PL/SQL` +
           " (seuls LMD et contrôle de transaction le sont)");
       }
     }
@@ -967,13 +967,13 @@ export class Session {
     let verb = null, target = null, p = null;
     const prepare = () => {
       p = new Parser(form.sql);
-      verb = p.t[0][1].toUpperCase();
+      verb = p.t[0].upper;
       let sql = form.sql;
       p.k = 1;
       if (verb === "INSERT") {
         if (!p.accept("INTO")) fail("ORA-00925: missing INTO keyword");
       } else if (verb === "DELETE") {
-        if (!p.accept("FROM")) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;   // FROM est facultatif sous Oracle
+        if (!p.accept("FROM")) sql = `DELETE FROM ${sql.slice(p.t[0].end)}`;   // FROM est facultatif sous Oracle
       }
       const named = p.k;
       if (p.atOp("(")) {
@@ -981,11 +981,11 @@ export class Session {
           "table elle-même (DELETE FROM t WHERE …), ou créez une vue (CREATE VIEW) et modifiez-la.");
       }
       target = p.objectName();
-      if ((verb === "UPDATE" || verb === "DELETE") && !p.done() && p.t[p.k][0] === "id" &&
-          !["SET", "WHERE", "AS", "RETURNING"].includes(p.t[p.k][1].toUpperCase())) {
+      if ((verb === "UPDATE" || verb === "DELETE") && !p.done() && p.t[p.k].kind === "id" &&
+          !["SET", "WHERE", "AS", "RETURNING"].includes(p.t[p.k].upper)) {
         // « UPDATE table alias » : SQLite exige AS.
-        sql = `${p.src.slice(0, p.t[named][3])} AS ${p.src.slice(p.t[p.k][2])}`;
-        if (verb === "DELETE" && named === 1) sql = `DELETE FROM ${sql.slice(p.t[0][3])}`;
+        sql = `${p.src.slice(0, p.t[named].end)} AS ${p.src.slice(p.t[p.k].start)}`;
+        if (verb === "DELETE" && named === 1) sql = `DELETE FROM ${sql.slice(p.t[0].end)}`;
       }
       if (this.isDictionary(target)) {
         fail("ORA-01031: insufficient privileges - le dictionnaire ne se modifie pas");
@@ -1069,15 +1069,15 @@ export class Session {
     const p = new Parser(sql);
     if (!p.isWord(0, "UPDATE")) return null;
     const k = p.isOp(2, ".") ? 3 : 1;
-    if (!p.t[k] || !["id", "qid"].includes(p.t[k][0])) return null;
-    const name = unquote(p.t[k][1]);
+    if (!p.t[k] || !["id", "qid"].includes(p.t[k].kind)) return null;
+    const name = unquote(p.t[k].text);
     const direct = find(this.tables, name);
     const view = direct ? null : find(this.views, name);
     const table = direct ?? (view?.baseTable ? find(this.tables, view.baseTable) : null);
     if (!table) return null;
     const views = this.viewsReading(table);
     const reading = new Set([table.key, ...views.map((v) => v.key)]);
-    const reads = p.t.some(([kind, text], m) => m !== k && ["id", "qid"].includes(kind) && !p.isOp(m + 1, ".") &&
+    const reads = p.t.some(({ kind, text }, m) => m !== k && ["id", "qid"].includes(kind) && !p.isOp(m + 1, ".") &&
       !(m > 0 && p.isOp(m - 1, ".")) && reading.has(unquote(text).toUpperCase()));
     return reads ? { table, views } : null;
   }
@@ -1086,8 +1086,8 @@ export class Session {
   viewsReading(table) {
     const names = (text) => {
       const q = new Parser(text);
-      return new Set(q.t.filter(([kind], m) => ["id", "qid"].includes(kind) && !q.isOp(m + 1, ".") && !(m > 0 && q.isOp(m - 1, ".")))
-        .map(([, x]) => unquote(x).toUpperCase()));
+      return new Set(q.t.filter(({ kind }, m) => ["id", "qid"].includes(kind) && !q.isOp(m + 1, ".") && !(m > 0 && q.isOp(m - 1, ".")))
+        .map(({ text: x }) => unquote(x).toUpperCase()));
     };
     const reading = new Set([table.key]);
     for (let grown = true; grown;) {
@@ -1136,11 +1136,11 @@ export class Session {
   retarget(sql, name) {
     const p = new Parser(sql);
     const k = p.isOp(2, ".") ? 3 : 1;
-    const text = p.t[k][1];
-    const alias = p.isWord(k + 1, "AS") || (p.t[k + 1] && ["id", "qid"].includes(p.t[k + 1][0]) && !p.isWord(k + 1, "SET"));
+    const text = p.t[k].text;
+    const alias = p.isWord(k + 1, "AS") || (p.t[k + 1] && ["id", "qid"].includes(p.t[k + 1].kind) && !p.isWord(k + 1, "SET"));
     const replaced = name(text);
     const named = alias || replaced.endsWith(`.${text}`) ? replaced : `${replaced} AS ${text}`;
-    return sql.slice(0, p.t[1][2]) + named + sql.slice(p.t[k][3]);
+    return sql.slice(0, p.t[1].start) + named + sql.slice(p.t[k].end);
   }
 
   // UPDATE d'une table refusé par SQLite pour un doublon passager : l'instruction est rejouée sur
@@ -1212,18 +1212,18 @@ export class Session {
     const p = new Parser(sql);
     const as = p.t.findIndex((_, m) => p.isWord(m, "AS"));
     const k = as - 1;
-    const same = (m, name) => ["id", "qid"].includes(p.t[m][0]) && unquote(p.t[m][1]).toUpperCase() === name.toUpperCase();
+    const same = (m, name) => ["id", "qid"].includes(p.t[m].kind) && unquote(p.t[m].text).toUpperCase() === name.toUpperCase();
     if (k < 1 || k > 4 || !same(k, view) || !p.t[as + 1]) return null;
-    const alias = unquote(p.t[as + 1][1]);
-    const edits = [[p.t[as][2], p.t[as + 1][3], ""]];
+    const alias = unquote(p.t[as + 1].text);
+    const edits = [[p.t[as].start, p.t[as + 1].end, ""]];
     for (let m = as + 2; m < p.t.length; m++) {
       if (same(m, view) && !p.isOp(m - 1, ".")) return null;
       if (!same(m, alias) || p.isOp(m - 1, ".")) continue;
       if (!p.isOp(m + 1, ".")) {
-        if (p.isWord(m - 1, "FROM", "JOIN", "AS") || ["id", "qid"].includes(p.t[m - 1][0])) return null;
+        if (p.isWord(m - 1, "FROM", "JOIN", "AS") || ["id", "qid"].includes(p.t[m - 1].kind)) return null;
         continue;
       }
-      edits.push([p.t[m][2], p.t[m][3], p.t[k][1]]);
+      edits.push([p.t[m].start, p.t[m].end, p.t[k].text]);
     }
     let out = sql;
     for (const [a, b, text] of edits.reverse()) out = out.slice(0, a) + text + out.slice(b);
@@ -1238,14 +1238,14 @@ export class Session {
     if (set < 0) return sql;
     const parts = p.splitTop(set + 1, this.clauseEnd(p, set + 1, p.t.length));
     const names = parts.filter(([a, b]) => b - a > 2 && !p.isOp(a, "("))
-      .map(([a]) => unquote(p.t[p.isOp(a + 1, ".") ? a + 2 : a][1]).toUpperCase());
+      .map(([a]) => unquote(p.t[p.isOp(a + 1, ".") ? a + 2 : a].text).toUpperCase());
     if (new Set(names).size < names.length) fail(DUPLICATE_SET);
     if (!table) return sql;
     let out = sql;
     for (const [a, b] of parts.reverse()) {
       if (b - a < 3 || !p.isWord(b - 1, "DEFAULT") || !p.isOp(b - 2, "=")) continue;
-      const value = find(table.cols, unquote(p.t[b - 3][1]))?.default ?? null;
-      out = `${out.slice(0, p.t[b - 1][2])}${value === null ? "NULL" : `(${value})`}${out.slice(p.t[b - 1][3])}`;
+      const value = find(table.cols, unquote(p.t[b - 3].text))?.default ?? null;
+      out = `${out.slice(0, p.t[b - 1].start)}${value === null ? "NULL" : `(${value})`}${out.slice(p.t[b - 1].end)}`;
     }
     return out;
   }
@@ -1266,14 +1266,14 @@ export class Session {
     if (!query && (!p.isWord(close + 1, "VALUES") || !p.isOp(close + 2, "("))) return null;
     const end = query ? p.t.length : p.matchParen(close + 2, p.t.length);
     if (end === null) return null;
-    const named = new Set(p.splitTop(k + 1, close).map(([a, b]) => unquote(p.t[b - 1][1]).toUpperCase()));
+    const named = new Set(p.splitTop(k + 1, close).map(([a, b]) => unquote(p.t[b - 1].text).toUpperCase()));
     // Colonnes de base relues dans le catalogue : la table a pu être recréée depuis la vue.
     const table = find(this.tables, view.baseTable);
     if (!table) return null;
     const added = view.cols.map((c, i) => [c, find(table.cols, view.base[i].key)])
       .filter(([c, b]) => !named.has(c.key) && b && b.default !== null);
     if (!added.length) return null;
-    const at = (m) => p.t[m][2];
+    const at = (m) => p.t[m].start;
     const columns = sql.slice(0, at(close)) + added.map(([c]) => `, ${quote(c.name)}`).join("");
     if (query) {
       return `${columns}) SELECT ora__s.*${added.map(([, b]) => `, (${b.default})`).join("")} FROM (${p.text(close + 1, end)}) ora__s`;
@@ -1288,10 +1288,10 @@ export class Session {
   viewDml(statement, sql, force = false) {
     const p = new Parser(sql);
     const t = p.t;
-    const verb = t[0][1].toUpperCase();
+    const verb = t[0].upper;
     let k = p.isWord(1, "INTO", "FROM") ? 2 : 1;
     if (p.isOp(k + 1, ".")) k += 2;
-    const view = t[k] && ["id", "qid"].includes(t[k][0]) ? find(this.views, unquote(t[k][1])) : null;
+    const view = t[k] && ["id", "qid"].includes(t[k].kind) ? find(this.views, unquote(t[k].text)) : null;
     if (!view) return undefined;
     try {
       this.sql(`SELECT * FROM ${quote(view.name)} LIMIT 0`);
@@ -1299,9 +1299,9 @@ export class Session {
       if (!(e instanceof SessionError) || e.interrupted) throw e;
       return undefined;                            // vue invalide : ORA-04063, par explain
     }
-    const word = (m) => m < t.length && t[m][0] === "id" && ["SET", "WHERE", "RETURNING", "VALUES", "SELECT", "WITH", "AS"].includes(t[m][1].toUpperCase());
-    let at = k + 1, alias = t[k][1];
-    if (at < t.length && ["id", "qid"].includes(t[at][0]) && !word(at)) alias = t[at++][1];
+    const word = (m) => m < t.length && t[m].kind === "id" && ["SET", "WHERE", "RETURNING", "VALUES", "SELECT", "WITH", "AS"].includes(t[m].upper);
+    let at = k + 1, alias = t[k].text;
+    if (at < t.length && ["id", "qid"].includes(t[at].kind) && !word(at)) alias = t[at++].text;
     const strict = () => {
       const schema = () => schemaOf(this.db);
       const error = checkOracle(statement, this.quoted, schema);
@@ -1359,11 +1359,11 @@ export class Session {
       const base = view.base.map((c) => (c.key ?? c).toUpperCase());
       if (verb !== "UPDATE" || view.readOnly || (!force && pk?.cols.every((k) => base.includes(k)))) return undefined;
     }
-    const internal = t.find(([kind, x]) => ["id", "qid"].includes(kind) && /^"?ora__/i.test(x));
-    if (internal) fail(this.explain(`no such column: ${internal[1]}`, statement, verb, view.name));
+    const internal = t.find(({ kind, text: x }) => ["id", "qid"].includes(kind) && /^"?ora__/i.test(x));
+    if (internal) fail(this.explain(`no such column: ${internal.text}`, statement, verb, view.name));
     const index = (m) => {
-      const i = view.cols.findIndex((c) => c.key === unquote(t[m][1]).toUpperCase());
-      if (i < 0) fail(this.explain(`no such column: ${t[m][1]}`, statement, verb, view.name));
+      const i = view.cols.findIndex((c) => c.key === unquote(t[m].text).toUpperCase());
+      if (i < 0) fail(this.explain(`no such column: ${t[m].text}`, statement, verb, view.name));
       return i;
     };
     const named = ([a, b]) => {                    // colonnes de « c », « v.c » ou « (c, d) »
@@ -1486,7 +1486,7 @@ export class Session {
     // Lignes de la vue avec le rowid de leurs tables.
     const rows = `WITH ora__j (${view.cols.map((c) => ident(c.name)).join(", ")}, ${join.tables.map((_, i) => `ora__r${i}`).join(", ")}) AS (${join.rows}) `;
     // Constante : écrite telle quelle dans l'UPDATE de la table (conversions implicites d'Oracle).
-    const constant = (e) => new Parser(e).t.every(([kind, x]) => !["id", "qid"].includes(kind) || x.toUpperCase() === "NULL");
+    const constant = (e) => new Parser(e).t.every(({ kind, upper }) => !["id", "qid"].includes(kind) || upper === "NULL");
     const computed = sets.filter(([, e]) => !constant(e));
     this.atomic(() => {
       const picked = [`ora__r${rank} AS ora__r`, ...computed.map(([, e], i) => `(${e}) AS ora__v${i}`)].join(", ");
@@ -1561,8 +1561,8 @@ export class Session {
       const names = new Set();
       for (let j = m + 1, depth = 0; j < p.t.length && depth >= 0; j++) {
         depth += (p.isOp(j, "(") ? 1 : 0) - (p.isOp(j, ")") ? 1 : 0);
-        if (["id", "qid"].includes(p.t[j][0]) && !p.isOp(j + 1, ".") && !p.isOp(j - 1, ".")) {
-          names.add(unquote(p.t[j][1]).toUpperCase());
+        if (["id", "qid"].includes(p.t[j].kind) && !p.isOp(j + 1, ".") && !p.isOp(j - 1, ".")) {
+          names.add(unquote(p.t[j].text).toUpperCase());
         }
       }
       return names;
@@ -1574,11 +1574,11 @@ export class Session {
         continue;
       }
       if (p.isOp(m, ")")) { inner.pop(); continue; }
-      if (!["id", "qid"].includes(p.t[m][0])) continue;
-      const name = unquote(p.t[m][1]).toUpperCase();
+      if (!["id", "qid"].includes(p.t[m].kind)) continue;
+      const name = unquote(p.t[m].text).toUpperCase();
       if (!names.includes(name) || p.isOp(m + 1, ".") || p.isOp(m + 1, "(")) continue;
       if (m >= 2 && p.isOp(m - 1, ".")) {
-        const label = unquote(p.t[m - 2][1]).toUpperCase();
+        const label = unquote(p.t[m - 2].text).toUpperCase();
         if (labels.has(label) && !inner.some((o) => o.names.has(label))) found.add(name);
       } else if (!inner.some((o) => o.query)) found.add(name);
     }
@@ -1729,10 +1729,10 @@ export class Session {
       if (depth > 0) continue;
       const reserved = p.isWord(m, "GROUP", "HAVING", "ORDER", "UNION", "INTERSECT", "MINUS", "EXCEPT", "CONNECT", "START");
       // LIMIT et OFFSET peuvent nommer une colonne : une clause suit un opérande.
-      const [kind, before] = p.t[m - 1];
+      const { kind, text: before, upper } = p.t[m - 1];
       if (!reserved && !(p.isWord(m, "FETCH", "LIMIT", "OFFSET") && (["num", "str", "qid"].includes(kind) ||
-          before === ")" || (kind === "id" && !KEYWORDS.has(before.toUpperCase()))))) continue;
-      fail(`${reserved ? "ORA-03048: SQL reserved word" : "ORA-03049: SQL keyword"} '${p.t[m][1].toUpperCase()}' is not syntactically ` +
+          before === ")" || (kind === "id" && !KEYWORDS.has(upper))))) continue;
+      fail(`${reserved ? "ORA-03048: SQL reserved word" : "ORA-03049: SQL keyword"} '${p.t[m].upper}' is not syntactically ` +
         `valid following '${p.before(m)}' - ${verb} s'arrête à son WHERE : pour choisir les lignes autrement, utilisez une sous-requête.`);
     }
   }
@@ -1880,7 +1880,7 @@ export class Session {
       if (verb === "UPDATE" && table) {
         const referenced = this.referencing(table).flatMap(([, c]) => c.refcols);
         const real = (key) => (base ? view.base[view.cols.findIndex((c) => c.key === key)]?.key : null) ?? key;
-        const list = p.t.slice(p.k).map(([kind, text]) => (kind === "qid" ? unquote(text) : text).toUpperCase()).map(real);
+        const list = p.t.slice(p.k).map(({ kind, text }) => (kind === "qid" ? unquote(text) : text).toUpperCase()).map(real);
         const where = list.indexOf("WHERE");
         const set = where >= 0 ? list.slice(0, where) : list;
         // Une clé virtuelle change avec les colonnes qu'elle lit.
@@ -1965,7 +1965,7 @@ export class Session {
     const r = new Rewriter(text);
     const q = readQuery(r);
     const name = (k) => {
-      const [kind, tok] = r.t[k];
+      const { kind, text: tok } = r.t[k];
       return (kind === "qid" ? tok.slice(1, -1).replace(/""/g, '"') : tok).toUpperCase();
     };
     const heads = new Set(q.statements.map((s) => s.start));
@@ -1974,7 +1974,7 @@ export class Session {
     const masked = new Set(q.ctes.map((c) => `${statementAt(c.name)}\x1f${name(c.name)}`));
     const found = new Set();
     for (let k = 1; k < r.t.length; k++) {
-      const kind = r.t[k][0];
+      const kind = r.t[k].kind;
       if ((kind === "id" || kind === "qid") && !r.isOp(k + 1, ".") &&
         ((q.clauseAt(k) === "from" && (r.isWord(k - 1, "FROM", "JOIN") || r.isOp(k - 1, ","))) ||
          r.isWord(k - 1, "INTO", "UPDATE") || (r.isWord(k - 1, "DELETE") && heads.has(k - 1) && !r.isWord(k, "FROM"))) &&
@@ -2104,7 +2104,7 @@ export class Session {
       // Un nom supprimé (DROP TABLE, DROP VIEW, DROP COLUMN, RENAME) n'est plus connu.
       const names = new Set([...this.tables, ...this.views].flatMap((o) => [o.name, ...o.cols.map((c) => c.name)]));
       for (const text of this.quoted) if (!names.has(text.slice(1, -1))) this.quoted.delete(text);
-      for (const [kind, text] of created?.t ?? []) {
+      for (const { kind, text } of created?.t ?? []) {
         const inner = text.slice(1, -1);
         if (kind === "qid" && text.startsWith('"') && inner !== inner.toUpperCase() && names.has(inner)) this.quoted.add(text);
       }
@@ -2244,9 +2244,9 @@ export class Session {
       if (a === b) fail("ORA-00936: missing expression");
       // Oracle n'admet pas table.colonne dans un CHECK (ORA-00904 "T"."A").
       for (let m = a; m + 2 < b; m++) {
-        if (["id", "qid"].includes(p.t[m][0]) && p.isOp(m + 1, ".") && ["id", "qid"].includes(p.t[m + 2][0]) &&
+        if (["id", "qid"].includes(p.t[m].kind) && p.isOp(m + 1, ".") && ["id", "qid"].includes(p.t[m + 2].kind) &&
             !(m > a && p.isOp(m - 1, "."))) {
-          const part = (k) => (p.t[k][0] === "qid" ? p.t[k][1].slice(1, -1) : p.t[k][1].toUpperCase());
+          const part = (k) => (p.t[k].kind === "qid" ? p.t[k].text.slice(1, -1) : p.t[k].upper);
           if (col) fail("ORA-02438: Column check constraint cannot reference other columns");
           fail(`ORA-00904: "${part(m)}"."${part(m + 2)}": invalid identifier - dans un CHECK, la colonne s'écrit sans le nom de la table`);
         }
@@ -2277,8 +2277,8 @@ export class Session {
       else if (!p.accept("ENABLE")) break;
     }
     // État de la contrainte (DISABLE, RELY, USING INDEX…) : valide sous Oracle, non simulé.
-    if (!p.done() && p.t[p.k][0] === "id" && COLUMN_OPTIONS.has(p.t[p.k][1].toUpperCase())) {
-      fail(`${NOT_SIMULATED}état de contrainte ${p.t[p.k][1].toUpperCase()}`);
+    if (!p.done() && p.t[p.k].kind === "id" && COLUMN_OPTIONS.has(p.t[p.k].upper)) {
+      fail(`${NOT_SIMULATED}état de contrainte ${p.t[p.k].upper}`);
     }
     if (c.deferrable && c.type !== "R") fail(`${NOT_SIMULATED}DEFERRABLE ailleurs que sur une clé étrangère`);
     return c;
@@ -2360,8 +2360,8 @@ export class Session {
         if (q.isWord(q.k + 1, "DEFAULT")) {
           const tail = q.sub(q.k + 2, q.end);
           const end = defaultEnd(tail);
-          if (end > tail.k && end < q.end && q.t[end][0] === "id" &&
-              !DEFAULT_STOPS.includes(q.t[end][1].toUpperCase()) && !q.isWord(end, "NOT", "NULL")) {
+          if (end > tail.k && end < q.end && q.t[end].kind === "id" &&
+              !DEFAULT_STOPS.includes(q.t[end].upper) && !q.isWord(end, "NOT", "NULL")) {
             fail("ORA-03062: missing comma or right parenthesis - le type s'écrit juste après le nom de la colonne");
           }
         }
@@ -2384,7 +2384,7 @@ export class Session {
       const spelling = p.spelling;
       // Sans type (typedColumns l'a admis : clé étrangère) : celui de la colonne référencée,
       // fixé par inheritTypes une fois toute la liste lue.
-      const untyped = p.done() || !["id"].includes(p.t[p.k][0]) || ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK",
+      const untyped = p.done() || !["id"].includes(p.t[p.k].kind) || ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK",
         "NOT", "NULL", "DEFAULT", "REFERENCES", "VISIBLE", "INVISIBLE", "AS", "GENERATED"].some((w) => p.peek(w));
       const col = { key: name.toUpperCase(), name, spelling, default: null,
         ...(untyped ? { type: null, size: null, precision: null, scale: null } : parseType(p)) };
@@ -2436,10 +2436,10 @@ export class Session {
       const q = new Parser(col.virtual);
       let text = col.virtual;
       for (let k = q.t.length - 2; k >= 0; k--) {
-        const [kind, word] = q.t[k];
-        const name = kind === "qid" ? word.slice(1, -1) : kind === "id" ? word.toUpperCase() : null;
+        const { kind, text: word, upper } = q.t[k];
+        const name = kind === "qid" ? word.slice(1, -1) : kind === "id" ? upper : null;
         if (name === table.name && q.isOp(k + 1, ".") && !q.isOp(k - 1, ".")) {
-          text = text.slice(0, q.t[k][2]) + text.slice(q.t[k + 1][3]);
+          text = text.slice(0, q.t[k].start) + text.slice(q.t[k + 1].end);
         }
       }
       col.virtual = text;
@@ -2448,9 +2448,9 @@ export class Session {
     for (const col of table.cols.filter((c) => c.virtual)) {
       const q = new Parser(col.virtual);
       for (let k = 0; k < q.t.length; k++) {
-        const [kind, text] = q.t[k];
+        const { kind, text, upper } = q.t[k];
         if (kind !== "id" && kind !== "qid") continue;
-        const word = kind === "id" ? text.toUpperCase() : null;
+        const word = kind === "id" ? upper : null;
         if (!virtual.includes(col)) continue;
         if (word === "SELECT" || word === "WITH") fail("ORA-54016: Invalid column expression was specified");
         if (word && IMPURE.has(word)) {
@@ -2929,7 +2929,7 @@ export class Session {
     const sources = [];   // [nom dans la requête, table, côté complété], dans l'ordre du FROM
     for (const rel of query.from) {
       if (rel.table === null || rel.schema !== null) return null;
-      const name = unquote(p.t[rel.table][1]);
+      const name = unquote(p.t[rel.table].text);
       const table = find(this.tables, name) ?? find(this.views, name) ?? (name.toUpperCase() === "DUAL" ? DUAL : null);
       if (!table) return null;
       // Mot de jointure devant la relation : LEFT / RIGHT / FULL [OUTER] JOIN.
@@ -2943,7 +2943,7 @@ export class Session {
       }
       const outer = p.isWord(rel.start - 1, "JOIN") && (p.isWord(rel.start - 2, "LEFT", "FULL") ||
         (p.isWord(rel.start - 2, "OUTER") && p.isWord(rel.start - 3, "LEFT", "FULL")));
-      const alias = rel.alias === null ? table.key : unquote(p.t[rel.alias][1]).toUpperCase();
+      const alias = rel.alias === null ? table.key : unquote(p.t[rel.alias].text).toUpperCase();
       sources.push([alias, table, outer]);
     }
     sources.joined = joined;
@@ -2964,7 +2964,7 @@ export class Session {
         continue;
       }
       if (y - x === 3 && p.isOp(x + 1, ".") && p.isOp(x + 2, "*")) {
-        const named = sources.filter(([n]) => n === unquote(p.t[x][1]).toUpperCase());
+        const named = sources.filter(([n]) => n === unquote(p.t[x].text).toUpperCase());
         if (named.length !== 1) return null;
         expand(named);
         continue;
@@ -2972,15 +2972,15 @@ export class Session {
       let end = y;
       let alias = null;
       const last = p.t[y - 1];
-      if (y - x >= 2 && ["id", "qid"].includes(last[0]) &&
-          !(last[0] === "id" && KEYWORDS.has(last[1].toUpperCase()) && !p.isWord(y - 2, "AS")) &&
-          (p.isWord(y - 2, "AS") || (["id", "qid", "num", "str"].includes(p.t[y - 2][0]) || p.isOp(y - 2, ")")))) {
-        alias = last[0] === "qid" ? last[1].slice(1, -1) : last[1].toUpperCase();
+      if (y - x >= 2 && ["id", "qid"].includes(last.kind) &&
+          !(last.kind === "id" && KEYWORDS.has(last.upper) && !p.isWord(y - 2, "AS")) &&
+          (p.isWord(y - 2, "AS") || (["id", "qid", "num", "str"].includes(p.t[y - 2].kind) || p.isOp(y - 2, ")")))) {
+        alias = last.kind === "qid" ? last.text.slice(1, -1) : last.upper;
         end = p.isWord(y - 2, "AS") ? y - 2 : y - 1;
       }
       const origin = this.columnAt(p, x, end, sources);
       items.push({ start: x, end, alias, origin, column: origin?.[1] ?? null,
-        name: (end - x === 1 && ["id", "qid"].includes(p.t[x][0])) || (end - x === 3 && p.isOp(x + 1, ".")) });
+        name: (end - x === 1 && ["id", "qid"].includes(p.t[x].kind)) || (end - x === 3 && p.isOp(x + 1, ".")) });
     }
     items.sources = sources;
     return items;
@@ -2991,14 +2991,14 @@ export class Session {
   columnAt(p, x, y, sources) {
     let qualifier = null;
     if (y - x === 3 && p.isOp(x + 1, ".")) {
-      qualifier = unquote(p.t[x][1]).toUpperCase();
+      qualifier = unquote(p.t[x].text).toUpperCase();
       x += 2;
     }
-    if (y - x !== 1 || !["id", "qid"].includes(p.t[x][0])) return null;
-    const merged = qualifier === null && sources.joined?.find((c) => c.merged && c.name.toUpperCase() === unquote(p.t[x][1]).toUpperCase());
+    if (y - x !== 1 || !["id", "qid"].includes(p.t[x].kind)) return null;
+    const merged = qualifier === null && sources.joined?.find((c) => c.merged && c.name.toUpperCase() === unquote(p.t[x].text).toUpperCase());
     if (merged) return this.joinedAt(merged, sources);
     for (const [alias, table, outer] of sources) {
-      const col = find(table.cols, unquote(p.t[x][1]));
+      const col = find(table.cols, unquote(p.t[x].text));
       if (col && (qualifier === null || qualifier === alias)) return [table, col, outer];
     }
     return null;
@@ -3086,11 +3086,11 @@ export class Session {
     };
     const constant = once((x, y) => {
       for (let m = x; m < y; m++) {
-        if (p.t[m][0] === "qid") return undefined;
-        if (p.t[m][0] !== "id" || p.isWord(m, "NULL")) continue;
-        if (p.isWord(m, "DATE") && p.t[m + 1]?.[0] === "str") continue;
+        if (p.t[m].kind === "qid") return undefined;
+        if (p.t[m].kind !== "id" || p.isWord(m, "NULL")) continue;
+        if (p.isWord(m, "DATE") && p.t[m + 1]?.kind === "str") continue;
         if (p.isWord(m, "FROM", "LEADING", "TRAILING", "BOTH")) continue;
-        if (!p.isOp(m + 1, "(") || !CONSTANT_CALLS.includes(p.t[m][1].toUpperCase())) return undefined;
+        if (!p.isOp(m + 1, "(") || !CONSTANT_CALLS.includes(p.t[m].upper)) return undefined;
       }
       const query = `SELECT '' || (${p.text(x, y)}) FROM dual`;
       try {
@@ -3156,7 +3156,7 @@ export class Session {
       for (let m = x, from = x, depth = 0; m <= y; m++) {
         if (m === y) { operands.push([from, m]); break; }
         if (depth === 0 && m > from && p.isOp(m, "+", "-", "*", "/")) {
-          operands.push([from, m]); ops.push(p.t[m][1]); from = m + 1; continue;
+          operands.push([from, m]); ops.push(p.t[m].text); from = m + 1; continue;
         }
         depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
       }
@@ -3176,8 +3176,8 @@ export class Session {
       // -x : un calcul, NUMBER sans précision ni NOT NULL ; +x : le type de x (relevé sous Oracle).
       if (y - x >= 2 && p.isOp(x, "-")) return number([infer(x + 1, y)]);
       if (y - x >= 2 && p.isOp(x, "+")) return infer(x + 1, y);
-      if (y - x === 2 && p.isWord(x, "DATE") && p.t[x + 1][0] === "str") return DATE;
-      const [kind, text] = p.t[x];
+      if (y - x === 2 && p.isWord(x, "DATE") && p.t[x + 1].kind === "str") return DATE;
+      const { kind, text, upper } = p.t[x];
       if (y - x === 1) {
         if (kind === "num") return NUMBER;
         if (kind === "str") {
@@ -3238,7 +3238,7 @@ export class Session {
       }
       const close = kind === "id" && p.isOp(x + 1, "(") ? p.matchParen(x + 1, y) : null;
       if (close === null || close < 0) return null;
-      const fn = text.toUpperCase();
+      const fn = upper;
       // f(…) [IGNORE | RESPECT NULLS] OVER (…) : le type de f.
       const over = p.isWord(close + 1, "IGNORE", "RESPECT") ? close + 3 : close + 1;
       const windowed = over < y && p.isWord(over, "OVER") && p.isOp(over + 1, "(") && p.matchParen(over + 1, y) === y - 1;
@@ -3426,8 +3426,8 @@ export class Session {
       this.alterDrop(table, p);
     } else if (p.accept("DEFAULT", "COLLATION")) {
       fail("ORA-43929: Collation cannot be specified if parameter MAX_STRING_SIZE=STANDARD");
-    } else if (!p.done() && ORACLE_ALTER_TABLE.has(p.t[p.k][1].toUpperCase())) {
-      fail(`${NOT_SIMULATED}ALTER TABLE … ${p.t[p.k][1].toUpperCase()}`);
+    } else if (!p.done() && ORACLE_ALTER_TABLE.has(p.t[p.k].upper)) {
+      fail(`${NOT_SIMULATED}ALTER TABLE … ${p.t[p.k].upper}`);
     } else {
       fail("ORA-01735: invalid ALTER TABLE option" + (p.peek("ALTER")
         ? " - sous Oracle, un type se change par MODIFY (colonne nouveau_type)" : ""));
@@ -3630,12 +3630,12 @@ export class Session {
         fail(`${NOT_SIMULATED}index en ordre décroissant (DESC) : écrivez la colonne sans DESC`);
       }
       const end = y - x === 2 && p.isWord(y - 1, "ASC") ? y - 1 : y;
-      if (end - x !== 1 || !["id", "qid"].includes(p.t[x][0])) {
+      if (end - x !== 1 || !["id", "qid"].includes(p.t[x].kind)) {
         fail(`${NOT_SIMULATED}index sur une expression : indexez des colonnes`);
       }
       return column(table, p.sub(x, end).name()).key;
     });
-    if (!p.done()) fail(`${NOT_SIMULATED}options de CREATE INDEX (${p.t[p.k][1].toUpperCase()} …)`);
+    if (!p.done()) fail(`${NOT_SIMULATED}options de CREATE INDEX (${p.t[p.k].upper} …)`);
     if (new Set(cols).size !== cols.length) fail("ORA-00957: duplicate column name");
     const key = name.toUpperCase();
     if (ifMissing && this.tables.some((t) => this.allIndexes(t).some((ix) => ix.name === name))) return;
@@ -3696,7 +3696,7 @@ export class Session {
     let readOnly = false;
     let option = null;
     if (end - 2 > start && p.isWord(end - 2, "CONSTRAINT")) {
-      option = p.t[end - 1][1].toUpperCase();
+      option = p.t[end - 1].upper;
       end -= 2;
     }
     if (end - 3 > start && p.isWord(end - 3, "WITH")) {
@@ -3713,7 +3713,7 @@ export class Session {
       if (p.isOp(m, "(")) depth++;
       else if (p.isOp(m, ")")) depth--;
       else if (depth === 0 && p.isWord(m, "CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "DELETE", "GRANT")) {
-        fail(`ORA-03048: SQL reserved word '${p.t[m][1].toUpperCase()}' is not syntactically valid following ` +
+        fail(`ORA-03048: SQL reserved word '${p.t[m].upper}' is not syntactically valid following ` +
           `'${p.before(m)}' - point-virgule oublié : chaque instruction se termine par « ; » avant la suivante.`);
       }
     }
@@ -3863,7 +3863,7 @@ export class Session {
     if (!sel) return out;
     const keys = sel.from.map((item) => {
       if (item.table === null || item.table === undefined) return null;
-      return find(this.tables, unquote(p.t[item.table][1]))?.key ?? null;
+      return find(this.tables, unquote(p.t[item.table].text))?.key ?? null;
     });
     for (let i = 1; i < sel.from.length; i++) {
       for (let m = sel.from[i - 1].after; m < sel.from[i].start; m++) {
@@ -3904,7 +3904,7 @@ export class Session {
     let closed = union || this.aggregated(p, sel, grouped) || ["FETCH", "OFFSET", "CONNECT", "START"].some((c) => sel.clauses[c] !== undefined);
     const offset = !union && sel.clauses.OFFSET !== undefined && sel.clauses.FETCH === undefined;
     const distinct = p.isWord(main + 1, "DISTINCT", "UNIQUE") && !this.distinctKept(p, sel, ctes);
-    const key = (m) => unquote(p.t[m][1]).toUpperCase();
+    const key = (m) => unquote(p.t[m].text).toUpperCase();
     const column = (o, col) => o.cols.find((c) => c.key === col);
     const has = (o, col) => column(o, col) !== undefined;
     const unread = () => (closed ? { closed, offset, types: null } : null);
@@ -3973,7 +3973,7 @@ export class Session {
         const i = relations.findIndex((o) => o.name === key(a));
         return i >= 0 && has(relations[i], key(a + 2)) ? [i, key(a + 2)] : null;
       }
-      if (b - a !== 1 || !["id", "qid"].includes(p.t[a][0])) return null;
+      if (b - a !== 1 || !["id", "qid"].includes(p.t[a].kind)) return null;
       const col = key(a);
       if (merged.has(col)) return [merged.get(col), col, true];
       const owners = relations.flatMap((o, i) => (has(o, col) ? [i] : []));
@@ -4050,7 +4050,7 @@ export class Session {
       // de ses colonnes) ; sur une vue nommée ou une jointure, jamais (distinctKeys vide). Relevé
       // sous Oracle 23ai.
       const [item] = sel.from;
-      const written = item.table !== null && (item.open === null || item.open === undefined) ? unquote(p.t[item.table][1]) : null;
+      const written = item.table !== null && (item.open === null || item.open === undefined) ? unquote(p.t[item.table].text) : null;
       const named = written !== null && !ctes.has(written.toUpperCase()) && find(this.views, written);
       const pk = tables.length === 1 && tables[0].table?.cons.find((c) => c.type === "P");
       const at = pk ? pk.cols.map((k) => origins.findIndex((o) => o?.[1]?.key === k)) : null;
@@ -4118,13 +4118,13 @@ export class Session {
   withQueries(p, ctes) {
     let k = 1;
     for (;;) {
-      if (!["id", "qid"].includes(p.t[k]?.[0])) return null;
-      const name = unquote(p.t[k++][1]).toUpperCase();
+      if (!["id", "qid"].includes(p.t[k]?.kind)) return null;
+      const name = unquote(p.t[k++].text).toUpperCase();
       let keys = null;
       if (p.isOp(k, "(")) {
         const close = p.matchParen(k, p.t.length);
         if (close === null) return null;
-        keys = p.splitTop(k + 1, close).map(([a]) => unquote(p.t[a][1]).toUpperCase());
+        keys = p.splitTop(k + 1, close).map(([a]) => unquote(p.t[a].text).toUpperCase());
         k = close + 1;
       }
       const close = p.isWord(k, "AS") && p.isOp(k + 1, "(") ? p.matchParen(k + 1, p.t.length) : null;
@@ -4169,9 +4169,9 @@ export class Session {
   viewRelation(p, item, rank, ctes) {
     const open = item.open !== null && item.open !== undefined;
     const label = item.alias ?? item.table;
-    const name = label === null ? `ORA__S${rank}` : unquote(p.t[label][1]).toUpperCase();
-    const text = label === null ? name : p.t[label][1];
-    const written = open ? null : unquote(p.t[item.table][1]);
+    const name = label === null ? `ORA__S${rank}` : unquote(p.t[label].text).toUpperCase();
+    const text = label === null ? name : p.t[label].text;
+    const written = open ? null : unquote(p.t[item.table].text);
     const none = { nullable: [], full: [], apart: [], edges: [], preserved: [0], grouped: false, sealed: false, groupKeys: null };
     const cte = open || item.schema !== null ? undefined : ctes.get(written.toUpperCase());
     const table = open || cte ? null : find(this.tables, written);
@@ -4229,7 +4229,7 @@ export class Session {
     if (!sel) return null;
     const columns = (item) => {
       if (item.table === null) return this.itemNames(p.text(item.open + 1, item.after - 1), ctes);
-      const name = unquote(p.t[item.table][1]);
+      const name = unquote(p.t[item.table].text);
       const cte = item.schema === null ? ctes.get(name.toUpperCase()) : undefined;
       if (cte) return cte.keys ?? this.itemNames(cte.body, cte.ctes);
       return (find(this.tables, name) ?? find(this.views, name))?.cols.map((c) => c.key) ?? null;
@@ -4240,12 +4240,12 @@ export class Session {
         const shared = joinStarColumns(p.src, this.catalogColumns());
         if (shared && (b - a > 1 || sel.items.length > 1)) return null;
         const names = shared ? shared.map((c) => c.name.toUpperCase())
-          : sel.from.filter((item) => b - a === 1 || unquote(p.t[item.alias ?? item.table]?.[1] ?? "").toUpperCase() === unquote(p.t[a][1]).toUpperCase())
+          : sel.from.filter((item) => b - a === 1 || unquote(p.t[item.alias ?? item.table]?.text ?? "").toUpperCase() === unquote(p.t[a].text).toUpperCase())
             .map(columns);
         if (names.includes(null)) return null;
         out.push(...names.flat());
       } else if (alias) out.push(unquote(alias).toUpperCase());
-      else if (["id", "qid"].includes(p.t[b - 1][0])) out.push(unquote(p.t[b - 1][1]).toUpperCase());
+      else if (["id", "qid"].includes(p.t[b - 1].kind)) out.push(unquote(p.t[b - 1].text).toUpperCase());
       else return null;
     }
     return new Set(out).size === out.length ? out : null;
@@ -4254,12 +4254,12 @@ export class Session {
   // SELECT DISTINCT d'une seule table qui garde sa clé primaire : une ligne de la vue est une
   // ligne de la table, la vue reste modifiable (Oracle 23ai).
   distinctKept(p, sel, ctes) {
-    if (sel.from.length !== 1 || sel.from[0].table === null || ctes.has(unquote(p.t[sel.from[0].table][1]).toUpperCase())) return false;
-    const table = find(this.tables, unquote(p.t[sel.from[0].table][1]));
+    if (sel.from.length !== 1 || sel.from[0].table === null || ctes.has(unquote(p.t[sel.from[0].table].text).toUpperCase())) return false;
+    const table = find(this.tables, unquote(p.t[sel.from[0].table].text));
     const pk = table?.cons.find((c) => c.type === "P");
     if (!pk) return false;
     const kept = new Set(sel.items.flatMap(([a, b]) => (p.isOp(b - 1, "*") ? table.cols.map((c) => c.key)
-      : b - a === 1 || (b - a === 3 && p.isOp(a + 1, ".")) ? [unquote(p.t[b - 1][1]).toUpperCase()] : [])));
+      : b - a === 1 || (b - a === 3 && p.isOp(a + 1, ".")) ? [unquote(p.t[b - 1].text).toUpperCase()] : [])));
     return pk.cols.every((k) => kept.has(k));
   }
 
@@ -4274,8 +4274,8 @@ export class Session {
         } else if (p.isOp(m, ")")) {
           depth--;
           if (inner === depth) inner = null;
-        } else if (inner === null && p.t[m][0] === "id" &&
-            (p.isWord(m, "OVER") || (!grouped && AGGREGATES.has(p.t[m][1].toUpperCase()) && p.isOp(m + 1, "(")))) return true;
+        } else if (inner === null && p.t[m].kind === "id" &&
+            (p.isWord(m, "OVER") || (!grouped && AGGREGATES.has(p.t[m].upper) && p.isOp(m + 1, "(")))) return true;
       }
       return false;
     });
@@ -4360,7 +4360,7 @@ export class Session {
   hierarchical(p) {
     let depth = 0, connect = false, copied = false, inFrom = false;
     for (let m = p.k; m < p.end; m++) {
-      if (depth === 0 && p.t[m][0] === "id" && /^(FROM|WHERE|START|CONNECT|GROUP|HAVING|ORDER|UNION|INTERSECT|MINUS|FETCH|OFFSET)$/i.test(p.t[m][1])) {
+      if (depth === 0 && p.t[m].kind === "id" && /^(FROM|WHERE|START|CONNECT|GROUP|HAVING|ORDER|UNION|INTERSECT|MINUS|FETCH|OFFSET)$/i.test(p.t[m].text)) {
         inFrom = p.isWord(m, "FROM");
       }
       if (!inFrom && !(depth === 0 && p.isWord(m, "CONNECT"))) {
@@ -4373,8 +4373,8 @@ export class Session {
         depth++;
       } else if (p.isOp(m, ")")) depth--;
       else if (depth === 0 && p.isWord(m, "CONNECT") && p.isWord(m + 1, "BY")) connect = true;
-      else if (depth === 0 && ["id", "qid"].includes(p.t[m][0]) && (p.isWord(m - 1, "FROM", "JOIN") || p.isOp(m - 1, ",")) &&
-          !p.isOp(m + 1, ".") && !find(this.tables, unquote(p.t[m][1]))) copied = true;
+      else if (depth === 0 && ["id", "qid"].includes(p.t[m].kind) && (p.isWord(m - 1, "FROM", "JOIN") || p.isOp(m - 1, ",")) &&
+          !p.isOp(m + 1, ".") && !find(this.tables, unquote(p.t[m].text))) copied = true;
     }
     return connect && copied;
   }
@@ -4414,12 +4414,12 @@ export class Session {
         else if (p.isWord(m, "ON", "USING")) inOn = true;
         else if (p.isWord(m, "JOIN") || p.isOp(m, ",")) inOn = false;
       }
-      if (["id", "qid"].includes(p.t[m][0]) && !p.isOp(m - 1, ".")) {
-        const table = find(this.tables, unquote(p.t[m][1]));
+      if (["id", "qid"].includes(p.t[m].kind) && !p.isOp(m - 1, ".")) {
+        const table = find(this.tables, unquote(p.t[m].text));
         if (table) {
           if (depth === 0 && inFrom && !inOn) occurrences.push(table);
           sources.push([table.key, table]);
-          if (m + 1 < p.end && p.t[m + 1][0] === "id") sources.push([p.t[m + 1][1].toUpperCase(), table]);
+          if (m + 1 < p.end && p.t[m + 1].kind === "id") sources.push([p.t[m + 1].upper, table]);
         }
       }
     }
@@ -4450,7 +4450,7 @@ export class Session {
         }
         for (const table of occurrences) for (const col of table.cols) expanded.push([table, col]);
       } else if (b - a === 3 && p.isOp(a + 1, ".") && p.isOp(a + 2, "*")) {
-        const owner = sources.find(([name]) => name === unquote(p.t[a][1]).toUpperCase());
+        const owner = sources.find(([name]) => name === unquote(p.t[a].text).toUpperCase());
         if (!owner) return none;
         for (const col of owner[1].cols) expanded.push([owner[1], col]);
       } else {
@@ -4468,17 +4468,17 @@ export class Session {
       if (root) a++;
       let qualifier = null;
       if (b - a >= 3 && p.isOp(a + 1, ".")) {
-        qualifier = p.t[a][1].toUpperCase();
+        qualifier = p.t[a].upper;
         a += 2;
       }
       const rest = b - a;
-      if (rest === 1 || (rest === 2 && ["id", "qid"].includes(p.t[a + 1][0])) ||
+      if (rest === 1 || (rest === 2 && ["id", "qid"].includes(p.t[a + 1].kind)) ||
           (rest === 3 && p.isWord(a + 1, "AS"))) {
         // Colonne fusionnée : type de la relation qui la donne.
-        const merged = qualifier === null && joined?.find((c) => c.merged && c.name.toUpperCase() === unquote(p.t[a][1]).toUpperCase());
+        const merged = qualifier === null && joined?.find((c) => c.merged && c.name.toUpperCase() === unquote(p.t[a].text).toUpperCase());
         if (merged) return joinOrigin(merged);
         for (const [name, table] of sources) {
-          const col = find(table.cols, unquote(p.t[a][1]));
+          const col = find(table.cols, unquote(p.t[a].text));
           if (col && (qualifier === null || qualifier === name)) return root ? [table, col, true] : [table, col];
         }
       }
@@ -4497,16 +4497,16 @@ export class Session {
     const last = p.k;
     const from = p.k;
     p.k++;
-    if (p.done() || !["id", "qid"].includes(p.t[p.k][0])) return null;
-    const base = find(this.tables, unquote(p.t[p.k][1]));
+    if (p.done() || !["id", "qid"].includes(p.t[p.k].kind)) return null;
+    const base = find(this.tables, unquote(p.t[p.k].text));
     if (!base) return null;
     p.k++;
     let alias = base.name;
-    if (!p.done() && p.t[p.k][0] === "id") {
-      const up = p.t[p.k][1].toUpperCase();
+    if (!p.done() && p.t[p.k].kind === "id") {
+      const up = p.t[p.k].upper;
       if (!RESERVED.has(up) &&
           !["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "FETCH", "OFFSET"].includes(up)) {
-        alias = p.t[p.k][1];
+        alias = p.t[p.k].text;
         p.k++;
       }
     }
@@ -4536,16 +4536,16 @@ export class Session {
     // * ou t.* (t : la table ou son alias).
     const star = (last - first === 1 && p.isOp(first, "*")) ||
       (last - first === 3 && p.isOp(first + 1, ".") && p.isOp(first + 2, "*") &&
-        [base.name, alias].some((n) => unquote(n).toUpperCase() === unquote(p.t[first][1]).toUpperCase()));
+        [base.name, alias].some((n) => unquote(n).toUpperCase() === unquote(p.t[first].text).toUpperCase()));
     const cols = star ? [...base.cols] : [];
     if (!star) {
       for (const [start, b] of p.splitTop(first, last)) {
         let a = start;
         if (b - a >= 3 && p.isOp(a + 1, ".")) a += 2;
         const rest = b - a;
-        if (!(rest === 1 || (rest === 2 && ["id", "qid"].includes(p.t[a + 1][0])) ||
+        if (!(rest === 1 || (rest === 2 && ["id", "qid"].includes(p.t[a + 1].kind)) ||
             (rest === 3 && p.isWord(a + 1, "AS")))) return null;
-        const col = find(base.cols, unquote(p.t[a][1]));
+        const col = find(base.cols, unquote(p.t[a].text));
         if (!col || cols.includes(col)) return null;
         cols.push(col);
       }

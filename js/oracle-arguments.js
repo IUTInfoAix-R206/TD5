@@ -73,7 +73,7 @@ export function rewriteArguments(sql, schema) {
 
 const family = (k) => (k === "TIMESTAMP" ? "DATE" : k);
 // Texte d'une expression à citer : une colonne ou une constante, pas du SQL traduit.
-const cited = (r, [a, b]) => (b - a <= 3 && !r.isOp(a + 1, "(") && !r.isOp(a, "(") ? ` (${r.src.slice(r.t[a][2], r.t[b - 1][3])})` : "");
+const cited = (r, [a, b]) => (b - a <= 3 && !r.isOp(a + 1, "(") && !r.isOp(a, "(") ? ` (${r.src.slice(r.t[a].start, r.t[b - 1].end)})` : "");
 const mismatch = (r, span, is, want, hint) =>
   `ORA-00932: expression${cited(r, span)} is of data type ${is}, which is incompatible with expected data type ${want} - ${hint}`;
 const NAMES = { NUMBER: "un nombre", CHAR: "un texte", DATE: "une date" };
@@ -213,7 +213,7 @@ function checkConditions(r, { close, kindOf, startingAt }, wraps) {
     if (!start) continue;
     level.next = k + 1;
     // Groupe : lu à l'intérieur ; ('2024-01-31') traduit le littéral DATE '2024-01-31'.
-    const literal = r.isOp(k + 3, ")") && t[k + 2][0] === "str" && kindOf(k + 1, k + 4) === "DATE";
+    const literal = r.isOp(k + 3, ")") && t[k + 2].kind === "str" && kindOf(k + 1, k + 4) === "DATE";
     if (r.isOp(k + 1, "(") && !literal && !r.isWord(k + 2, "SELECT", "WITH")) continue;
     const span = startingAt(k + 1);
     if (!span || !ends(span[1])) continue;
@@ -225,7 +225,7 @@ function checkConditions(r, { close, kindOf, startingAt }, wraps) {
         " - une date seule n'est pas une condition : comparez-la (dateDep > SYSDATE).";
     }
     if (kind !== "CHAR") continue;
-    const constant = span[1] - span[0] === 1 && t[span[0]][0] === "str" ? t[span[0]][1].slice(1, -1).replace(/''/g, "'") : null;
+    const constant = span[1] - span[0] === 1 && t[span[0]].kind === "str" ? t[span[0]].text.slice(1, -1).replace(/''/g, "'") : null;
     // Toutes les conditions reliées par AND : Oracle lit la constante avant les lignes.
     if (constant !== null && booleanOf(constant) === undefined && !disjunct(k + 1)) return notBoolean(constant);
     wraps.push([span[0], span[1], "ORA_BOOL(", `, ${constant === null ? 0 : 1})`]);

@@ -31,7 +31,7 @@ export function deferConversions(sql, schema) {
   const t = r.t;
   if (!t.some((x, k) => r.isWord(k, "AND", "OR"))) return sql;
   const { close, callName, caseEdge, kindOf } = operandTypes(r, schema);
-  const source = (a, b) => (b > a ? sql.slice(t[a][2], t[b - 1][3]) : "");
+  const source = (a, b) => (b > a ? sql.slice(t[a].start, t[b - 1].end) : "");
   // Jeton qui suit l'élément en k : parenthèse ou CASE … END entiers.
   const after = (k) => {
     if (r.isOp(k, "(")) return close(k) + 1 || t.length;
@@ -50,7 +50,7 @@ export function deferConversions(sql, schema) {
     out.push([from, b]);
     return out;
   };
-  const readsColumn = ([a, b]) => t.slice(a, b).some((x, i) => x[0] === "qid" || (x[0] === "id" && !r.isOp(a + i + 1, "(")));
+  const readsColumn = ([a, b]) => t.slice(a, b).some((x, i) => x.kind === "qid" || (x.kind === "id" && !r.isOp(a + i + 1, "(")));
   // Condition qui convertit ou divise une colonne, donc peut lever une erreur selon la ligne.
   const isRisky = ([a, b]) => {
     for (let k = a; k < b; k++) {
@@ -76,9 +76,9 @@ export function deferConversions(sql, schema) {
       while (end < b && !r.isOp(end, ")", ";") && !r.isWord(end, ...AFTER_WHERE)) end = after(end);
       end = Math.min(end, b);
       if (end === k + 1) continue;
-      out += sql.slice(t[at][2], t[k + 1][2]) + condition(k + 1, end);
+      out += sql.slice(t[at].start, t[k + 1].start) + condition(k + 1, end);
       if (end === b) return out;
-      out += sql.slice(t[end - 1][3], t[end][2]);
+      out += sql.slice(t[end - 1].end, t[end].start);
       at = end;
       k = end - 1;
     }
@@ -86,7 +86,7 @@ export function deferConversions(sql, schema) {
   };
   // Morceaux de [a, b[ rendus dans l'ordre donné ; ce qui les sépare (mot, blancs, commentaires) reste en place.
   const join = (spans, order) => spans.map(([, end], i) => order[i] +
-    (i + 1 < spans.length ? sql.slice(t[end - 1][3], t[spans[i + 1][0]][2]) : "")).join("");
+    (i + 1 < spans.length ? sql.slice(t[end - 1].end, t[spans[i + 1][0]].start) : "")).join("");
   // Conditions simples, puis conversions et divisions, puis sous-requêtes ; ordre du texte sinon.
   const arrange = (spans, texts) => {
     const risky = spans.map(isRisky);
@@ -101,11 +101,11 @@ export function deferConversions(sql, schema) {
     const all = split(a, b, "AND");
     if (all.some(([x, y]) => y <= x)) return source(a, b);
     const texts = all.map(([x, y]) => (r.isOp(x, "(") && close(x) === y - 1 && y - x > 2 && !r.isWord(x + 1, "SELECT", "WITH")
-      ? sql.slice(t[x][2], t[x + 1][2]) + condition(x + 1, y - 1) + sql.slice(t[y - 2][3], t[y - 1][3]) : render(x, y)));
+      ? sql.slice(t[x].start, t[x + 1].start) + condition(x + 1, y - 1) + sql.slice(t[y - 2].end, t[y - 1].end) : render(x, y)));
     return arrange(all, texts);
   };
   if (!t.length) return sql;
-  return sql.slice(0, t[0][2]) + render(0, t.length) + sql.slice(t[t.length - 1][3]);
+  return sql.slice(0, t[0].start) + render(0, t.length) + sql.slice(t[t.length - 1].end);
 }
 
 const CONDITION_WORDS = ["IN", "BETWEEN", "LIKE", "IS", "AND", "OR", "GLOB"];
@@ -119,7 +119,7 @@ export function booleanColumns(sql, schema, cols) {
   const last = reading.statements.filter((st) => st.end > st.start).at(-1);
   if (!last || !r.isWord(last.start, "SELECT", "WITH") && !r.isOp(last.start, "(")) return none;
   // Une condition n'est possible que si un de ces mots ou opérateurs figure dans la requête.
-  if (!t.some((x, k) => (x[0] === "op" && COMPARE.includes(x[1])) || r.isWord(k, "EXISTS", "TRUE", "FALSE", "NOT", "BOOLEAN", ...CONDITION_WORDS))) return none;
+  if (!t.some((x, k) => (x.kind === "op" && COMPARE.includes(x.text)) || r.isWord(k, "EXISTS", "TRUE", "FALSE", "NOT", "BOOLEAN", ...CONDITION_WORDS))) return none;
   const { close, callName, caseEdge, branches } = operandTypes(r, schema);
   const known = new Map();
   const isCondition = (a, b) => {
@@ -153,7 +153,7 @@ export function booleanColumns(sql, schema, cols) {
     for (let k = a; k < b; k++) {
       if (r.isOp(k, "(")) { k = close(k); if (k < 0) return false; continue; }
       if (r.isWord(k, "CASE")) { k = caseEdge(k, 1); if (k < 0) return false; continue; }
-      if ((t[k][0] === "op" && COMPARE.includes(t[k][1])) || r.isWord(k, ...CONDITION_WORDS)) return true;
+      if ((t[k].kind === "op" && COMPARE.includes(t[k].text)) || r.isWord(k, ...CONDITION_WORDS)) return true;
     }
     return b - a <= 3 && family(a, b) === "BOOLEAN";
   };

@@ -14,8 +14,8 @@ import { rewriteNestedJoins } from "./oracle-types.js";
 
 // Nom d'un identifiant tel qu'Oracle le range.
 function nameAt(r, k) {
-  const [kind, text] = r.t[k];
-  return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : text.toUpperCase();
+  const { kind, text, upper } = r.t[k];
+  return kind === "qid" && text.startsWith('"') ? text.slice(1, -1) : upper;
 }
 
 // Refus d'Oracle pour la colonne c de USING : [message] ou []. Côté droit d'abord, comme Oracle ;
@@ -58,7 +58,7 @@ function joinsOf(r, sel, columns, errors) {
     let merged = null;
     if (r.isWord(after, "USING") && r.isOp(after + 1, "(")) {
       merged = [];
-      for (let m = after + 2; m < r.t.length && !r.isOp(m, ")"); m++) if (["id", "qid"].includes(r.t[m][0])) merged.push(nameAt(r, m));
+      for (let m = after + 2; m < r.t.length && !r.isOp(m, ")"); m++) if (["id", "qid"].includes(r.t[m].kind)) merged.push(nameAt(r, m));
       if (left && own) for (const c of merged) errors.push(...usingError(c, chain, left, rel, own, columns));
       // Colonne présente deux fois à gauche : USING est ambigu (ORA-00918), jointure ignorée ici.
       if (left && merged.some((c) => count(left, c) > 1)) merged = null;
@@ -95,13 +95,13 @@ function groupItems(r, open, close) {
       groups.push(...inner.groups, inner.items);
       ons.push(...inner.ons);
       item = { start: m, schema: null, table: null, open: m, after: c + 1, alias: null };
-    } else if (["id", "qid"].includes(r.t[m]?.[0]) && !NOT_ALIAS.has(r.t[m][1].toUpperCase())) {
+    } else if (["id", "qid"].includes(r.t[m]?.kind) && !NOT_ALIAS.has(r.t[m].upper)) {
       let k = m;
-      while (r.isOp(k + 1, ".") && ["id", "qid"].includes(r.t[k + 2]?.[0])) k += 2;
+      while (r.isOp(k + 1, ".") && ["id", "qid"].includes(r.t[k + 2]?.kind)) k += 2;
       item = { start: m, schema: k > m ? k - 2 : null, table: k, open: null, after: k + 1, alias: null };
     } else return null;
     const a = item.after;
-    if (["id", "qid"].includes(r.t[a]?.[0]) && !NOT_ALIAS.has(r.t[a][1].toUpperCase())) item.alias = a;
+    if (["id", "qid"].includes(r.t[a]?.kind) && !NOT_ALIAS.has(r.t[a].upper)) item.alias = a;
     items.push(item);
     // Condition ON ou USING jusqu'au mot de jointure suivant (premier niveau) ou à la fin.
     const cond = item.alias !== null ? item.alias + 1 : a;
@@ -145,7 +145,7 @@ export function checkJoins(r, schema) {
     if (!joins.length) continue;
     const names = new Set([...sel.from, ...groups.flat()].map((i) => (i.alias !== null ? nameAt(r, i.alias) : i.table !== null ? nameAt(r, i.table) : null)));
     for (let m = 0; m < t.length - 2; m++) {
-      if (!["id", "qid"].includes(t[m][0]) || !r.isOp(m + 1, ".") || (m > 0 && r.isOp(m - 1, "."))) continue;
+      if (!["id", "qid"].includes(t[m].kind) || !r.isOp(m + 1, ".") || (m > 0 && r.isOp(m - 1, "."))) continue;
       const q = nameAt(r, m);
       if (!names.has(q)) continue;
       // Le qualificatif désigne une relation de ce bloc : pas de requête plus intérieure qui
@@ -156,7 +156,7 @@ export function checkJoins(r, schema) {
       }
       if (owner !== sel) continue;
       const star = r.isOp(m + 2, "*");
-      if (!star && !["id", "qid"].includes(t[m + 2][0])) continue;
+      if (!star && !["id", "qid"].includes(t[m + 2].kind)) continue;
       const c = star ? null : nameAt(r, m + 2);
       for (const j of [...joins].reverse()) {
         if (m < j.from && ons.some(([a, b]) => m >= a && m < b)) continue;   // ON d'une jointure antérieure

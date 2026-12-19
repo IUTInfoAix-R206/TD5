@@ -75,14 +75,14 @@ function percent(r, sel) {
     depth += (r.isOp(p, "(") ? 1 : 0) - (r.isOp(p, ")") ? 1 : 0);
   }
   if (p === f + 2 || !r.isWord(p, "PERCENT") || !r.isWord(p + 1, "ROW", "ROWS") || !r.isWord(p + 2, "ONLY", "WITH")) return null;
-  const at = t[f][2];
+  const at = t[f].start;
   const compound = r.reading().afterSetOp(sel.k) || (sel.k > 0 && r.isWord(sel.k - 1, ...SET_OPS, "ALL"));
   const start = compound ? compoundStart(r, sel) : sel.k;
   if (correlated(r, sel) || start < 0) return { at, from: at, to: at, text: null };
   const stop = Math.min(...["ORDER", "OFFSET", "FETCH"].filter((c) => c in sel.clauses).map((c) => sel.clauses[c]));
-  const rows = r.src.slice(t[start][2], t[stop - 1][3]);
-  return { at, from: t[f + 2][2], to: t[p][3],
-    text: `ORA_PERCENT(${r.src.slice(t[f + 2][2], t[p - 1][3])}, (SELECT COUNT(*) FROM (${rows}) ora__n))` };
+  const rows = r.src.slice(t[start].start, t[stop - 1].end);
+  return { at, from: t[f + 2].start, to: t[p].end,
+    text: `ORA_PERCENT(${r.src.slice(t[f + 2].start, t[p - 1].end)}, (SELECT COUNT(*) FROM (${rows}) ora__n))` };
 }
 
 // Clause FETCH … WITH TIES de la requête sel : { at, from, to, text } (text null : non simulée,
@@ -96,11 +96,11 @@ function ties(r, sel) {
     depth += (r.isOp(rows, "(") ? 1 : 0) - (r.isOp(rows, ")") ? 1 : 0);
   }
   if (!(r.isWord(rows + 1, "WITH") && r.isWord(rows + 2, "TIES"))) return null;
-  const at = t[f][2];
-  const count = rows === f + 2 ? "1" : r.src.slice(t[f + 2][2], t[rows - 1][3]);
-  const tail = { at, from: t[rows + 1][2], to: t[rows + 2][3] };
+  const at = t[f].start;
+  const count = rows === f + 2 ? "1" : r.src.slice(t[f + 2].start, t[rows - 1].end);
+  const tail = { at, from: t[rows + 1].start, to: t[rows + 2].end };
   if (!("ORDER" in sel.clauses)) return { ...tail, text: "ONLY" };
-  const src = (a, b) => (a < b ? r.src.slice(t[a][2], t[b - 1][3]) : "");
+  const src = (a, b) => (a < b ? r.src.slice(t[a].start, t[b - 1].end) : "");
   const offset = "OFFSET" in sel.clauses && sel.clauses.OFFSET < f ? src(sel.clauses.OFFSET + 1, f).replace(/\s*\bROWS?\s*$/i, "") : null;
   // Nombre de lignes à garder : celles de rang ≤ (o +) n dans ranked (requête qui classe les lignes).
   const limit = (ranked) => (offset === null
@@ -110,26 +110,26 @@ function ties(r, sel) {
   if (r.isWord(sel.clauses.ORDER + 1, "SIBLINGS")) return { ...tail, text: null };
   if (r.reading().afterSetOp(sel.k) || (sel.k > 0 && r.isWord(sel.k - 1, ...SET_OPS, "ALL"))) {
     const ranked = compoundRanking(r, sel);
-    return ranked === null ? { ...tail, text: null } : { at, from: t[f + 2][2], to: t[rows + 2][3], text: `${limit(ranked)} ROWS ONLY` };
+    return ranked === null ? { ...tail, text: null } : { at, from: t[f + 2].start, to: t[rows + 2].end, text: `${limit(ranked)} ROWS ONLY` };
   }
   if (correlated(r, sel)) {
     const text = correlatedTies(r, sel, count, offset);
-    return text === null ? { ...tail, text: null } : { at, from: t[sel.k][2], to: t[rows + 2][3], text };
+    return text === null ? { ...tail, text: null } : { at, from: t[sel.k].start, to: t[rows + 2].end, text };
   }
   // Un * ou t.* de la liste : la n-ième colonne n'est plus le n-ième élément (ORDER BY n).
   const star = sel.items.some(([x, y]) => r.isOp(y - 1, "*") && (y - 1 === x || r.isOp(y - 2, ".")));
   const [oa, ob] = sel.region("ORDER", 2);
   const parts = r.splitTop(oa, ob);
-  if (star && parts.some(([x, y]) => t[x][0] === "num" && (x + 1 === y || r.isWord(x + 1, "ASC", "DESC", "NULLS")))) {
+  if (star && parts.some(([x, y]) => t[x].kind === "num" && (x + 1 === y || r.isWord(x + 1, "ASC", "DESC", "NULLS")))) {
     return { ...tail, text: null };
   }
   const keys = parts.map(([x, y], i) => {
     let e = y;                                       // fin de l'expression : ASC|DESC [NULLS …]
     if (r.isWord(e - 2, "NULLS") && r.isWord(e - 1, "FIRST", "LAST")) e -= 2;
     if (r.isWord(e - 1, "ASC", "DESC")) e -= 1;
-    const item = e !== x + 1 ? null : t[x][0] === "num" ? sel.items[Number(t[x][1]) - 1]
-      : ["id", "qid"].includes(t[x][0]) ? sel.items.find(([, , alias]) => alias !== null &&
-        alias === (t[x][0] === "qid" ? t[x][1].slice(1, -1).toUpperCase() : t[x][1].toUpperCase())) : null;
+    const item = e !== x + 1 ? null : t[x].kind === "num" ? sel.items[Number(t[x].text) - 1]
+      : ["id", "qid"].includes(t[x].kind) ? sel.items.find(([, , alias]) => alias !== null &&
+        alias === (t[x].kind === "qid" ? t[x].text.slice(1, -1).toUpperCase() : t[x].upper)) : null;
     const expr = item ? `(${src(item[0], item[1])})` : src(x, e);
     return { value: `${expr} AS ora__k${i + 1}`, order: `ora__k${i + 1}${e < y ? " " + src(e, y) : ""}` };
   });
@@ -141,7 +141,7 @@ function ties(r, sel) {
   const inner = `SELECT ${distinct}${keys.map((k) => k.value).join(", ")}, ${src(a, sel.first)} ${body}`;
   const ranked = `SELECT RANK() OVER (ORDER BY ${keys.map((k) => k.order).join(", ")}) AS ora__rk ` +
     `FROM (${inner}) ora__t`;
-  return { at, from: t[f + 2][2], to: t[rows + 2][3], text: `${limit(ranked)} ROWS ONLY` };
+  return { at, from: t[f + 2].start, to: t[rows + 2].end, text: `${limit(ranked)} ROWS ONLY` };
 }
 
 // Sous-requête corrélée (SQLite n'en admet pas dans LIMIT) : la requête sel devient une table
@@ -150,13 +150,13 @@ function ties(r, sel) {
 // DISTINCT ou un * dans la liste.
 function correlatedTies(r, sel, count, offset) {
   const t = r.t;
-  const src = (a, b) => (a < b ? r.src.slice(t[a][2], t[b - 1][3]) : "");
+  const src = (a, b) => (a < b ? r.src.slice(t[a].start, t[b - 1].end) : "");
   if (sel.items.length === 0 || sel.items.some(([x, y]) => r.isOp(y - 1, "*"))) return null;
   const distinct = r.isWord(sel.k + 1, "DISTINCT", "UNIQUE");
   const same = (a, b) => src(...a).replace(/\s+/g, "").toUpperCase() === src(...b).replace(/\s+/g, "").toUpperCase();
   const column = ([x, y, alias]) => {
     if (alias !== null && alias !== undefined) return `"${alias}"`;
-    return ["id", "qid"].includes(t[y - 1][0]) && (y - 1 === x || r.isOp(y - 2, ".")) ? `"${t[y - 1][0] === "qid" ? t[y - 1][1].slice(1, -1) : t[y - 1][1].toUpperCase()}"` : null;
+    return ["id", "qid"].includes(t[y - 1].kind) && (y - 1 === x || r.isOp(y - 2, ".")) ? `"${t[y - 1].kind === "qid" ? t[y - 1].text.slice(1, -1) : t[y - 1].upper}"` : null;
   };
   // Clés : expression de l'élément désigné (position, alias) ; avec DISTINCT, colonne ora__cN
   // de l'élément (Oracle exige que la clé soit dans la liste : ORA-01791).
@@ -165,9 +165,9 @@ function correlatedTies(r, sel, count, offset) {
     let e = y;
     if (r.isWord(e - 2, "NULLS") && r.isWord(e - 1, "FIRST", "LAST")) e -= 2;
     if (r.isWord(e - 1, "ASC", "DESC")) e -= 1;
-    let i = e !== x + 1 ? -1 : t[x][0] === "num" ? Number(t[x][1]) - 1
-      : ["id", "qid"].includes(t[x][0]) ? sel.items.findIndex(([, , alias]) => alias !== null &&
-        alias === (t[x][0] === "qid" ? t[x][1].slice(1, -1) : t[x][1].toUpperCase())) : -1;
+    let i = e !== x + 1 ? -1 : t[x].kind === "num" ? Number(t[x].text) - 1
+      : ["id", "qid"].includes(t[x].kind) ? sel.items.findIndex(([, , alias]) => alias !== null &&
+        alias === (t[x].kind === "qid" ? t[x].text.slice(1, -1) : t[x].upper)) : -1;
     if (i < 0 && distinct) i = sel.items.findIndex((item) => same(item, [x, e]));
     if (distinct && !(i >= 0 && i < sel.items.length)) return null;
     const item = sel.items[i];
@@ -192,14 +192,14 @@ function correlatedTies(r, sel, count, offset) {
 function compoundRanking(r, sel) {
   const t = r.t;
   const reading = r.reading();
-  const src = (a, b) => (a < b ? r.src.slice(t[a][2], t[b - 1][3]) : "");
+  const src = (a, b) => (a < b ? r.src.slice(t[a].start, t[b - 1].end) : "");
   const start = compoundStart(r, sel);
   if (start < 0) return null;
   const first = reading.selects.find((s) => s.k >= start);
   if (!first || first.items.some(([x, y]) => r.isOp(y - 1, "*"))) return null;
-  const name = (k) => (t[k][0] === "qid" ? t[k][1].slice(1, -1) : t[k][1].toUpperCase());
+  const name = (k) => (t[k].kind === "qid" ? t[k].text.slice(1, -1) : t[k].upper);
   const columnOf = ([x, y, alias]) => (alias !== null && alias !== undefined ? alias
-    : ["id", "qid"].includes(t[y - 1][0]) && (y - 1 === x || r.isOp(y - 2, ".")) ? name(y - 1) : null);
+    : ["id", "qid"].includes(t[y - 1].kind) && (y - 1 === x || r.isOp(y - 2, ".")) ? name(y - 1) : null);
   const names = first.items.map(columnOf);
   const keys = [];
   for (const [x, y] of r.splitTop(...sel.region("ORDER", 2))) {
@@ -207,7 +207,7 @@ function compoundRanking(r, sel) {
     if (r.isWord(e - 2, "NULLS") && r.isWord(e - 1, "FIRST", "LAST")) e -= 2;
     if (r.isWord(e - 1, "ASC", "DESC")) e -= 1;
     if (e !== x + 1) return null;
-    const i = t[x][0] === "num" ? Number(t[x][1]) - 1 : ["id", "qid"].includes(t[x][0]) ? names.indexOf(name(x)) : -1;
+    const i = t[x].kind === "num" ? Number(t[x].text) - 1 : ["id", "qid"].includes(t[x].kind) ? names.indexOf(name(x)) : -1;
     if (!(i >= 0 && i < names.length)) return null;
     keys.push(`ora__c${i + 1}${e < y ? " " + src(e, y) : ""}`);
   }
@@ -234,7 +234,7 @@ function compoundStart(r, sel) {
 // n'est pas repérée : SQLite la dit inconnue.
 function correlated(r, sel) {
   const t = r.t;
-  const name = (k) => (k === null || k === undefined ? null : t[k][0] === "qid" ? t[k][1].slice(1, -1).toUpperCase() : t[k][1].toUpperCase());
+  const name = (k) => (k === null || k === undefined ? null : t[k].kind === "qid" ? t[k].text.slice(1, -1).toUpperCase() : t[k].upper);
   const inside = (k) => k > sel.k && k < sel.end;
   const local = new Set(), outer = new Set();
   for (const rel of r.reading().relations) {
@@ -243,7 +243,7 @@ function correlated(r, sel) {
     for (const n of names.filter(Boolean)) (own ? local : outer).add(n);
   }
   for (let k = sel.k + 1; k < sel.end - 1; k++) {
-    if (["id", "qid"].includes(t[k][0]) && r.isOp(k + 1, ".") && !r.isOp(k - 1, ".")) {
+    if (["id", "qid"].includes(t[k].kind) && r.isOp(k + 1, ".") && !r.isOp(k - 1, ".")) {
       const n = name(k);
       if (outer.has(n) && !local.has(n)) return true;
     }
@@ -262,7 +262,7 @@ function nullTreatment(r, k) {
       (k > 0 && r.isOp(k - 1, "."))) return null;
   const close = r.matchParen(k + 1, r.t.length);
   if (close === null) return null;
-  const fn = r.t[k][1].toUpperCase();
+  const fn = r.t[k].upper;
   const args = r.splitTop(k + 2, close);
   const treated = (m) => r.isWord(m, "IGNORE", "RESPECT") && r.isWord(m + 1, "NULLS");
   let mark = null, last = false, over = close + 1;
@@ -306,11 +306,11 @@ export function rewriteNullTreatment(sql) {
 function rewriteCalls(sql, text) {
   for (let from = 0; ;) {
     const r = new Rewriter(sql);
-    const src = (a, b) => (a < b ? r.src.slice(r.t[a][2], r.t[b - 1][3]) : "");
+    const src = (a, b) => (a < b ? r.src.slice(r.t[a].start, r.t[b - 1].end) : "");
     let k = from, call = null;
     while (k < r.t.length && !(call = nullTreatment(r, k))) k++;
     if (!call) return sql;
-    sql = sql.slice(0, r.t[k][2]) + text(r, k, call, src) + sql.slice(r.t[call.end][3]);
+    sql = sql.slice(0, r.t[k].start) + text(r, k, call, src) + sql.slice(r.t[call.end].end);
     from = k;
   }
 }
@@ -327,10 +327,10 @@ function rewriteWindows(sql) {
 // Premier appel à réécrire : { from, to, text }, null s'il n'y en a pas.
 function windowCall(r) {
   const t = r.t;
-  const src = (a, b) => (a < b ? r.src.slice(t[a][2], t[b - 1][3]) : "");
+  const src = (a, b) => (a < b ? r.src.slice(t[a].start, t[b - 1].end) : "");
   for (let k = 0; k + 1 < t.length; k++) {
     const fn = r.isWord(k, "RATIO_TO_REPORT", "COUNT", "MIN", "MAX", "SUM", "AVG", "MEDIAN") && r.isOp(k + 1, "(") &&
-      (k === 0 || !r.isOp(k - 1, ".")) ? t[k][1].toUpperCase() : null;
+      (k === 0 || !r.isOp(k - 1, ".")) ? t[k].upper : null;
     if (!fn) continue;
     const close = r.matchParen(k + 1, t.length);
     if (close === null || !r.isWord(close + 1, "OVER") || !r.isOp(close + 2, "(")) continue;
@@ -341,23 +341,23 @@ function windowCall(r) {
     if (fn === "RATIO_TO_REPORT") {
       if (distinct) continue;
       const e = src(k + 2, close);
-      return { from: t[k][2], to: t[end][3], text: `((${e}) / NULLIF(SUM(${e}) OVER (${spec}), 0))` };
+      return { from: t[k].start, to: t[end].end, text: `((${e}) / NULLIF(SUM(${e}) OVER (${spec}), 0))` };
     }
     // MEDIAN(e) OVER (…), SUM/AVG(DISTINCT e) OVER (…) : valeurs de la fenêtre recueillies par
     // json_group_array (agrégat de SQLite admis en fenêtre), calcul en JavaScript.
     if (fn === "MEDIAN") {
       if (distinct || k + 2 >= close) continue;
-      return { from: t[k][2], to: t[end][3], text: `ORA_W_MEDIAN(json_group_array(${src(k + 2, close)}) OVER (${spec}))` };
+      return { from: t[k].start, to: t[end].end, text: `ORA_W_MEDIAN(json_group_array(${src(k + 2, close)}) OVER (${spec}))` };
     }
     if (!distinct || k + 3 >= close) continue;
     const e = src(k + 3, close);
     if (fn === "SUM" || fn === "AVG") {
-      return { from: t[k][2], to: t[end][3], text: `ORA_W_${fn}_DISTINCT(json_group_array(${e}) OVER (${spec}))` };
+      return { from: t[k].start, to: t[end].end, text: `ORA_W_${fn}_DISTINCT(json_group_array(${e}) OVER (${spec}))` };
     }
-    if (fn !== "COUNT") return { from: t[k + 2][2], to: t[k + 3][2], text: "" };
+    if (fn !== "COUNT") return { from: t[k + 2].start, to: t[k + 3].start, text: "" };
     const part = spec.trim() ? `${spec} ` : "";
     return {
-      from: t[k][2], to: t[end][3],
+      from: t[k].start, to: t[end].end,
       text: `(DENSE_RANK() OVER (${part}ORDER BY ${e} ASC NULLS LAST) + ` +
         `DENSE_RANK() OVER (${part}ORDER BY ${e} DESC NULLS FIRST) - 1 - ` +
         `MAX(CASE WHEN (${e}) IS NULL THEN 1 ELSE 0 END) OVER (${spec}))`,
@@ -387,8 +387,8 @@ const NEEDS_ORDER = ["RANK", "DENSE_RANK", "ROW_NUMBER", "CUME_DIST", "PERCENT_R
 export function checkWindows(r) {
   const t = r.t;
   for (let k = 0; k + 1 < t.length; k++) {
-    if (t[k][0] !== "id" || !r.isOp(k + 1, "(") || (k > 0 && r.isOp(k - 1, "."))) continue;
-    const name = t[k][1].toUpperCase();
+    if (t[k].kind !== "id" || !r.isOp(k + 1, "(") || (k > 0 && r.isOp(k - 1, "."))) continue;
+    const name = t[k].upper;
     const close = r.matchParen(k + 1, t.length);
     if (close === null) continue;
     // Nom de table, de vue, de CTE ou de contrainte (LEAD, RANK… ne sont pas réservés), pas un appel.
@@ -420,7 +420,7 @@ export function checkWindows(r) {
         if (r.isOp(m, "(")) depth++;
         else if (r.isOp(m, ")")) depth--;
         else if (depth === 0 && r.isWord(m, ...words) && (!frame || r.isWord(m + 1, "BETWEEN", "UNBOUNDED", "CURRENT") ||
-          (m + 1 < end && t[m + 1][0] === "num"))) return true;
+          (m + 1 < end && t[m + 1].kind === "num"))) return true;
       }
       return false;
     };
