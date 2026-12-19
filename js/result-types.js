@@ -8,6 +8,7 @@ import { dateFormatSize, numberFormatSize } from "./text-sizes.js";
 const sqlType = (type, more = {}) => ({ type, size: null, precision: null, scale: null, ...more });
 const NUMBER = sqlType("NUMBER");
 const DATE = sqlType("DATE");
+const TIMESTAMP_LITERAL = sqlType("TIMESTAMP", { scale: 9 });
 const UNTYPED = sqlType("VARCHAR2", { size: 0 });
 const empty = (type) => type && { ...type, empty: true };
 const isUntyped = (t) => t?.type === "VARCHAR2" && t.size === 0;
@@ -47,6 +48,7 @@ export function resultTypes({ column, constant, subquery, cast, family }) {
     number: () => NUMBER,
     clock: () => DATE,
     date: () => DATE,
+    timestamp: ({ text }) => (/\.\d*[1-9]/.test(text) ? null : TIMESTAMP_LITERAL),   // fraction de seconde : non simulée
     string: ({ value, national }) => (national ? sqlType("NCHAR", { size: [...value].length }) : sqlType("CHAR", { size: bytes(value) })),
     sign: (node) => {
       if (node.sign === "+") return typeOf(node.operand);
@@ -95,7 +97,7 @@ export function resultTypes({ column, constant, subquery, cast, family }) {
     switch (`${families[0]} ${operators[0]} ${families[1]}`) {
       case "date + number": case "date - number": case "date + text": case "date - text": case "number + date":
         return alwaysNull(node) ? empty(DATE) : DATE;
-      case "date - date": return NUMBER;
+      case "date - date": return types.every(isDate) ? NUMBER : null;   // avec un TIMESTAMP : un intervalle
       default: return null;
     }
   }

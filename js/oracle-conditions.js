@@ -21,6 +21,7 @@ const AFTER_WHERE = ["GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "IN
 const RISKY = {
   ORA_TEXT_NUM: [0, "NUMBER"], ORA_AS_NUM: [0, "NUMBER"], ORA_TO_NUMBER: [0, "NUMBER"], ORA_ARG_NUM: [0, "NUMBER"],
   ORA_TEXT_DATE: [0, "DATE"], ORA_AS_DATE: [0, "DATE"], ORA_ARG_DATE: [0, "DATE"], ORA_TO_DATE: [0, null], ORA_DIV: [1, null],
+  ORA_BOOL: [0, null],
 };
 // Calculs où un argument de texte est converti en nombre (s + 1, ROUND(s)).
 const CALCULATIONS = ["ORA_ADD", "ORA_SUB", "ORA_MUL", "ORA_DIV", "ORA_ROUND", "ORA_TRUNC", "ORA_MOD"];

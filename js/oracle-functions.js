@@ -28,7 +28,7 @@ export const FUNCTIONS = {
   MEDIAN: agg("MEDIAN(expression)", ["MEDIAN(3)", 3]),
   VARIANCE: agg("VARIANCE(expression)", ["VARIANCE(3)", 0]),
   // Texte
-  LENGTH: f(1, 1, "LENGTH(texte)", ["LENGTH('abc')", 3]),
+  LENGTH: f(1, 1, "LENGTH(texte)", ["LENGTH('abc')", 3], { target: "ORA_LENGTH" }),
   UPPER: f(1, 1, "UPPER(texte)", ["UPPER('été')", "ÉTÉ"], { target: "ORA_UPPER" }),
   LOWER: f(1, 1, "LOWER(texte)", ["LOWER('ÉTÉ')", "été"], { target: "ORA_LOWER" }),
   INITCAP: f(1, 1, "INITCAP(texte)", ["INITCAP('jean dupont')", "Jean Dupont"], { target: "ORA_INITCAP" }),

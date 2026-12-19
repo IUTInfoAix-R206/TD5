@@ -88,6 +88,10 @@ export function oraLower(s) {
   return nonEmpty([...caseArg(s)].map((ch) => sameLength(ch, ch.toLowerCase())).join(""));
 }
 
+// LENGTH d'Oracle : caractères du texte ; un nombre est d'abord écrit comme Oracle (5, .5), alors que
+// SQLite écrit 5.0 ce que rend une fonction JavaScript.
+export const oraLength = (v) => (v === null || v === "" ? null : [...caseArg(v)].length);
+
 export function oraSubstr(s, p, length) {
   if (s === null || p === null || isGivenNull(length)) return null;
   s = text(s);

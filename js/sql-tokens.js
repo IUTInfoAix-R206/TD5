@@ -10,10 +10,46 @@
 
 import { RESERVED } from "./oracle-functions.js";
 
+// Chaîne au délimiteur choisi, où une apostrophe ne se double pas : q'[l'eau]', q'{…}', q'(…)', q'<…>',
+// q'!…!' (ou tout autre caractère, sauf un blanc) ; nq'…' : littéral national. Non refermée : jusqu'au bout.
+export const Q_STRING = "[Nn]?[Qq]'(?:\\[[\\s\\S]*?(?:\\]'|$)|\\{[\\s\\S]*?(?:\\}'|$)|\\([\\s\\S]*?(?:\\)'|$)|<[\\s\\S]*?(?:>'|$)" +
+  "|(?<delim>[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^\\s'[{(<])[\\s\\S]*?(?:\\k<delim>'|$))";
+const IS_Q_STRING = /^[Nn]?[Qq]'/;
+
+// Littéral q'…' écrit comme une chaîne ordinaire ('l''eau') ; tel quel s'il n'est pas refermé.
+function plainString(literal) {
+  if (!IS_Q_STRING.test(literal)) return literal;
+  const [, national, open, rest] = /^([Nn]?)[Qq]'([\uD800-\uDBFF][\uDC00-\uDFFF]|[\s\S])([\s\S]*)$/.exec(literal);
+  const close = ({ "[": "]", "{": "}", "(": ")", "<": ">" }[open] ?? open) + "'";
+  return rest.endsWith(close) ? `${national}'${rest.slice(0, -close.length).replace(/'/g, "''")}'` : literal;
+}
+export const isUnclosedQ = (literal) => IS_Q_STRING.test(literal);
+
+// Texte dont les littéraux q'…' et N'…', que SQLite ne lit pas, sont des chaînes ordinaires. Les autres
+// chaînes, les identifiants entre guillemets et les commentaires sont recopiés tels quels ; un mot suivi
+// d'une apostrophe n'est retiré que s'il se réduit à N.
+const ORACLE_STRINGS = new RegExp("--[^\\n]*|/\\*[\\s\\S]*?(?:\\*/|$)|'(?:[^']|'')*'?|\"(?:[^\"]|\"\")*\"?|`[^`]*`?|\\[[^\\]]*\\]?|" +
+  Q_STRING + "|[A-Za-z0-9_$#\\u00C0-\\u024F]+(?=')", "g");
+export function ordinaryStrings(sql) {
+  if (!/[NnQq]'/.test(sql)) return sql;
+  return sql.replace(ORACLE_STRINGS, (m) => (m === "N" || m === "n" ? "" : plainString(m).replace(/^[Nn](?=')/, "")));
+}
+
+// Texte de même longueur où chaque littéral q'…' est une chaîne sans apostrophe ni « ; » : pour un lecteur
+// qui ne connaît que '…' (complétion). Non refermé, il reste ouvert.
+export function maskQStrings(sql) {
+  if (!/[Qq]'/.test(sql)) return sql;
+  return sql.replace(ORACLE_STRINGS, (m) => {
+    if (!IS_Q_STRING.test(m)) return m;
+    const closed = plainString(m) !== m;
+    return `'${"_".repeat(m.length - (closed ? 2 : 1))}${closed ? "'" : ""}`;
+  });
+}
+
 export const TOKEN_RE = new RegExp(
   "(?<ws>\\s+)" +
   "|(?<comment>--[^\\n]*|/\\*[\\s\\S]*?(?:\\*/|$))" +
-  "|(?<str>(?:[Nn](?='))?'(?:[^']|'')*'?)" +   // N'…' : littéral national (NCHAR), une chaîne
+  "|(?<str>(?:[Nn](?='))?'(?:[^']|'')*'?|" + Q_STRING + ")" +   // N'…' : littéral national (NCHAR), une chaîne
   "|(?<qid>\"(?:[^\"]|\"\")*\"?|`[^`]*`?|\\[[^\\]]*\\]?)" +
   "|(?<num>(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)" +
   "|(?<id>[A-Za-z_\\u00C0-\\u024F][A-Za-z0-9_$#\\u00C0-\\u024F]*)" +
@@ -42,7 +78,7 @@ export function unquoteId(text) {
 
 // Jetons d'un texte SQL, sans blancs ni commentaires : { kind, text, upper, start, end }.
 //   kind   "id" (mot ou nom), "qid" (nom entre guillemets), "str", "num" ou "op" ;
-//   text   le jeton tel qu'écrit, upper le même en majuscules ;
+//   text   le jeton tel qu'écrit (q'[l'eau]' : 'l''eau', comme toute chaîne), upper le même en majuscules ;
 //   start, end   ses bornes [début, fin[ dans le texte.
 function tokenize(sql) {
   const toks = [];
@@ -52,7 +88,8 @@ function tokenize(sql) {
     const m = TOKEN_RE.exec(sql);
     const kind = Object.keys(m.groups).find((g) => m.groups[g] !== undefined);
     if (kind !== "ws" && kind !== "comment") {
-      toks.push({ kind, text: m[0], upper: m[0].toUpperCase(), start: m.index, end: m.index + m[0].length });
+      const text = kind === "str" ? plainString(m[0]) : m[0];
+      toks.push({ kind, text, upper: text.toUpperCase(), start: m.index, end: m.index + m[0].length });
     }
     pos = m.index + m[0].length;
   }

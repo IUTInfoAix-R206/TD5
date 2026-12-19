@@ -11,6 +11,7 @@
 //     et date : ORA-00932 ;
 //   - valeur seule à la place d'une condition (OR 'PARIS', WHERE ville) : un texte est lu comme un
 //     booléen (ORA-61800 si ce n'en est pas un), une date est refusée (ORA-61801, ORA-00920).
+//   - texte IS [NOT] TRUE | FALSE : lu comme un booléen (ORA-61800) ; date : ORA-00932, ORA-61803.
 //   Un type inconnu ne change rien.
 // Tests : scripts/test-oracle-arguments.mjs ; sous Oracle, sonde « arguments et conditions ».
 import { SqlReader } from "./query-reading.js";
@@ -32,7 +33,7 @@ export function oraBool(v, constant) {
   if (v === null || typeof v === "number") return v;
   const value = booleanOf(v);
   if (value === undefined) {
-    throw constant ? notBoolean(v) : `ORA-61800: invalid boolean literal: ${v} - une colonne ou une expression de texte, seule, ` +
+    throw constant ? notBoolean(v) : `ORA-61800: invalid boolean literal: ${v} - une colonne ou une expression de texte, seule ou devant IS TRUE, ` +
       "n'est pas une condition (sa valeur est ici « " + v + " ») : comparez-la (ville = 'LYON', ville IS NOT NULL).";
   }
   return value;
@@ -67,7 +68,7 @@ export function rewriteArguments(sql, schema) {
   if (create || r.isWord(0, "ALTER", "DROP")) return { sql };
   const types = operandTypes(r, schema);
   const wraps = [];
-  const error = checkCalls(r, types, wraps) ?? checkConditions(r, types, wraps);
+  const error = checkCalls(r, types, wraps) ?? checkTruth(r, types, wraps) ?? checkConditions(r, types, wraps);
   return error ? { error } : { sql: wraps.length ? applyWraps(sql, t, wraps) : sql };
 }
 
@@ -164,6 +165,47 @@ function caseTypes(r, k, { close, caseEdge, kindOf }, { follow, same }, wraps) {
   return kindOf(...results[0]) === null ? null : follow(results[0], results.slice(1), "DECODE");
 }
 
+// Texte écrit par l'étudiant dans [a, b[, sans parenthèses ; null si c'est autre chose.
+const literalAt = (r, [a, b]) => (b - a === 1 && r.t[a].kind === "str" ? r.t[a].text.slice(1, -1).replace(/''/g, "'") : null);
+
+// x IS [NOT] TRUE | FALSE : x, s'il est un texte, est lu comme un booléen. Dans a = 'x' IS TRUE, c'est la
+// comparaison qui est jugée : x est alors son opérande de droite, laissé tel quel.
+function checkTruth(r, { endingAt, kindOf }, wraps) {
+  for (let k = 1; k < r.t.length; k++) {
+    if (!r.isWord(k, "IS")) continue;
+    const not = r.isWord(k + 1, "NOT"), value = r.word(k + (not ? 2 : 1));
+    if (!["TRUE", "FALSE"].includes(value)) continue;
+    const span = endingAt(k - 1);
+    if (!span || r.isOp(span[0] - 1, "=", "<>", "!=", "<", ">", "<=", ">=") || r.isWord(span[0] - 1, "LIKE", "IN", "ESCAPE", "IS", "NULL")) continue;
+    const kind = family(kindOf(...span));
+    if (kind === "DATE") return dateTruth(r, span[0], not, value);
+    if (kind !== "CHAR") continue;
+    const constant = literalAt(r, span);
+    if (constant !== null && booleanOf(constant) === undefined) {
+      return `ORA-61800: invalid boolean literal: ${constant} - IS ${not ? "NOT " : ""}${value} s'emploie avec une condition ; « ${constant} » est un ` +
+        "texte : comparez-le (ville = 'LYON').";
+    }
+    wraps.push([span[0], span[1], "ORA_BOOL(", `, ${constant === null ? 0 : 1})`]);
+  }
+  return null;
+}
+
+// Date IS TRUE : comparaison refusée dans un WHERE, argument refusé ailleurs ou avec NOT.
+function dateTruth(r, start, not, value) {
+  const negated = r.isWord(start - 1, "NOT");
+  // Clause de la date : le mot qui précède, sans lire les sous-requêtes ni les CASE déjà fermés.
+  let m = start - 1;
+  for (let closed = 0; m >= 0; m--) {
+    if (r.isOp(m, ")") || r.isWord(m, "END")) closed++;
+    else if (r.isOp(m, "(") || r.isWord(m, "CASE")) closed = Math.max(0, closed - 1);
+    else if (!closed && r.isWord(m, "SELECT", "WHERE", "ON", "HAVING", "WHEN", "THEN", "ELSE", "GROUP", "ORDER")) break;
+  }
+  const hint = "une date n'est ni vraie ni fausse : comparez-la (dateDep > SYSDATE, dateDep IS NOT NULL).";
+  return not || negated || !r.isWord(m, "WHERE", "ON", "HAVING")
+    ? `ORA-61803: argument of IS ${not !== negated ? "NOT " : ""}${value} must be a column or an expression of boolean data type - ${hint}`
+    : `ORA-00932: expression (${value}) is of data type BOOLEAN, which is incompatible with expected data type DATE - ${hint}`;
+}
+
 // Valeur seule là où Oracle attend une condition.
 function checkConditions(r, { close, kindOf, startingAt }, wraps) {
   const t = r.t;
@@ -225,7 +267,7 @@ function checkConditions(r, { close, kindOf, startingAt }, wraps) {
         " - une date seule n'est pas une condition : comparez-la (dateDep > SYSDATE).";
     }
     if (kind !== "CHAR") continue;
-    const constant = span[1] - span[0] === 1 && t[span[0]].kind === "str" ? t[span[0]].text.slice(1, -1).replace(/''/g, "'") : null;
+    const constant = literalAt(r, span);
     // Toutes les conditions reliées par AND : Oracle lit la constante avant les lignes.
     if (constant !== null && booleanOf(constant) === undefined && !disjunct(k + 1)) return notBoolean(constant);
     wraps.push([span[0], span[1], "ORA_BOOL(", `, ${constant === null ? 0 : 1})`]);

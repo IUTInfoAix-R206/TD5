@@ -12,7 +12,7 @@
 // le message commence par « Erreur de syntaxe » sans code. La session (oracle-session.js) et
 // les pages SQL (engine.js) passent toutes deux par ce module.
 
-import { KEYWORDS } from "./sql-tokens.js";
+import { KEYWORDS, isUnclosedQ, ordinaryStrings } from "./sql-tokens.js";
 import { FUNCTIONS, AGGREGATES, distance, closest, argumentsError, functionError } from "./oracle-functions.js";
 import { readQuery, SqlReader } from "./query-reading.js";
 import { malformedCase } from "./case-errors.js";
@@ -575,6 +575,12 @@ function unterminated(token) {
     "n'est pas refermée (pour une apostrophe dans le texte, doublez-la : 'O''NEIL').";
 }
 
+function unclosedQ(token) {
+  const open = /'(.)/.exec(token)[1], close = { "[": "]", "{": "}", "(": ")", "<": ">" }[open] ?? open;
+  return `ORA-01756: quoted string not properly terminated - une chaîne ouverte par q'${open} se referme par ${close}' ` +
+    `(q'${open}l'eau${close}').`;
+}
+
 function invalidCharacter(token) {
   const ch = [...token].find((c) => TYPO.test(c)) ?? token[0];
   if (/[’‘]/.test(ch)) {
@@ -591,6 +597,7 @@ function invalidCharacter(token) {
 // Chaîne ou identifiant non refermé, typographie : erreurs de lecture, prioritaires sur toute autre.
 function lexicalError(q) {
   for (const { kind, text } of q.t) {
+    if (kind === "str" && isUnclosedQ(text)) return unclosedQ(text);
     if (kind === "str" && (text.length < 2 || !text.endsWith("'"))) return unterminated(text);
     if (kind === "qid" && text.startsWith('"') && (text.length < 2 || !text.endsWith('"'))) {
       return unrecognized(q, text);
@@ -787,7 +794,7 @@ function explain(sql, message, schema) {
   if (/^(ORA|SP2|PLS)-/.test(message) || message.startsWith("Requête interrompue")) return message;
   let cache = null;
   const db = () => (cache ??= schema() ?? {});
-  const code = (sql ?? "").replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
+  const code = ordinaryStrings(sql ?? "").replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, " ");
   if (/FOREIGN KEY constraint failed/i.test(message)) {
     return "ORA-02291 / ORA-02292: integrity constraint violated - clé étrangère vers une ligne absente, " +
       "ou suppression d'une ligne encore référencée.";

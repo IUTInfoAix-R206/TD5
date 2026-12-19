@@ -18,13 +18,15 @@ export class Dictionary {
       const colName = (k) => find(obj.cols, k)?.name ?? k;
       rows.User_Objects.push([key, isTable ? "TABLE" : "VIEW", obj.invalid ? "INVALID" : "VALID"]);
       rows.Tab.push([key, isTable ? "TABLE" : "VIEW", null]);
+      rows.User_Tab_Comments.push([key, isTable ? "TABLE" : "VIEW", obj.comment ?? null]);
+      for (const col of obj.cols) rows.User_Col_Comments.push([key, col.name, obj.columnComments?.[col.key] ?? null]);
       obj.cols.forEach((col, i) => {
         if (obj.undefined) {                      // vue invalide déjà lue : Oracle n'en connaît plus les types
           rows.User_Tab_Columns.push([key, col.name, "UNDEFINED", 0, null, null, "Y", i + 1, null, null]);
           return;
         }
         const required = isTable ? this.catalog.notNull(obj, col.key) : col.notNull;
-        rows.User_Tab_Columns.push([key, col.name, col.type, dataLength(col),
+        rows.User_Tab_Columns.push([key, col.name, col.type === "TIMESTAMP" ? displayType(col) : col.type, dataLength(col),
           col.precision, col.scale, required ? "N" : "Y", i + 1, null, null]);
       });
       if (!isTable) {

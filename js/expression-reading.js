@@ -3,7 +3,7 @@
 //
 // readExpression(text, start, end), text : jetons (SqlTokens, sql-tokens.js) → { kind, start, end, parentheses, … } :
 //   (parentheses : nombre de parenthèses ôtées autour, start et end sont à l'intérieur)
-//   "null" | "clock" (SYSDATE, CURRENT_DATE) | "date" (DATE '…')
+//   "null" | "clock" (SYSDATE, CURRENT_DATE) | "date" (DATE '…') | "timestamp" { text } (TIMESTAMP '…')
 //   "number" { text } | "string" { value, national } | "name" (colonne, qualifiée ou non)
 //   "concat" { operands } | "arithmetic" { operands, operators } | "sign" { sign, operand }
 //   "case" { results } | "cast" { operand, type: [start, end[ } | "subquery"
@@ -49,6 +49,7 @@ function readNode(text, start, end) {
     return node(["id", "qid"].includes(first.kind) ? "name" : "unknown");
   }
   if (end - start === 2 && text.isWord(start, "DATE") && text.t[start + 1].kind === "str") return node("date");
+  if (end - start === 2 && text.isWord(start, "TIMESTAMP") && text.t[start + 1].kind === "str") return node("timestamp", { text: text.t[start + 1].text });
   if (end - start === 3 && text.isOp(start + 1, ".")) return node("name");
   if (text.isWord(start, "CASE")) {
     const parts = readCase(text, start);

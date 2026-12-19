@@ -206,6 +206,9 @@ export function parseType(p, modify = false) {
       spec.type = "FLOAT";
       spec.precision = args.length ? args[0] : name === "REAL" ? 63 : 126;
     }
+  } else if (name === "TIMESTAMP") {
+    spec.scale = args[0] ?? 6;
+    if (spec.scale < 0 || spec.scale > 9) fail("ORA-30088: datetime/interval precision is out of range");
   } else if (TEXT_TYPES.includes(name)) {
     if (name === "VARCHAR") spec.type = "VARCHAR2";
     const fixed = name === "CHAR" || name === "NCHAR";

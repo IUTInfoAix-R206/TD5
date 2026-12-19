@@ -6,6 +6,7 @@
 // ne sert qu'à l'affichage coloré.
 
 import { FUNCTIONS as CATALOG } from "./oracle-functions.js";
+import { Q_STRING } from "./sql-tokens.js";
 
 const KEYWORDS = new Set([
   "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC",
@@ -24,12 +25,12 @@ const KEYWORDS = new Set([
 const FUNCTIONS = new Set([...Object.keys(CATALOG), "DATE"]);
 
 const TOKEN_RE = new RegExp(
-  "(--[^\\n]*|/\\*[\\s\\S]*?\\*/)" +     // 1 commentaire
-  "|((?:\\b[Nn])?'(?:[^']|'')*'|\"[^\"]*\")" + // 2 chaîne (N'…' compris)
-  "|(\\d+(?:\\.\\d+)?)" +                   // 3 nombre (sans \\b : « 2a » garde son 2)
-  "|([A-Za-z_][A-Za-z0-9_]*)" +          // 4 mot (mot-clé / fonction / identifiant)
-  "|(\\s+)" +                             // 5 espaces
-  "|([^\\w\\s])",                         // 6 ponctuation / opérateur
+  "(?<comment>--[^\\n]*|/\\*[\\s\\S]*?\\*/)" +
+  "|(?<string>(?:\\b[Nn])?'(?:[^']|'')*'|\"[^\"]*\"|\\b" + Q_STRING + ")" +   // N'…' et q'[…]' compris
+  "|(?<number>\\d+(?:\\.\\d+)?)" +       // sans \\b : « 2a » garde son 2
+  "|(?<word>[A-Za-z_][A-Za-z0-9_]*)" +    // mot-clé, fonction ou identifiant
+  "|(?<space>\\s+)" +
+  "|(?<sign>[^\\w\\s])",
   "g"
 );
 
@@ -42,17 +43,17 @@ export function highlightSQL(code) {
   TOKEN_RE.lastIndex = 0;
   let m;
   while ((m = TOKEN_RE.exec(code)) !== null) {
-    if (m[1] !== undefined) out += `<span class="tok-comment">${escapeHtml(m[1])}</span>`;
-    else if (m[2] !== undefined) out += `<span class="tok-string">${escapeHtml(m[2])}</span>`;
-    else if (m[3] !== undefined) out += `<span class="tok-number">${escapeHtml(m[3])}</span>`;
-    else if (m[4] !== undefined) {
-      const word = m[4];
+    const { comment, string, number, word, space, sign } = m.groups;
+    if (comment !== undefined) out += `<span class="tok-comment">${escapeHtml(comment)}</span>`;
+    else if (string !== undefined) out += `<span class="tok-string">${escapeHtml(string)}</span>`;
+    else if (number !== undefined) out += `<span class="tok-number">${escapeHtml(number)}</span>`;
+    else if (word !== undefined) {
       const up = word.toUpperCase();
       if (KEYWORDS.has(up)) out += `<span class="tok-keyword">${escapeHtml(word)}</span>`;
       else if (FUNCTIONS.has(up)) out += `<span class="tok-function">${escapeHtml(word)}</span>`;
       else out += escapeHtml(word);
-    } else if (m[5] !== undefined) out += m[5];
-    else if (m[6] !== undefined) out += `<span class="tok-punct">${escapeHtml(m[6])}</span>`;
+    } else if (space !== undefined) out += space;
+    else if (sign !== undefined) out += `<span class="tok-punct">${escapeHtml(sign)}</span>`;
   }
   return out;
 }

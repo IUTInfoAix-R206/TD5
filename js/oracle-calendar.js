@@ -97,9 +97,10 @@ function unitOf(unit, factors, name) {
   }
   return factor;
 }
+const roundAway = (x) => Math.sign(x) * Math.round(Math.abs(x));   // -1.5 → -2
 export function oraYmInterval(n, unit) {
   if (n === null || unit === null) return null;
-  return oraYm(Math.round(num(n) * unitOf(unit, { MONTH: 1, YEAR: 12 }, "NUMTOYMINTERVAL")));
+  return oraYm(roundAway(num(n) * unitOf(unit, { MONTH: 1, YEAR: 12 }, "NUMTOYMINTERVAL")));
 }
 export function oraDsInterval(n, unit) {
   if (n === null || unit === null) return null;
@@ -145,10 +146,13 @@ export function oraSub(a, b) {
   if (db !== null) throw "ORA-00932: inconsistent datatypes: expected NUMBER got DATE";
   return addDecimal(num(a), -num(b));
 }
+// Intervalle multiplié ou divisé : nombre entier de mois, tronqué vers zéro.
+const wholeMonths = (x) => oraYm(Math.trunc(snap(x)));
+
 export function oraMul(a, b) {
   if (a === null || b === null) return null;
   const months = ymOf(a) ?? ymOf(b);
-  if (months !== null) return oraYm(months * num(ymOf(a) !== null ? b : a));
+  if (months !== null) return wholeMonths(months * num(ymOf(a) !== null ? b : a));
   if (asDate(a) !== null || asDate(b) !== null) {
     throw "ORA-00932: inconsistent datatypes: expected NUMBER got DATE";
   }
@@ -161,7 +165,17 @@ export function oraDiv(a, b) {
   if (asDate(a) !== null || asDate(b) !== null) {
     throw "ORA-00932: inconsistent datatypes: expected NUMBER got DATE";
   }
+  const months = ymOf(a);
+  if (ymOf(b) !== null) {
+    throw months === null ? "ORA-30081: invalid data type for datetime/interval arithmetic - un nombre ne se divise pas par un intervalle."
+      : "ORA-00932: expression is of data type INTERVAL YEAR TO MONTH, which is incompatible with expected data type NUMBER - " +
+        "un intervalle se divise par un nombre.";
+  }
   const d = num(b);
+  if (months !== null) {
+    if (d === 0) throw "ORA-01884: divisor is equal to zero";
+    return wholeMonths(months / d);
+  }
   if (d === 0) throw "ORA-01476: divisor is equal to zero";
   return snap(num(a) / d);
 }

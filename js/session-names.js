@@ -17,13 +17,13 @@ export function displayType(col) {
     const precision = col.precision ?? 38;
     return col.scale ? `NUMBER(${precision},${col.scale})` : `NUMBER(${precision})`;
   }
-  return kind === "TIMESTAMP" ? "TIMESTAMP(6)" : kind;
+  return kind === "TIMESTAMP" ? `TIMESTAMP(${col.scale})` : kind;   // scale : chiffres après la seconde
 }
 
 export function dataLength(col) {
   // Base en AL32UTF8 : 4 octets par caractère pour une taille en caractères (VARCHAR2(10 CHAR)).
   if (col.size !== null) return col.type === "NCHAR" || col.type === "NVARCHAR2" ? col.size * 2 : col.size * (col.chars ? 4 : 1);
-  return { DATE: 7, TIMESTAMP: 11, CLOB: 4000, BINARY_FLOAT: 4, BINARY_DOUBLE: 8 }[col.type] ?? 22;
+  return { DATE: 7, TIMESTAMP: col.scale === 0 ? 7 : 11, CLOB: 4000, BINARY_FLOAT: 4, BINARY_DOUBLE: 8 }[col.type] ?? 22;
 }
 
 export function family(col) {

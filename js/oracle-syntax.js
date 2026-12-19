@@ -8,6 +8,7 @@
 // - IS suivi d'autre chose que [NOT] NULL, TRUE, FALSE… (IS '', IS 'Lyon') : ORA-00908 ; ISNULL et
 //   NOTNULL de SQLite et PostgreSQL : ORA-03049 (ORA-02000 dans un CASE WHEN) ; x NOT NULL : ORA-00920 ;
 // - « * » en argument d'une autre fonction que COUNT, ou COUNT(DISTINCT *) : ORA-00936 ;
+// - deux chaînes accolées ('a'q'[b]', 'a'N'b') : ORA-00923 ;
 // - DISTINCT après une expression du SELECT (« COUNT DISTINCT a ») : ORA-00923 ;
 // - UNION, INTERSECT, MINUS non suivi d'un SELECT : ORA-00928 ;
 // - INNER, LEFT, RIGHT, FULL, CROSS sans JOIN après une table et son alias : ORA-02000 (NATURAL :
@@ -51,8 +52,14 @@ const misspelt = (r, m) => r.t[m]?.kind === "id" && distance(r.t[m].upper, "JOIN
   ? ` (${r.t[m].text} : vouliez-vous dire JOIN ?)` : "";
 
 export function checkSyntax(r) {
-  return continuation(r) ?? parentheses(r) ?? missingOperand(r) ?? missingLeft(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
+  return continuation(r) ?? joinedStrings(r) ?? parentheses(r) ?? missingOperand(r) ?? missingLeft(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
     misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? emptyList(r) ?? tupleArity(r) ?? subqueryThenList(r);
+}
+
+// 'a'q'[b]' : la traduction les écrirait 'a''b', une seule chaîne pour SQLite.
+function joinedStrings(r) {
+  const joined = r.t.some((x, k) => x.kind === "str" && r.t[k + 1]?.kind === "str" && x.end === r.t[k + 1].start);
+  return joined ? "ORA-00923: FROM keyword not found where expected - deux chaînes se suivent : reliez-les par ||, ou séparez-les par une virgule." : null;
 }
 
 function continuation(r) {

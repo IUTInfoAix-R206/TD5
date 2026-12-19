@@ -1,6 +1,6 @@
 // session-database.js - accès de la session à SQLite : exécuter un texte SQLite, et y traduire un texte Oracle.
 
-import { withoutNational, collect } from "./execute.js";
+import { collect } from "./execute.js";
 import { rewriteArguments } from "./oracle-arguments.js";
 import { deferConversions } from "./oracle-conditions.js";
 import { expandJoinStars } from "./oracle-headers.js";
@@ -9,6 +9,7 @@ import { scalarHeader } from "./oracle-scalar.js";
 import { translateOracle } from "./oracle-translate.js";
 import { rewriteMixedOperands, rewriteDateOperands, rewriteBlankPadded, TYPES } from "./oracle-types.js";
 import { SessionError, fail } from "./session-errors.js";
+import { ordinaryStrings } from "./sql-tokens.js";
 
 export class Database {
   constructor(db, catalog) {
@@ -22,7 +23,7 @@ export class Database {
   sql(text) {
     let stmt = null;
     try {
-      stmt = this.db.prepare(withoutNational(text));
+      stmt = this.db.prepare(ordinaryStrings(text));
       const rows = collect(stmt, this.spent);
       return [stmt.getColumnNames().map(scalarHeader), rows];
     } catch (e) {

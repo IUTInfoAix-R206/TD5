@@ -22,6 +22,8 @@ export const DICTIONARY = [
   ["User_Indexes", ["index_Name", "index_Type", "table_Name", "table_Type", "uniqueness", "status"]],
   ["User_Ind_Columns", ["index_Name", "table_Name", "column_Name", "column_Position", "descend"]],
   ["User_Views", ["view_Name", "text"]],
+  ["User_Tab_Comments", ["table_Name", "table_Type", "comments"]],
+  ["User_Col_Comments", ["table_Name", "column_Name", "comments"]],
   // TAB : tables et vues de l'utilisateur (vue historique d'Oracle).
   ["Tab", ["tname", "tabtype", "clusterid"]],
 ];

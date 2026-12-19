@@ -95,6 +95,49 @@ export function oraMod(a, b) {
   return scale > 1 && Number.isSafeInteger(x) && Number.isSafeInteger(y) ? (x % y) / scale + 0 : m % n + 0;   // + 0 : pas de -0
 }
 
+// Fonctions mathématiques d'Oracle, à la place de celles de SQLite, qui rendent NULL hors de leur
+// domaine (POWER(-8, 0.5), SQRT(-1), LN(0)) ou au-delà de 1e126 : Oracle les refuse. NULL rend NULL.
+function within(x, inside, rule) {
+  if (!inside) throw `ORA-01428: Argument ${numText(x)} is out of range. - ${rule}`;
+}
+// Résultat calculé en flottant : 2.9999999999999996 → 3 (snap).
+function computed(x) {
+  if (Math.abs(x) >= 1e126) throw "ORA-01426: numeric overflow";
+  return Math.abs(x) < 1e-130 ? 0 : snap(x);
+}
+const onNumbers = (compute) => (...args) => (args.includes(null) ? null : computed(compute(...args.map(num))));
+const power = onNumbers((x, y) => {
+  within(x, x >= 0 || Number.isInteger(y), "un nombre négatif n'a pas de puissance d'exposant non entier (sa racine carrée n'existe pas).");
+  return x ** y;
+});
+const root = onNumbers((x) => {
+  within(x, x >= 0, "un nombre négatif n'a pas de racine carrée.");
+  return Math.sqrt(x);
+});
+const positive = (x) => within(x, x > 0, "un logarithme ne se calcule que sur un nombre strictement positif.");
+const naturalLog = onNumbers((x) => {
+  positive(x);
+  return Math.log(x);
+});
+const logarithm = onNumbers((base, x) => {
+  positive(base);
+  within(base, base !== 1, "la base d'un logarithme ne peut pas être 1.");
+  positive(x);
+  return base === 10 ? Math.log10(x) : base === 2 ? Math.log2(x) : Math.log(x) / Math.log(base);
+});
+const arc = (compute) => onNumbers((x) => {
+  within(x, Math.abs(x) <= 1, "un sinus ou un cosinus est entre -1 et 1.");
+  return compute(x);
+});
+const [exponential, arcSine, arcCosine, hyperbolicSine, hyperbolicCosine] =
+  [onNumbers(Math.exp), arc(Math.asin), arc(Math.acos), onNumbers(Math.sinh), onNumbers(Math.cosh)];
+// Nom SQL → fonction (sql.js en lit le nombre de paramètres).
+export const MATH_FUNCTIONS = {
+  power: (x, y) => power(x, y), log: (base, x) => logarithm(base, x), sqrt: (x) => root(x), ln: (x) => naturalLog(x),
+  exp: (x) => exponential(x), asin: (x) => arcSine(x), acos: (x) => arcCosine(x),
+  sinh: (x) => hyperbolicSine(x), cosh: (x) => hyperbolicCosine(x),
+};
+
 export const oraToNumber = (v) => (v === null ? null : num(v));
 
 // Arrondi décimal exact (demi vers l'infini) à n décimales sur les chiffres : [ent, frac].

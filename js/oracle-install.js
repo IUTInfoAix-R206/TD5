@@ -18,10 +18,10 @@ import {
 import { oraRecursiveCycle, oraSearchKey } from "./oracle-recursive.js";
 import {
   oraConcat, oraTrim, oraReplace, oraLtrim, oraRtrim, oraLpad, oraRpad, oraInitcap, oraUpper, oraLower,
-  oraSubstr, oraRegexpLike, oraInstr, oraCastText,
+  oraSubstr, oraLength, oraRegexpLike, oraInstr, oraCastText,
 } from "./oracle-text.js";
 import { oraNumText, oraTextNum } from "./oracle-types.js";
-import { oraSnap, oraNvl, oraNvl2, oraMod, oraToNumber, oraGiven, oraNumIn } from "./oracle-values.js";
+import { oraSnap, oraNvl, oraNvl2, oraMod, oraToNumber, oraGiven, oraNumIn, MATH_FUNCTIONS } from "./oracle-values.js";
 
 // ORA_LOOP(n) : 1, ou ORA-01436 si une requête hiérarchique sans NOCYCLE a rencontré une boucle.
 export function oraLoop(n) {
@@ -94,7 +94,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian, ORA_W_NTH: oraWindowNth,
   ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_MUL: oraMul, ORA_SNAP: oraSnap, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,
-  ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_UPPER: oraUpper, ORA_LOWER: oraLower, ORA_SUBSTR: oraSubstr,
+  ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_UPPER: oraUpper, ORA_LOWER: oraLower, ORA_SUBSTR: oraSubstr, ORA_LENGTH: oraLength,
   ORA_INSTR: oraInstr, ORA_TO_NUMBER: oraToNumber, ORA_TO_CHAR: oraToChar,
   ORA_TO_DATE: oraToDate, ORA_TO_CHAR_NLS: oraToCharNls, ORA_TO_DATE_NLS: oraToDateNls, ORA_ADD_MONTHS: oraAddMonths,
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,
@@ -109,6 +109,7 @@ export const ORACLE_FUNCTIONS = {
 export function registerOracleFunctions(db) {
   for (const [name, fn] of Object.entries(ORACLE_FUNCTIONS)) db.create_function(name, fn);
   db.create_function("ORA_SYSDATE", oraSysdate);
+  for (const [name, fn] of Object.entries(MATH_FUNCTIONS)) db.create_function(name, fn);
   // Remplace la fonction median de sql.js, qui lit une date comme un nombre (2024).
   db.create_aggregate("median", {
     init: () => [],

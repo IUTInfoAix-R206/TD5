@@ -199,6 +199,9 @@ export class Session {
       if (p.accept("INDEX")) return this.ddl(() => this.ddlRunner.dropIndex(p));
     } else if (p.accept("TRUNCATE")) {
       if (p.accept("TABLE")) return this.ddl(() => this.ddlRunner.truncate(p));
+    } else if (p.accept("COMMENT")) {
+      const comment = this.ddlRunner.readComment(p);   // erreur de syntaxe : la transaction reste ouverte
+      return this.ddl(() => this.ddlRunner.comment(comment));
     } else if (p.peek("DECLARE")) {
       fail(`${NOT_SIMULATED}bloc PL/SQL avec DECLARE`);
     } else if (p.peek("MERGE")) {
@@ -281,7 +284,7 @@ export class Session {
       if (p.isWord(a, "SELECT", "WITH")) {
         fail("ORA-06550: PLS-00428: an INTO clause is expected in this SELECT statement");
       }
-      if (p.isWord(a, "CREATE", "ALTER", "DROP", "TRUNCATE", "DESC", "DESCRIBE")) {
+      if (p.isWord(a, "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMENT", "DESC", "DESCRIBE")) {
         fail("ORA-06550: PLS-00103 - pas de LDD ni de commande SQL*Plus dans un bloc");
       }
       if (!p.isWord(a, "INSERT", "UPDATE", "DELETE", "COMMIT", "ROLLBACK", "SAVEPOINT", "NULL")) {

@@ -162,7 +162,7 @@ export function dateItems(sql, schema) {
 //   - date lue comme un texte (LIKE, ||, CONCAT, SUBSTR, LENGTH, UPPER…, TO_DATE d'une date)
 //     ou affectée à une colonne de texte (SET) : ORA_TO_CHAR(date, NULL).
 // Appliquée après la traduction (noms ORA_*, littéral DATE '…' traduit en ('…')).
-const TEXT_FIRST = ["ORA_SUBSTR", "LENGTH", "UPPER", "LOWER", "ORA_UPPER", "ORA_LOWER", "ORA_INSTR", "ORA_REPLACE", "ORA_LTRIM", "ORA_RTRIM",
+const TEXT_FIRST = ["ORA_SUBSTR", "ORA_LENGTH", "UPPER", "LOWER", "ORA_UPPER", "ORA_LOWER", "ORA_INSTR", "ORA_REPLACE", "ORA_LTRIM", "ORA_RTRIM",
   "ORA_LPAD", "ORA_RPAD", "ORA_INITCAP", "INITCAP", "ORA_TO_DATE"];
 const DATE_CALLS = ["ORA_SYSDATE", "ORA_TO_DATE", "ORA_ADD_MONTHS", "ORA_LAST_DAY", "NEXT_DAY", "ORA_NEXT_DAY", "ORA_CAST_DATE"];
 const DATE_OF_FIRST = ["ORA_TRUNC", "ORA_ROUND", "MIN", "MAX", "MEDIAN", "ORA_NVL", "COALESCE", "ORA_AS_DATE"];
@@ -351,7 +351,7 @@ export function oraTextNum(v) {
     "convertit alors chaque texte lu en nombre. Comparez des valeurs de même type (vérifiez les colonnes citées).";
 }
 
-const NUMBER_CALLS = new Set(["COUNT", "SUM", "AVG", "TOTAL", "LENGTH", "INSTR", "ORA_INSTR", "ABS", "SIGN", "CEIL", "FLOOR",
+const NUMBER_CALLS = new Set(["COUNT", "SUM", "AVG", "TOTAL", "ORA_LENGTH", "INSTR", "ORA_INSTR", "ABS", "SIGN", "CEIL", "FLOOR",
   "POWER", "SQRT", "EXP", "LN", "LOG", "ORA_MOD", "ORA_MUL", "ORA_DIV", "ORA_SNAP", "ORA_TO_NUMBER", "ORA_AS_NUM",
   "ORA_TEXT_NUM", "ORA_EXTRACT", "ORA_MONTHS_BETWEEN", "RANK", "DENSE_RANK", "ROW_NUMBER", "NTILE"]);
 const CHAR_CALLS = new Set(["ORA_TO_CHAR", "ORA_TO_CHAR_NLS", "ORA_CONCAT", "CONCAT", "ORA_SUBSTR", "SUBSTR", "ORA_UPPER", "ORA_LOWER",
@@ -1515,6 +1515,18 @@ function intervalCalls(r) {
   return null;
 }
 
+// L'élément [a, b[ d'un SELECT est-il un intervalle : INTERVAL '3' MONTH, multiplié ou divisé par des nombres ?
+// Son unité (DAY) en fin d'élément est lue comme un alias : elle suit b.
+function isInterval(r, a, b) {
+  let found = false;
+  for (let k = a; k < b; k++) {
+    const next = r.isWord(k, "INTERVAL") && r.t[k + 1]?.kind === "str" ? r.interval(k, r.t.length)?.nxt : undefined;
+    if (next !== undefined) { found = true; k = next - 1; continue; }
+    if (r.t[k].kind !== "num" && !r.isOp(k, "(", ")", "*", "/")) return false;
+  }
+  return found;
+}
+
 // Littéral INTERVAL mal employé : ajouté à un nombre littéral (ORA-30081), ou comparé à autre chose
 // qu'un intervalle (ORA-00932) : sous Oracle, date - date est un nombre de jours. Rien n'est refusé
 // si la comparaison ou le schéma parle de TIMESTAMP, dont la différence est un intervalle.
@@ -1525,9 +1537,7 @@ function intervalChecks(r, schema) {
   if (!t.some((x, k) => r.isWord(k, "INTERVAL") && t[k + 1]?.kind === "str")) return null;
   for (const sel of r.reading().selects) {
     for (const [a, b] of sel.items) {
-      // L'unité (DAY) en fin d'élément est lue comme un alias : elle suit b.
-      const end = r.isWord(a, "INTERVAL") && t[a + 1]?.kind === "str" ? r.interval(a, t.length)?.nxt : undefined;
-      if (end !== undefined && end >= b) {
+      if (isInterval(r, a, b)) {
         return "non simulé : l'affichage d'un intervalle (+02 00:00:00). Ajoutez-le à une date (date + INTERVAL '2' DAY), " +
           "ou affichez un nombre de jours.";
       }

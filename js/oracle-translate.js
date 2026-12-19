@@ -56,6 +56,9 @@ const FLOATING = ["SUM", "AVG", "POWER"];
 // avec un texte se fait en nombre (q * 4 = '12').
 const numeric = (call) => `CAST(${call} AS NUMERIC)`;
 
+// Traduction d'un intervalle d'années ou de mois, seul, multiplié (sans le CAST d'un nombre) ou divisé.
+const INTERVAL = /^(?:\(\s*|ORA_DIV\()*(?:ORA_YM|ORA_MUL\()/;
+
 const NUMBER_TYPES = ["NUMBER", "NUMERIC", "DECIMAL", "DEC"];
 const FLOAT_TYPES = ["FLOAT", "REAL", "DOUBLE", "BINARY_DOUBLE", "BINARY_FLOAT"];
 
@@ -305,7 +308,7 @@ class Rewriter extends SqlReader {
           const left = merged[merged.length - 1];
           const call = op in WRAP ? `${WRAP[op]}(${left}, ${item})` : `${left}${g1}${op}${g2}${item}`;
           // 2 * INTERVAL '1' MONTH reste un intervalle, pas un nombre.
-          const interval = [left, item].some((x) => x.startsWith("ORA_YM") || x.startsWith("ORA_MUL("));
+          const interval = [left, item].some((x) => INTERVAL.test(x));
           merged[merged.length - 1] = op === "*" && !interval ? numeric(call) : call;
         } else {
           kept.push([op, g1, g2]);

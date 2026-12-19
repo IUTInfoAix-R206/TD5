@@ -117,6 +117,19 @@ export class ColumnReader {
     return items;
   }
 
+  // Type d'une colonne de vue qui rend telle quelle une colonne de sa requête, (c) ou +c, avec son NOT NULL ;
+  // null pour une autre expression. Sous ROLLUP, CUBE ou GROUPING SETS, les sous-totaux la rendent nullable.
+  bareColumn(p, item, sources) {
+    if (item.origin || p.t.slice(p.k, p.end).some((_, i) => p.isWord(p.k + i, "ROLLUP", "CUBE", "GROUPING"))) return null;
+    let node = readExpression(p, item.start, item.end);
+    while (node.kind === "sign" && node.sign === "+") node = node.operand;
+    const origin = node.kind === "name" ? this.columnAt(p, node.start, node.end, sources) : null;
+    if (!origin) return null;
+    const [table, col, completed] = origin;
+    return { ...copyOf(col), notNull: !completed && (table.cons ? this.catalog.notNull(table, col.key) : Boolean(col.notNull)),
+      ...(col.empty ? { empty: true } : {}) };
+  }
+
   // [table, colonne, côté complété] si [x, y) n'est qu'une colonne (col ou alias.col) d'une
   // source du FROM (le nom de la table n'est plus utilisable quand elle a un alias).
   columnAt(p, x, y, sources) {

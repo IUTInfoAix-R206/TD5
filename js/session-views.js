@@ -247,7 +247,7 @@ export class ViewReader {
   }
 
   // Types des colonnes d'une opération ensembliste, relevés sous Oracle : un nombre ne garde que la
-  // précision commune à toutes les branches, un texte prend la plus grande taille (CHAR si toutes
+  // précision commune à toutes les branches, un TIMESTAMP la plus grande, un texte prend la plus grande taille (CHAR si toutes
   // ont le même). null si une branche n'est pas lue.
   unionTypes(p, main, keys, ctes) {
     const cuts = [main];
@@ -266,6 +266,7 @@ export class ViewReader {
       const same = cols.every((c) => c.type === first.col.type && c.size === first.col.size && c.precision === first.col.precision && c.scale === first.col.scale);
       if (same) return { col: first.col, notNull: false };
       if (first.col.type === "NUMBER") return { col: { ...first.col, precision: null, scale: null }, notNull: false };
+      if (cols.every((c) => c.type === "TIMESTAMP")) return { col: { ...first.col, scale: Math.max(...cols.map((c) => c.scale)) }, notNull: false };
       if (first.col.size === null || cols.some((c) => c.size === null)) return first;
       return { col: { ...first.col, type: "VARCHAR2", size: Math.max(...cols.map((c) => c.size)) }, notNull: false };
     });
