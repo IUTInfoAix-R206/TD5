@@ -16,6 +16,7 @@ import { hourOnly } from "./oracle-calendar.js";
 import { runOracle } from "./oracle-run.js";
 import { runSessionAnswer, hasDdl, runDdlScript } from "./session-grade.js";
 import { executeAll } from "./execute.js";
+import { load } from "./load.js";
 
 let SQL = null;
 let snapshot = null;
@@ -25,8 +26,8 @@ let oracleScript = null;
 export async function initEngine(schemaUrl, insertUrl, loaded = null) {
   SQL = loaded ?? await initSqlJs({ locateFile: (f) => "vendor/sqljs/" + f });
   const [schema, insert] = await Promise.all([
-    fetch(schemaUrl).then((r) => r.text()),
-    fetch(insertUrl).then((r) => r.text()),
+    load(schemaUrl).then((r) => r.text()),
+    load(insertUrl).then((r) => r.text()),
   ]);
   const db = new SQL.Database();
   setupOracle(db); // fonctions ORA_* (les données en appellent) et table DUAL
@@ -41,7 +42,7 @@ export async function initEngine(schemaUrl, insertUrl, loaded = null) {
 // Script Oracle des données : point de départ de chaque session (questions LDD/LMD, et LDD
 // saisi dans une requête, voir runQueryTranslated).
 export async function initSession(oracleUrl) {
-  oracleScript = await fetch(oracleUrl).then((r) => r.text());
+  oracleScript = await load(oracleUrl).then((r) => r.text());
 }
 
 // Exécute une réponse LDD/LMD : voir session-grade.js.

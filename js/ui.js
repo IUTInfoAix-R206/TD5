@@ -29,6 +29,12 @@ export function button(text, onClick, cls = "", attrs = {}) {
   return b;
 }
 
+// Chargement manqué : ce qui n'est pas arrivé, et un bouton pour recharger la page.
+export const reloadNotice = (what) => el("div", { class: "fatal", attrs: { role: "alert" } }, [
+  el("p", { text: `${what} Vérifiez votre connexion, puis rechargez la page.` }),
+  button("Recharger la page", () => location.reload()),
+]);
+
 // ── Taille du texte ─────────────────────────────────────────────────────────
 
 const ZOOMS = [100, 125, 150, 175, 200]; // taille du texte, en %

@@ -6,7 +6,8 @@ import { natureOf } from "./nature.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { createEditor } from "./editor.js";
 import { queryFeedback, sessionFeedback, errorFeedback, renderFeedback, feedbackText, resultText, stepsText } from "./feedback.js";
-import { el, debounce, renderTable, renderSteps, zoomButtons, barTitle, statementNode } from "./ui.js";
+import { el, debounce, renderTable, renderSteps, zoomButtons, barTitle, statementNode, reloadNotice } from "./ui.js";
+import { load } from "./load.js";
 
 let questions = null;
 let store = null;
@@ -153,7 +154,7 @@ async function renderSchemaPanel(root) {
   details.appendChild(pre);
   root.appendChild(details);
   try {
-    const text = await fetch(questions.database.schemaFile).then((r) => r.text());
+    const text = await load(questions.database.schemaFile).then((r) => r.text());
     pre.textContent = upcaseSql(text.trim());
   } catch {
     pre.textContent = "(schéma indisponible)";
@@ -477,9 +478,9 @@ function updateProgress() {
 async function main() {
   const root = document.getElementById("app");
   try {
-    questions = await fetch("questions.json").then((r) => r.json());
+    questions = await load("questions.json").then((r) => r.json());
   } catch {
-    root.appendChild(el("p", { class: "fatal", text: "Impossible de charger questions.json." }));
+    root.replaceChildren(reloadNotice("Les questions ne sont pas arrivées."));
     return;
   }
   mode = questions.mode || "sql";
@@ -516,7 +517,7 @@ async function main() {
   page.appendChild(main);
 
   let failure = null;
-  const status = el("p", { class: "engine-status", text: "Chargement de SQLite (WASM)…" });
+  const status = el("div", { class: "engine-status", text: "Chargement de SQLite (WASM)…" });
   page.appendChild(status);
   try {
     await initEngine({ ...questions.database, mode });
@@ -526,8 +527,7 @@ async function main() {
   } catch (e) {
     failure = e;
     status.className = "engine-status fatal";
-    status.textContent = "Échec du chargement de SQLite : " + (e.message || e)
-      + " (la page doit être servie en http(s), pas ouverte via file://).";
+    status.replaceChildren(reloadNotice(`La base n'a pas pu être chargée : ${e.message || e}.`));
   }
   // Progression affichée une fois les réponses enregistrées réévaluées, puis à chaque verdict.
   updateProgress();
@@ -535,4 +535,8 @@ async function main() {
   if (failure) setFailed(failure); else setReady();
 }
 
-main().catch((e) => { setFailed(e); throw e; }); // page en défaut : rien ne reste en attente
+main().catch((e) => { // page en défaut : elle le dit, et rien ne reste en attente
+  document.getElementById("app").prepend(reloadNotice("La page n'a pas pu s'afficher en entier."));
+  setFailed(e);
+  throw e;
+});
