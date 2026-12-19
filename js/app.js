@@ -5,7 +5,7 @@ import { makeSheet } from "./sheet.js";
 import { natureOf } from "./nature.js";
 import { makeStore, buildExport, parseExport, downloadText, exportFilename } from "./store.js";
 import { createEditor } from "./editor.js";
-import { queryFeedback, sessionFeedback, errorFeedback, renderFeedback } from "./feedback.js";
+import { queryFeedback, sessionFeedback, errorFeedback, renderFeedback, feedbackText, resultText, stepsText } from "./feedback.js";
 import { el, debounce, renderTable, renderSteps, zoomButtons, barTitle, statementNode } from "./ui.js";
 
 let questions = null;
@@ -30,9 +30,29 @@ function upcaseSql(text) {
 }
 
 // Attend le résultat d'une exécution ; ne le signale que si l'attente se remarque.
-async function waiting(resultEl, promise) {
-  const slow = setTimeout(() => resultEl.replaceChildren(el("p", { class: "q-partial", text: "Exécution en cours…" })), 300);
+async function waiting(resultEl, promise, text = "Exécution en cours…") {
+  const slow = setTimeout(() => resultEl.replaceChildren(el("p", { class: "q-partial", text })), 300);
   try { return await promise; } finally { clearTimeout(slow); }
+}
+
+// Page prête : base chargée et réponses enregistrées réévaluées (les verrous en dépendent). Une
+// exécution demandée avant attend ce moment au lieu d'échouer ; si le chargement échoue, elle le dit.
+const LOAD_FAILED = "La base n'a pas pu être chargée : rechargez la page.";
+let setReady, setFailed;
+const ready = new Promise((resolve, reject) => { setReady = resolve; setFailed = reject; });
+ready.catch(() => {}); // l'échec est affiché par main(), puis par chaque exécution demandée
+const whenReady = (resultEl) =>
+  waiting(resultEl, ready, "Chargement de la base… Votre requête partira dès qu'elle sera prête.");
+
+// Annonces aux lecteurs d'écran (zone invisible) : un résumé, jamais la table entière. Chacune est
+// ajoutée puis retirée : deux questions finies ensemble sont lues toutes les deux, et une annonce
+// identique à la précédente est relue.
+const ANNOUNCED_MS = 10000;
+const announcer = el("div", { class: "sr-only", attrs: { role: "status", "aria-atomic": "false" } });
+function announce(text) {
+  const line = el("p", { text });
+  announcer.appendChild(line);
+  setTimeout(() => line.remove(), ANNOUNCED_MS);
 }
 
 // ── Rendu de l'en-tête ──────────────────────────────────────────────────────
@@ -213,7 +233,7 @@ function renderHowItWorks(root) {
   const savePg = debounce((text) => store.saveDraft(text), 400);
   const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   const pg = createEditor({
-    mode, text: store.loadDraft(), rows: 5, getSchema, onChange: savePg, onRun: () => runPg(), runButton: runBtn,
+    mode, text: store.loadDraft(), rows: 5, label: "Terrain d'essai", getSchema, onChange: savePg, onRun: () => runPg(), runButton: runBtn,
     placeholder: isAlg ? "Écrivez une expression algébrique à tester…" : "Écrivez une requête SQL à tester…",
   });
   const resultEl = el("div", { class: "q-result" });
@@ -232,11 +252,15 @@ function renderHowItWorks(root) {
     if (!input) { resultEl.replaceChildren(); return; }
     pgRunning = true;
     try {
+      try { await whenReady(resultEl); } catch { throw new Error(LOAD_FAILED); }
       const { result, sql } = await waiting(resultEl, tryRun(input));
       resultEl.replaceChildren(renderTable(result));
       if (sqlPre) sqlPre.textContent = sql ?? "";
+      announce("Terrain d'essai : " + resultText(result));
     } catch (e) {
-      resultEl.replaceChildren(el("div", { class: "sql-error", text: String(e && e.message || e) }));
+      const text = String(e && e.message || e);
+      resultEl.replaceChildren(el("div", { class: "sql-error", text }));
+      announce("Terrain d'essai : " + text);
     } finally { pgRunning = false; }
   }
 
@@ -295,7 +319,7 @@ function renderQuestion(container, question) {
   // Éditeur commun (editor.js) : la réponse va dans la feuille à chaque changement.
   const runBtn = el("button", { class: "btn btn-run", text: "Exécuter ▶" });
   const editor = createEditor({
-    mode, text: state.answers[question.id] || "", rows: 4, getSchema, runButton: runBtn,
+    mode, text: state.answers[question.id] || "", rows: 4, label: `Réponse à la question ${question.num}`, getSchema, runButton: runBtn,
     placeholder: mode === "algebra" ? "Écrivez votre expression algébrique ici…" : "Écrivez votre requête SQL ici…",
     onChange: (text) => sheet.edit(question.id, text),
     onRun: () => run(),
@@ -320,6 +344,8 @@ function renderQuestion(container, question) {
     lockEl.textContent = left.length ? `🔒 Réussissez d'abord ${questionList(left)}.` : "";
   }
 
+  const sayLocked = () => say(`Réussissez d'abord ${questionList(sheet.missing(question.id))}.`);
+
   function setStatus(exact) {
     status.textContent = exact ? "✓ Exacte" : "";
     status.className = "q-status " + (exact ? "ok" : "");
@@ -329,24 +355,33 @@ function renderQuestion(container, question) {
   let slow = null;
   function stopWaiting() { clearTimeout(slow); slow = null; }
 
+  const say = (text) => announce(`Question ${question.num} : ${text}`);
+  function showFeedback(feedback) {
+    feedbackEl.replaceChildren(renderFeedback(feedback));
+    say(feedbackText(feedback));
+  }
+
   // Résultat d'une exécution demandée (cause « exécution »).
   function showRun(v) {
     const d = v.detail;
     if (!d || v.state === "verrouillée") {
       resultEl.replaceChildren();
       feedbackEl.replaceChildren();
+      if (v.state === "verrouillée") sayLocked();
     } else if (d.changed) {
+      const text = "La réponse a changé pendant l'exécution : exécutez-la de nouveau.";
       resultEl.replaceChildren();
-      feedbackEl.replaceChildren(el("p", { class: "q-partial", text: "La réponse a changé pendant l'exécution : exécutez-la de nouveau." }));
+      feedbackEl.replaceChildren(el("p", { class: "q-partial", text }));
+      say(text);
     } else if (d.internalError || d.compileError) {
       resultEl.replaceChildren();
-      feedbackEl.replaceChildren(renderFeedback(errorFeedback(d.internalError ? "Erreur interne : " + d.internalError : d.compileError)));
+      showFeedback(errorFeedback(d.internalError ? "Erreur interne : " + d.internalError : d.compileError));
     } else if (d.steps) {
       resultEl.replaceChildren(renderSteps(d.steps));
-      feedbackEl.replaceChildren(renderFeedback(sessionFeedback(question, d.g)));
+      showFeedback(sessionFeedback(question, d.g));
     } else {
       resultEl.replaceChildren(renderTable(d.result));
-      feedbackEl.replaceChildren(renderFeedback(queryFeedback(question, d.g)));
+      showFeedback(queryFeedback(question, d.g));
     }
   }
 
@@ -355,7 +390,7 @@ function renderQuestion(container, question) {
   function showInternalError(e) {
     console.error(e);
     resultEl.replaceChildren();
-    feedbackEl.replaceChildren(renderFeedback(errorFeedback("Erreur interne : " + String(e && e.message || e))));
+    showFeedback(errorFeedback("Erreur interne : " + String(e && e.message || e)));
   }
 
   // Résultat d'une sélection exécutée seule : ni notée ni enregistrée comme verdict.
@@ -363,13 +398,15 @@ function renderQuestion(container, question) {
     if (out.state === "verrouillée") {
       resultEl.replaceChildren();
       feedbackEl.replaceChildren();
+      sayLocked();
       return;
     }
     const o = out.output;
+    const note = "Sélection exécutée seule, sans évaluation. Désélectionnez pour évaluer la réponse entière.";
     resultEl.replaceChildren(out.error ? el("div", { class: "sql-error", text: out.error })
       : o.steps ? renderSteps(o.steps) : renderTable(o.result));
-    feedbackEl.replaceChildren(el("p", { class: "q-partial",
-      text: "Sélection exécutée seule, sans évaluation. Désélectionnez pour évaluer la réponse entière." }));
+    feedbackEl.replaceChildren(el("p", { class: "q-partial", text: note }));
+    say(`${out.error ? resultText(out) : o.steps ? stepsText(o.steps) : resultText(o.result)} ${note}`);
   }
 
   sheet.subscribe((id, v, cause) => {
@@ -392,6 +429,13 @@ function renderQuestion(container, question) {
     busy = true;
     try {
       const part = editor.selection();
+      try {
+        await whenReady(resultEl);
+      } catch {
+        resultEl.replaceChildren();
+        showFeedback(errorFeedback(LOAD_FAILED));
+        return;
+      }
       slow = setTimeout(() => resultEl.replaceChildren(el("p", { class: "q-partial", text: "Exécution en cours…" })), 300);
       const out = await (part ? sheet.runSelection(question.id, part) : sheet.run(question.id));
       stopWaiting();
@@ -449,6 +493,7 @@ async function main() {
     execute, save: () => store.save(state) });
 
   root.classList.add("td");
+  root.appendChild(announcer);
   const page = el("div", { class: "td-page" });
   renderHeader(root, page);
   root.appendChild(page);
@@ -470,6 +515,7 @@ async function main() {
   }
   page.appendChild(main);
 
+  let failure = null;
   const status = el("p", { class: "engine-status", text: "Chargement de SQLite (WASM)…" });
   page.appendChild(status);
   try {
@@ -478,6 +524,7 @@ async function main() {
     // Progression : réévalue les réponses enregistrées dans ce navigateur.
     await sheet.reevaluateAll();
   } catch (e) {
+    failure = e;
     status.className = "engine-status fatal";
     status.textContent = "Échec du chargement de SQLite : " + (e.message || e)
       + " (la page doit être servie en http(s), pas ouverte via file://).";
@@ -485,6 +532,7 @@ async function main() {
   // Progression affichée une fois les réponses enregistrées réévaluées, puis à chaque verdict.
   updateProgress();
   sheet.subscribe(updateProgress);
+  if (failure) setFailed(failure); else setReady();
 }
 
-main();
+main().catch((e) => { setFailed(e); throw e; }); // page en défaut : rien ne reste en attente

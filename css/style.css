@@ -229,6 +229,8 @@ a:hover { color: var(--accent-dark); }
 .chip-warn { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-border); }
 .chip-strong { font-weight: 700; }
 
+/* Lu par les lecteurs d'écran, invisible à l'écran (annonces d'app.js). */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .engine-status { text-align: center; color: var(--muted); font-size: .9rem; padding: 1rem; }
 .fatal { color: var(--ko-ink); font-weight: 600; }
 

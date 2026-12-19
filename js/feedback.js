@@ -67,6 +67,26 @@ export function errorFeedback(message) {
   return { error: true, chips: [chip("✗ " + message, "ko")] };
 }
 
+// Annonces aux lecteurs d'écran : le même contenu en phrases, sans les signes ✓ ✗ ≈, et un
+// résultat résumé par sa taille (la table se lit ensuite, à la demande).
+const sentence = (text) => (/[.!?…]$/.test(text) ? text : text + ".");
+const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;
+
+export const feedbackText = ({ chips }) => chips.map(({ text }) => sentence(text.replace(/^[✓✗≈] /, ""))).join(" ");
+
+export const resultText = ({ error, cols, rows }) => (error ? sentence("Erreur SQL : " + error)
+  : `${plural(rows.length, "ligne")}, ${plural(cols.length, "colonne")}.`);
+
+export function stepsText(steps) {
+  const failed = steps.filter((s) => s.error !== undefined);
+  if (failed.length) {
+    return `${plural(steps.length, "instruction")}, ${failed.length} en erreur. ${sentence("Première erreur : " + failed[0].error)}`;
+  }
+  const last = steps.findLast((s) => s.rows);
+  return `${plural(steps.length, "instruction")} ${steps.length > 1 ? "exécutées" : "exécutée"}.`
+    + (last ? " Dernier résultat : " + resultText(last) : "");
+}
+
 // Mise en page d'un retour : une pastille par élément (classes de css/style.css).
 export function renderFeedback({ error, chips }) {
   return el("div", { class: "feedback" + (error ? " feedback-error" : "") }, chips.map(({ text, tone, strong }) =>
