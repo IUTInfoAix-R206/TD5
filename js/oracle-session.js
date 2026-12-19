@@ -3066,7 +3066,6 @@ export class Session {
       const value = constant(u, v);
       if (value !== undefined) {
         // Quotient sans fin (1/3) : 40 sous Oracle, qui en garde tous les chiffres.
-        // (0.1 + 0.2, .30000000000000004 en flottant, aussi : Oracle calcule .3, taille 2.)
         if (value !== null && /^-?\d*\.\d{14,}$/.test(value)) return 40;
         return value === null ? 0 : new TextEncoder().encode(value).length;
       }

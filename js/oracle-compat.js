@@ -11,8 +11,8 @@
 // commentaires et instructions CREATE TABLE / ALTER TABLE (SQLite y interdit les fonctions
 // non déterministes, que sql.js ne sait pas déclarer), sauf la requête d'un CREATE TABLE … AS :
 //   - comparaisons quantifiées ALL / ANY / SOME (sql-quantifiers.js) ;
-//   - opérateurs binaires + - / || → ORA_ADD, ORA_SUB, ORA_DIV, ORA_CONCAT, en respectant
-//     les priorités (|| > * / % > + -), l'associativité à gauche et le moins unaire ;
+//   - opérateurs binaires + - * / || → ORA_ADD, ORA_SUB, ORA_MUL, ORA_DIV, ORA_CONCAT, en respectant
+//     les priorités d'Oracle (* / % > + - ||), l'associativité à gauche et le moins unaire ;
 //   - fonctions Oracle → ORA_<NOM>(…) avec arguments optionnels complétés (NVL, NVL2, MOD,
 //     LPAD, RPAD, INITCAP, SUBSTR, INSTR, REGEXP_LIKE, TO_NUMBER, TO_CHAR, TO_DATE,
 //     ADD_MONTHS, MONTHS_BETWEEN, LAST_DAY, TRUNC) ; DECODE → CASE ; GREATEST / LEAST →
@@ -72,9 +72,15 @@ export const KEYWORDS = new Set(`
 
 const HOUR_LITERAL = /^'\s*[0-9]{1,2}\s*(?:[:hH]\s*[0-9]{0,2}(?::[0-9]{0,2})?)?\s*'$/;
 const COMPARISONS = ["=", "<>", "!=", "<", "<=", ">", ">="];
-const LEVELS = [["||"], ["*", "/", "%"], ["+", "-"]];
+const LEVELS = [["*", "/", "%"], ["+", "-", "||"]];
 const SET_OPS = ["UNION", "INTERSECT", "EXCEPT", "MINUS"];
-const WRAP = { "+": "ORA_ADD", "-": "ORA_SUB", "/": "ORA_DIV", "||": "ORA_CONCAT" };
+const WRAP = { "+": "ORA_ADD", "-": "ORA_SUB", "*": "ORA_MUL", "/": "ORA_DIV", "||": "ORA_CONCAT" };
+// Fonctions calculées par SQLite en flottant : leur résultat passe par ORA_SNAP (0.1 + 0.2 = 0.3).
+const FLOATING = ["SUM", "AVG", "POWER"];
+// Une fonction JavaScript rend toujours un réel à SQLite (12.0 pour 12). ORA_MUL et ORA_SNAP rendent
+// l'écriture du nombre, que ce CAST relit : 12 reste un entier (LENGTH(q * 4)), et la comparaison
+// avec un texte se fait en nombre (q * 4 = '12').
+const numeric = (call) => `CAST(${call} AS NUMERIC)`;
 
 const NUMBER_TYPES = ["NUMBER", "NUMERIC", "DECIMAL", "DEC"];
 // Types et mots suivis d'une parenthèse sans être des appels de fonction (functionCalls).
@@ -386,6 +392,7 @@ export class Rewriter {
     }
     if (asIdx === null || asIdx === k + 1 || asIdx + 1 >= m || this.t[asIdx + 1][0] !== "id") return null;
     const expr = this.transform(k + 1, asIdx), tname = this.t[asIdx + 1][1].toUpperCase();
+    if (this.isWord(k + 1, "ORA_MUL", "ORA_SNAP")) return numeric(expr);   // SQL déjà traduit
     let params = [];
     if (this.isOp(asIdx + 2, "(")) {
       const g = this.matchParen(asIdx + 2, m);
@@ -488,6 +495,8 @@ export class Rewriter {
             break;
           }
         }
+        if (kind === "id" && nxt > k + 1 && FLOATING.includes(text.toUpperCase()) && !this.isOp(k - 1, ".") &&
+            !(this.isOp(k - 1, "(") && this.isWord(k - 2, "ORA_SNAP"))) out = numeric(`ORA_SNAP(${out})`);
       } else {
         break;
       }
@@ -529,7 +538,10 @@ export class Rewriter {
         const item = items[i + 1];
         if (level.includes(op)) {
           const left = merged[merged.length - 1];
-          merged[merged.length - 1] = op in WRAP ? `${WRAP[op]}(${left}, ${item})` : `${left}${g1}${op}${g2}${item}`;
+          const call = op in WRAP ? `${WRAP[op]}(${left}, ${item})` : `${left}${g1}${op}${g2}${item}`;
+          // 2 * INTERVAL '1' MONTH reste un intervalle, pas un nombre.
+          const interval = [left, item].some((x) => x.startsWith("ORA_YM(") || x.startsWith("ORA_MUL("));
+          merged[merged.length - 1] = op === "*" && !interval ? numeric(call) : call;
         } else {
           kept.push([op, g1, g2]);
           merged.push(item);
@@ -676,6 +688,11 @@ export class Rewriter {
         continue;
       }
       const res = this.expression(k, j);
+      // ROWS 2 * 1 PRECEDING : SQLite refuse un appel de fonction, la constante reste telle quelle.
+      if (res !== null && this.isWord(res[0], "PRECEDING", "FOLLOWING") &&
+          this.t.slice(k, res[0]).every(([kind]) => kind === "num" || kind === "op")) {
+        res[1] = this.src.slice(this.t[k][2], this.t[res[0] - 1][3]);
+      }
       if (res === null) {
         if (this.isWord(k, "SET")) assigning = true;
         else if (this.isWord(k, "WHERE") || this.isOp(k, ";")) assigning = false;
@@ -3591,6 +3608,41 @@ function plusMonths(dt, n) {
   return makeDate(daysFromCivil(ny, nm, d), dt[1]);
 }
 
+// Calcul décimal : un NUMBER d'Oracle est décimal (0.1 + 0.2 = 0.3), un réel de SQLite et de
+// JavaScript est binaire (0.30000000000000004).
+// decimals : nombre de décimales de l'écriture la plus courte.
+function decimals(x) {
+  if (Number.isInteger(x)) return 0;
+  const [mantissa, exponent] = String(x).split("e");
+  return Math.max(0, (mantissa.split(".")[1]?.length ?? 0) - Number(exponent ?? 0));
+}
+// Résultat flottant dont on ne connaît pas les décimales : arrondi à 15 chiffres si les derniers
+// sont alors des zéros (21.189999999999998 → 21.19) ; 1/3 ou la racine de 2 sont gardés. Trois
+// zéros au moins : avec un seul, un quotient ou une racine sur dix perdrait ses derniers chiffres.
+function snap(x) {
+  if (!(Math.abs(x) < 1e15) || Number.isInteger(x)) return x;
+  const short = x.toPrecision(15);
+  const digits = short.split("e")[0].replace(/[-.]/g, "").replace(/^0+/, "").replace(/0+$/, "");
+  return digits.length <= 12 ? Number(short) : x;
+}
+// Résultat flottant qui a au plus places décimales : le réel le plus proche de la valeur décimale.
+// Au-delà de 15 décimales, un opérande est lui-même un arrondi (SQRT(2) * SQRT(2)) : snap.
+function decimal(x, places) {
+  if (Number.isInteger(x) || !Number.isFinite(x)) return x;
+  const exact = places <= 100 ? Number(x.toFixed(places)) : x;
+  return places > 15 ? snap(exact) : exact;
+}
+// Nombre rendu à SQLite en texte, pour numeric. À partir de 1e17, écriture à exposant : il reste un
+// réel (une somme d'entiers de SQLite déborde à 9.2e18). NUMBER s'arrête avant 1e126.
+function numeral(x) {
+  if (Math.abs(x) >= 1e126) throw "ORA-01426: numeric overflow";
+  return Math.abs(x) >= 1e17 ? x.toExponential() : String(x);
+}
+const addDecimal = (a, b) => decimal(a + b, Math.max(decimals(a), decimals(b)));
+export function oraSnap(x) {
+  return typeof x === "number" ? numeral(snap(x)) : x;
+}
+
 export function oraAdd(a, b) {
   if (a === null || b === null) return null;
   const ya = ymOf(a), yb = ymOf(b);
@@ -3603,7 +3655,7 @@ export function oraAdd(a, b) {
   if (da !== null && db !== null) throw "ORA-00975: date + date not allowed";
   if (da !== null) return shift(da, num(b));
   if (db !== null) return shift(db, num(a));
-  return num(a) + num(b);
+  return addDecimal(num(a), num(b));
 }
 
 export function oraSub(a, b) {
@@ -3614,7 +3666,17 @@ export function oraSub(a, b) {
   if (da !== null && db !== null) return ((da[0] * 86400 + da[1]) - (db[0] * 86400 + db[1])) / 86400;
   if (da !== null) return shift(da, -num(b));
   if (db !== null) throw "ORA-00932: inconsistent datatypes: expected NUMBER got DATE";
-  return num(a) - num(b);
+  return addDecimal(num(a), -num(b));
+}
+export function oraMul(a, b) {
+  if (a === null || b === null) return null;
+  const months = ymOf(a) ?? ymOf(b);
+  if (months !== null) return oraYm(months * num(ymOf(a) !== null ? b : a));
+  if (asDate(a) !== null || asDate(b) !== null) {
+    throw "ORA-00932: inconsistent datatypes: expected NUMBER got DATE";
+  }
+  const x = num(a), y = num(b);
+  return numeral(decimal(x * y, decimals(x) + decimals(y)));
 }
 
 export function oraDiv(a, b) {
@@ -3624,7 +3686,7 @@ export function oraDiv(a, b) {
   }
   const d = num(b);
   if (d === 0) throw "ORA-01476: divisor is equal to zero";
-  return num(a) / d;
+  return snap(num(a) / d);
 }
 
 // Oracle : la chaîne vide est NULL.
@@ -3679,7 +3741,9 @@ export function oraMod(a, b) {
   if (a === null || b === null) return null;
   const m = num(a), n = num(b);
   if (n === 0) return m;
-  return m % n;
+  const scale = 10 ** Math.max(decimals(m), decimals(n));
+  const x = Math.round(m * scale), y = Math.round(n * scale);
+  return scale > 1 && Number.isSafeInteger(x) && Number.isSafeInteger(y) ? (x % y) / scale + 0 : m % n + 0;   // + 0 : pas de -0
 }
 
 function padText(s, n, padding, left) {
@@ -4446,6 +4510,7 @@ export function oraHourText(literal, v) {
 // Affichage d'une heure seule : TO_DATE sans jour donne le 1er du mois courant ; la page et
 // les empreintes n'en gardent que « HH:MM », sinon le résultat attendu changerait chaque mois.
 export function oraDateText(v) {
+  if (typeof v === "number") return numText(v);   // 3, et non 3.0 (réel rendu à SQLite)
   const dt = asDate(v);
   return dt !== null && dt[1] !== 0 ? formatDate(dt, "DD-MON-RR") : v;
 }
@@ -4527,7 +4592,7 @@ export function oraPercent(p, n) {
 export const ORACLE_FUNCTIONS = {
   ORA_YM: oraYm, ORA_PERCENT: oraPercent, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
   ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian, ORA_W_NTH: oraWindowNth,
-  ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
+  ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_MUL: oraMul, ORA_SNAP: oraSnap, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,
   ORA_RPAD: oraRpad, ORA_INITCAP: oraInitcap, ORA_UPPER: oraUpper, ORA_LOWER: oraLower, ORA_SUBSTR: oraSubstr,
   ORA_INSTR: oraInstr, ORA_TO_NUMBER: oraToNumber, ORA_TO_CHAR: oraToChar,
