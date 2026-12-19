@@ -15,6 +15,8 @@
 import { KEYWORDS } from "./sql-tokens.js";
 import { FUNCTIONS, AGGREGATES, distance, closest, argumentsError, functionError } from "./oracle-functions.js";
 import { readQuery, SqlReader } from "./query-reading.js";
+import { malformedCase } from "./case-errors.js";
+import { clauseOf, groupFunctionNotAllowed, windowNotAllowed } from "./oracle-aggregates.js";
 import { FOREIGN, TYPES } from "./oracle-types.js";
 
 // ── Schéma ───────────────────────────────────────────────────────────────────
@@ -478,15 +480,7 @@ function misusedAggregate(q, fn) {
   }
   const call = calls[0];
   const clause = call ? q.info[call.k].clause : null;
-  const head = "ORA-00934: group function is not allowed here";
-  if (clause === "GROUP") {
-    return `${head} - GROUP BY porte sur des colonnes, pas sur un agrégat : mettez ${fn}(…) dans le ` +
-      "SELECT ou dans HAVING.";
-  }
-  const where = clause === "ON" ? "ON" : "WHERE";
-  return `${head} - ${where} teste les lignes une à une, avant tout calcul d'agrégat : ${fn}(…) n'y a ` +
-    `pas de sens. Comparez à une sous-requête (… = (SELECT ${fn}(…) FROM …)) ou, pour une condition ` +
-    "sur des groupes, utilisez HAVING après GROUP BY.";
+  return groupFunctionNotAllowed(fn, clause);
 }
 
 // ── Fonctions analytiques ────────────────────────────────────────────────────
@@ -495,7 +489,6 @@ function misusedAggregate(q, fn) {
 // SQLite dit « misuse of window function ». Oracle cite la première du texte : dans WHERE, ON,
 // GROUP BY, START WITH, CONNECT BY ou SET, ORA-00934 pour un agrégat (SUM(…) OVER),
 // ORA-30483 pour une fonction de fenêtrage ; dans HAVING ou un agrégat, toujours ORA-30483.
-const ROW_CLAUSES = { WHERE: "WHERE", ON: "ON", GROUP: "GROUP BY", START: "START WITH", CONNECT: "CONNECT BY", SET: "SET" };
 function misusedWindow(q) {
   const reading = readQuery(q);
   for (let k = 0; k + 1 < q.t.length; k++) {
@@ -508,24 +501,15 @@ function misusedWindow(q) {
     if (q.word(over) !== "OVER") continue;
     let clause = q.info[k].clause;
     const sel = reading.selectOf(k);
-    if (sel) {
-      const before = Object.entries(sel.clauses).filter(([, p]) => p < k).sort((a, b) => b[1] - a[1]);
-      clause = before.length ? before[0][0] : "SELECT";
-      if (sel.ons.some(([a, b]) => k >= a && k < b)) clause = "ON";
-    }
+    if (sel) clause = clauseOf(sel, k);
     const call = `${name}(…) OVER (…)`;
     if (q.info[k].agg > 0 || clause === "HAVING") {
       return "ORA-30483: window  functions are not allowed here - une fonction analytique se calcule en " +
         `dernier, sur les lignes du résultat : ${call} ne peut être ni l'argument d'un agrégat ni dans ` +
         "HAVING. Calculez-la dans une sous-requête du FROM, puis utilisez sa colonne au-dessus.";
     }
-    if (!(clause in ROW_CLAUSES)) continue;
-    const where = ROW_CLAUSES[clause];
-    const head = AGGREGATES.has(name) ? "ORA-00934: group function is not allowed here"
-      : "ORA-30483: window  functions are not allowed here";
-    return `${head} - ${call} se calcule sur les lignes du résultat, après ${where === "SET" ? "la lecture des lignes" : where} : ` +
-      "il n'a sa place que dans le SELECT et l'ORDER BY. Calculez-le dans une sous-requête du FROM " +
-      "(SELECT …, " + call + " AS x FROM …), puis filtrez sur x au-dessus.";
+    const refused = windowNotAllowed(name, clause);
+    if (refused) return refused;
   }
   return null;
 }
@@ -639,8 +623,10 @@ function strictFirst(sql, strict, schema) {
   const q = new Query(sql);
   const lexical = lexicalError(q);
   if (lexical) return lexical;
-  // JOIN absent ou mal écrit après INNER, LEFT… : l'erreur d'Oracle le dit déjà (oracle-syntax.js).
-  if (/^ORA-(?:02000: missing JOIN|00905)/.test(strict)) return strict;
+  // JOIN absent ou mal écrit après INNER, LEFT…, ISNULL dans un WHEN : l'erreur d'Oracle le dit déjà (oracle-syntax.js).
+  if (/^ORA-(?:02000|00905)/.test(strict)) return strict;
+  const broken = malformedCase(q);
+  if (broken && !broken.noWhen) return broken.message;
   const typo = misspelledKeyword(q, schema() ?? {});
   return typo ?? strict;
 }
@@ -688,7 +674,10 @@ function syntax(q, schema, near) {
     return "ORA-00900: invalid SQL statement - " +
       (near1 ? `${t[0].text} : vouliez-vous dire ${near1} ?` : `une instruction commence par SELECT, INSERT, UPDATE…`);
   }
-  // 2. Parenthèses.
+  // 2. CASE mal formé (sans WHEN, CASE peut nommer une colonne de la base).
+  const broken = malformedCase(q);
+  if (broken && !(broken.noWhen && Object.values(schema).flat().some((c) => same(c, "CASE")))) return broken.message;
+  // 3. Parenthèses.
   let depth = 0;
   for (let k = 0; k < t.length; k++) {
     if (q.isOp(k, "(")) depth++;
@@ -700,31 +689,31 @@ function syntax(q, schema, near) {
     return `ORA-00907: missing right parenthesis - il manque ${depth} parenthèse${depth > 1 ? "s" : ""} ` +
       "fermante" + (depth > 1 ? "s." : ".");
   }
-  // 3. Mot-clé mal orthographié (FORM, WHER, GROUPE).
+  // 4. Mot-clé mal orthographié (FORM, WHER, GROUPE).
   const typo = misspelledKeyword(q, schema);
   if (typo) return typo;
   for (let k = 0; k < t.length; k++) {
     const w = q.word(k);
     const { clause, depth: d } = q.info[k];
-    // 4. Virgule en trop.
+    // 5. Virgule en trop.
     if (q.isOp(k, ",") && (k + 1 >= t.length || q.isOp(k + 1, ")") ||
         ["FROM", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "MINUS", "INTERSECT"].includes(q.word(k + 1)))) {
       const next = k + 1 < t.length ? t[k + 1].text : "la fin";
       return `ORA-00936: missing expression - virgule en trop avant ${next}.`;
     }
-    // 5. DISTINCT ailleurs qu'en tête du SELECT.
+    // 6. DISTINCT ailleurs qu'en tête du SELECT.
     if (w === "DISTINCT" && q.word(k - 1) !== "SELECT" && q.info[k].agg === 0 &&
         !(q.isOp(k - 1, "(") && AGGREGATES.has(q.word(k - 2) ?? ""))) {
       return "ORA-03045: DISTINCT or UNIQUE keyword in select_list of SELECT statement - DISTINCT se place " +
         "juste après SELECT (SELECT DISTINCT a, b) et porte sur la ligne entière.";
     }
-    // 6. IN sans parenthèses.
+    // 7. IN sans parenthèses.
     if (w === "IN" && k + 1 < t.length && !q.isOp(k + 1, "(")) {
       const comma = t.findIndex((x, m) => m > k && x.kind === "op" && x.text === ",");
       return `${comma > 0 ? q.notValid(comma) : "Erreur de syntaxe"} - la liste d'IN s'écrit entre ` +
         "parenthèses : IN ('A', 'B').";
     }
-    // 7. BETWEEN sans AND.
+    // 8. BETWEEN sans AND.
     if (w === "BETWEEN") {
       let m = k + 1;
       while (m < t.length && !(q.info[m].depth === d && ["AND", "OR", "WHERE", "GROUP", "ORDER", "HAVING"]
@@ -733,7 +722,7 @@ function syntax(q, schema, near) {
         return "ORA-02000: missing AND keyword - BETWEEN s'écrit BETWEEN borne1 AND borne2.";
       }
     }
-    // 8. Condition sans AND : « salaire > 1000 adresse = 'NICE' ».
+    // 9. Condition sans AND : « salaire > 1000 adresse = 'NICE' ».
     if (["WHERE", "HAVING", "ON"].includes(clause) && k > 0 && q.isName(k) &&
         (["num", "str", "qid"].includes(t[k - 1].kind) || (q.isName(k - 1) && !q.isOp(k - 2, "."))) &&
         (COMPARISON.includes(t[k + 1]?.text) || ["IS", "LIKE", "IN", "BETWEEN", "NOT"].includes(q.word(k + 1) ?? "")) &&
@@ -741,7 +730,7 @@ function syntax(q, schema, near) {
       return `${q.notValid(k)} - il manque AND (ou OR) entre deux conditions, avant ${t[k].text}.`;
     }
   }
-  // 9. Ordre des clauses et virgule manquante, bloc par bloc.
+  // 10. Ordre des clauses et virgule manquante, bloc par bloc.
   const seen = new Map();
   for (let k = 0; k < t.length; k++) {
     const w = q.word(k);
@@ -770,7 +759,7 @@ function syntax(q, schema, near) {
       }
     }
   }
-  // 10. Requête interrompue (WHERE, AND, virgule… en dernier).
+  // 11. Requête interrompue (WHERE, AND, virgule… en dernier).
   const last = t[t.length - 1];
   if (near === null && (KEYWORDS.has(up(last.text)) || ["op"].includes(last.kind))) {
     return `ORA-00936: missing expression - la requête s'arrête après ${last.text} : il manque la suite.`;

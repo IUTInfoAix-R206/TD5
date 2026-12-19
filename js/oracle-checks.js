@@ -3,6 +3,7 @@
 // checkOracle(sql) rend le message d'Oracle (ORA-… et son explication), ou null. Appelé avant
 // l'exécution, sur le texte de l'étudiant.
 
+import { checkAggregates, groupFunctionNotAllowed } from "./oracle-aggregates.js";
 import { checkWindows, withoutNullTreatment } from "./oracle-analytic.js";
 import { checkClauses, checkWithPlace } from "./oracle-clauses.js";
 import { RESERVED, AGGREGATES, functionError } from "./oracle-functions.js";
@@ -442,8 +443,7 @@ export class Checker extends SqlReader {
       const alias = e - s === 1 && items.find(([, , a]) => a && a.replace(/^"|"$/g, "").toUpperCase() ===
         this.t[s].text.replace(/^"|"$/g, "").toUpperCase());
       if (this.hasAggregate(s, e) || (alias && this.hasAggregate(alias[0], alias[1]))) {
-        return "ORA-00934: group function is not allowed here - GROUP BY définit les groupes avant " +
-          "tout calcul : il porte sur des colonnes, pas sur COUNT, SUM… (ni sur l'alias d'un agrégat).";
+        return groupFunctionNotAllowed(null, "GROUP");
       }
     }
     // Un HAVING sans GROUP BY fait de la table un seul groupe.
@@ -1463,6 +1463,7 @@ const CHECKS = [
   (c) => c.caseOnlyNames(),
   (c) => c.functionCalls(),
   checkWindows,
+  checkAggregates,                   // avant les noms et les types
   (c) => c.valuesColumn(),
   (c) => c.hierarchyClauses(),
   (c) => checkJoins(c, c.declared()),
