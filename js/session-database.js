@@ -1,0 +1,74 @@
+// session-database.js - accès de la session à SQLite : exécuter un texte SQLite, et y traduire un texte Oracle.
+
+import { withoutNational, collect } from "./execute.js";
+import { rewriteArguments } from "./oracle-arguments.js";
+import { deferConversions } from "./oracle-conditions.js";
+import { expandJoinStars } from "./oracle-headers.js";
+import { viewNames } from "./oracle-run.js";
+import { scalarHeader } from "./oracle-scalar.js";
+import { translateOracle } from "./oracle-translate.js";
+import { rewriteMixedOperands, rewriteDateOperands, rewriteBlankPadded, TYPES } from "./oracle-types.js";
+import { SessionError, fail } from "./session-errors.js";
+
+export class Database {
+  constructor(db, catalog) {
+    this.db = db;
+    this.catalog = catalog;
+    // Compteur des garde-fous (execute.js) partagé par les instructions d'un script, s'il est
+    // fixé (runDdlScript) ; sinon chaque instruction a le sien.
+    this.spent = undefined;
+  }
+
+  sql(text) {
+    let stmt = null;
+    try {
+      stmt = this.db.prepare(withoutNational(text));
+      const rows = collect(stmt, this.spent);
+      return [stmt.getColumnNames().map(scalarHeader), rows];
+    } catch (e) {
+      if (e instanceof SessionError) throw e;
+      throw new SessionError(String(e.message ?? e), Boolean(e.interrupted));
+    } finally {
+      stmt?.free();
+    }
+  }
+
+  rows(text) {
+    return this.sql(text)[1];
+  }
+
+  // Traduction d'un texte Oracle écrit par l'étudiant (CHECK, vue, CREATE TABLE … AS SELECT…),
+  // valeurs CHAR comparées comme Oracle.
+  // schema (avec ses TYPES) : conversions implicites des dates et des textes comparés à un nombre
+  // aussi (rewriteDateOperands, rewriteMixedOperands), arguments et conditions typés (rewriteArguments).
+  translate(sql, table = null, schema = null) {
+    const oracle = translateOracle(expandJoinStars(sql, this.catalog.catalogColumns()), { views: viewNames(this.db, sql) });
+    let translated = schema
+      ? deferConversions(rewriteMixedOperands(rewriteDateOperands(oracle, schema), schema), schema) : oracle;
+    if (schema) {
+      const typed = rewriteArguments(translated, schema);
+      if (typed.error && this.prepares(translated)) fail(typed.error);
+      translated = typed.sql ?? translated;
+    }
+    return rewriteBlankPadded(translated, this.catalog.charColumns(table ? [table] : undefined));
+  }
+
+  // SQLite lit-il le texte (noms connus) ? Sinon, son erreur passe avant un refus de types, comme sous Oracle.
+  prepares(sql) {
+    try {
+      this.db.prepare(sql).free();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Condition CHECK d'une table : un texte comparé à un nombre y est converti comme dans une requête.
+  // Elle n'a pas de FROM : on lui prête celui de sa table, le temps de lire les types.
+  translateCheck(cond, table) {
+    const schema = { ORA__CHECK: table.cols.map((c) => c.name) };
+    schema[TYPES] = { ORA__CHECK: table.cols.map((c) => c.type) };
+    const select = "SELECT 1 FROM ORA__CHECK WHERE ";
+    return rewriteMixedOperands(select + this.translate(cond, table), schema).slice(select.length);
+  }
+}

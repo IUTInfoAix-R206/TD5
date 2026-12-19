@@ -8,7 +8,8 @@
 // rejouées sans les insertions de démonstration), « result » (aucun état). Une question
 // avec expectedCols est en plus notée sur le résultat de sa dernière interrogation.
 
-import { Session, splitScript } from "./oracle-session.js";
+import { Session } from "./oracle-session.js";
+import { splitScript } from "./session-script.js";
 import { sha256Hex } from "./canon.js";
 import { budget } from "./execute.js";
 
