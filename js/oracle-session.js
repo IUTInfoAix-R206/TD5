@@ -35,9 +35,10 @@
 //   session.close();
 
 import {
-  Rewriter, sqliteColumns, TOKEN_RE, checkOracle, setupOracle, translateOracle, expandJoinStars, joinStarColumns,
+  Rewriter, sqliteColumns, TOKEN_RE, checkOracle, translateOracle, expandJoinStars, joinStarColumns,
   scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
 } from "./oracle-compat.js";
+import { setupOracle } from "./oracle-install.js";
 import { runOracle, viewNames } from "./oracle-run.js";
 import { rewriteArguments } from "./oracle-arguments.js";
 import { dateItems, rewriteBlankPadded, rewriteDateOperands, rewriteMixedOperands, outputKinds, TYPES } from "./oracle-types.js";

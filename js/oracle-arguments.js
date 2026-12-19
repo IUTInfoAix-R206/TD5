@@ -15,7 +15,7 @@
 // Tests : scripts/test-oracle-arguments.mjs ; sous Oracle, sonde « arguments et conditions ».
 import { Rewriter } from "./oracle-compat.js";
 import { operandTypes, applyWraps, oraTextNum, TYPES } from "./oracle-types.js";
-import { oraTextDate } from "./oracle-compat.js";
+import { oraTextDate } from "./oracle-formats.js";
 
 const NUMERIC_CALLS = new Set(["SUM", "AVG", "VARIANCE", "STDDEV", "ABS", "SIGN", "CEIL", "FLOOR", "SQRT", "POWER", "EXP", "LN", "ORA_MOD"]);
 // Mots qui suivent une condition complète.

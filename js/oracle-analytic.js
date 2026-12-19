@@ -27,7 +27,7 @@
 //      (ORA-30487, checkWindows).
 //   4. SUM/AVG(DISTINCT e) OVER (…) et MEDIAN(e) OVER (…) : SQLite n'admet en fenêtre que ses
 //      propres agrégats ; json_group_array(e) OVER (…) recueille les valeurs de la fenêtre et
-//      ORA_W_SUM_DISTINCT, ORA_W_AVG_DISTINCT, ORA_W_MEDIAN (oracle-compat.js) les calculent.
+//      ORA_W_SUM_DISTINCT, ORA_W_AVG_DISTINCT, ORA_W_MEDIAN (oracle-install.js) les calculent.
 //      MEDIAN refuse DISTINCT (ORA-30482) et ORDER BY (ORA-30487).
 //   5. IGNORE NULLS | RESPECT NULLS (après la parenthèse, ou après la valeur) et FROM FIRST | LAST
 //      de FIRST_VALUE, LAST_VALUE, NTH_VALUE, LAG et LEAD : RESPECT NULLS et FROM FIRST, formes par
