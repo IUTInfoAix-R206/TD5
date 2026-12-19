@@ -90,6 +90,8 @@ export const DICTIONARY = [
   // Oracle 23ai : un NATURAL JOIN de User_Cons_Columns et User_Tab_Columns ne rend aucune ligne.
   ["User_Cons_Columns", ["constraint_Name", "table_Name", "column_Name", "position", "domain_Owner", "domain_Name"]],
   ["User_Objects", ["object_Name", "object_Type", "status"]],
+  ["User_Indexes", ["index_Name", "index_Type", "table_Name", "table_Type", "uniqueness", "status"]],
+  ["User_Ind_Columns", ["index_Name", "table_Name", "column_Name", "column_Position", "descend"]],
   ["User_Views", ["view_Name", "text"]],
   // TAB : tables et vues de l'utilisateur (vue historique d'Oracle).
   ["Tab", ["tname", "tabtype", "clusterid"]],
@@ -713,6 +715,12 @@ export class Session {
       const replace = p.accept("OR", "REPLACE");
       if (p.accept("VIEW")) return this.ddl(() => this.createView(p, replace), p);
       if (p.accept("TABLE") && !replace) return this.ddl(() => this.createTable(p), p);
+      if (!replace && (p.peek("INDEX") || p.peek("UNIQUE", "INDEX"))) {
+        const unique = p.accept("UNIQUE");
+        p.expect("INDEX");
+        return this.ddl(() => this.createIndex(p, unique));
+      }
+      if (!replace && p.peek("BITMAP", "INDEX")) fail(`${NOT_SIMULATED}index BITMAP : écrivez CREATE INDEX`);
     } else if (p.accept("ALTER")) {
       if (p.accept("TABLE")) return this.ddl(() => this.alterTable(p), p);
       if (p.accept("SESSION")) return null;
@@ -720,6 +728,7 @@ export class Session {
     } else if (p.accept("DROP")) {
       if (p.accept("TABLE")) return this.ddl(() => this.dropTable(p));
       if (p.accept("VIEW")) return this.ddl(() => this.dropView(p));
+      if (p.accept("INDEX")) return this.ddl(() => this.dropIndex(p));
     } else if (p.accept("TRUNCATE")) {
       if (p.accept("TABLE")) return this.ddl(() => this.truncate(p));
     } else if (p.peek("DECLARE")) {
@@ -1039,7 +1048,7 @@ export class Session {
     const cols = table.cols.map((c) => quote(c.name)).join(", ");
     this.sql(this.tableSql({ ...table, cons: [] }, name).replace(/^CREATE TABLE/, "CREATE TEMP TABLE"));
     this.sql(`INSERT INTO temp.${quote(name)} (rowid, ${cols}) SELECT rowid, ${cols} FROM main.${quote(table.name)}`);
-    table.cons.filter((c) => c.type === "P" || c.type === "U").forEach((c, i) => {
+    this.uniqueKeys(table).forEach((c, i) => {
       this.sql(`CREATE INDEX temp.${quote(`ora__i${i}_${name}`)} ON ${quote(name)} (${c.cols.map(quote).join(", ")})`);
     });
   }
@@ -1095,7 +1104,7 @@ export class Session {
   // y contrôle les clés étrangères à la fin, comme Oracle (ORA-02291, ORA-02292).
   keysAtEnd(table, changed, rows, explain, update) {
     const name = quote(table.name);
-    const moved = [...new Set(table.cons.filter((c) => c.type === "P" || c.type === "U").flatMap((c) => c.cols))]
+    const moved = [...new Set(this.uniqueKeys(table).flatMap((c) => c.cols))]
       .filter((k) => changed.includes(k));
     const provisional = moved.length ? `UPDATE ${name} SET ` +
       `${moved.map((k) => `${quote(find(table.cols, k).name)} = CAST('ora__' || rowid AS BLOB)`).join(", ")} WHERE rowid IN (${rows}); ` : "";
@@ -1528,7 +1537,7 @@ export class Session {
       this.sql("DROP TABLE temp.ora__final");
       return;
     }
-    const keyed = table.cons.filter((c) => c.type === "P" || c.type === "U");
+    const keyed = this.uniqueKeys(table);
     const moved = [...new Set(keyed.flatMap((c) => c.cols))].map(column);
     const toggle = (on, action) => {
       this.controls = on;
@@ -1768,12 +1777,12 @@ export class Session {
       const owner = find(this.tables, parts[0][0]);
       const cols = parts.map((x) => x[x.length - 1].toUpperCase());
       const keys = sortedKey(cols);
-      const constraint = (owner ? owner.cons : [])
-        .find((c) => (c.type === "P" || c.type === "U") && sortedKey(c.cols) === keys);
-      const what = constraint?.type === "U" ? "UNIQUE" : "de clé primaire";
+      // Clé primaire, UNIQUE ou index unique (CREATE UNIQUE INDEX), d'après ses colonnes.
+      const constraint = (owner ? this.uniqueKeys(owner) : []).find((c) => sortedKey(c.cols) === keys);
+      const what = constraint?.index === true ? "un index UNIQUE" : constraint?.type === "U" ? "une contrainte UNIQUE" : "une contrainte de clé primaire";
       return `ORA-00001: unique constraint${constraint ? ` (${constraint.name ?? constraint.key})` : ""} violated - ` +
         `une ligne de ${owner ? owner.name : parts[0][0].toUpperCase()} a déjà cette valeur de ` +
-        `(${cols.map((k) => (owner ? find(owner.cols, k)?.name : null) ?? k).join(", ")}) : une contrainte ${what} n'admet pas de doublon.`;
+        `(${cols.map((k) => (owner ? find(owner.cols, k)?.name : null) ?? k).join(", ")}) : ${what} n'admet pas de doublon.`;
     }
     if (message.includes("FOREIGN KEY constraint failed")) {
       let parent = verb === "DELETE";
@@ -2327,6 +2336,12 @@ export class Session {
         if (table.cons.some((x) => (x.type === "P" || x.type === "U") && sortedKey(x.cols) === sortedKey(c.cols))) {
           fail("ORA-02261: such unique or primary key already exists in the table");
         }
+        // Index existant dont les premières colonnes sont celles de la clé : Oracle le reprend ;
+        // sinon il crée un index du nom de la contrainte (ORA-00955 si un index a ce nom).
+        const reused = (table.indexes ?? []).find((ix) => ix.cols.length >= c.cols.length &&
+          sortedKey(ix.cols.slice(0, c.cols.length)) === sortedKey(c.cols));
+        if (reused) c.index = reused.key;
+        else this.checkIndexName(c.name ?? c.key);
       } else if (c.type === "R") {
         const refName = c.refName ?? c.ref;
         const parent = refName === table.name ? table : this.table(refName);
@@ -2465,12 +2480,15 @@ export class Session {
           checks.push(`${raise(`ORA-02290: check constraint (${c.name ?? c.key}) violated - la ligne ne vérifie ` +
             `pas la condition CHECK (${c.shown ?? c.cond})`)} WHERE EXISTS` +
             ` (SELECT 1 FROM ${row} WHERE NOT (${this.translate(c.cond, table)}))`);
-        } else if (c.type === "U" && c.cols.length > 1) {
+        }
+      }
+      for (const c of this.uniqueKeys(table)) {
+        if (c.type === "U" && c.cols.length > 1) {
           // Oracle : (A, NULL) deux fois viole l'unicité ; SQLite l'accepte.
           const same = c.cols.map((k) => `${quote(k)} IS NEW.${quote(k)}`).join(" AND ");
           const some = c.cols.map((k) => `NEW.${quote(k)} IS NOT NULL`).join(" OR ");
           body.push(`${raise(`ORA-00001: unique constraint (${c.name ?? c.key}) violated - une ligne de ${table.name} ` +
-            `a déjà ces valeurs de (${c.cols.map((k) => find(table.cols, k)?.name ?? k).join(", ")}) : une contrainte UNIQUE n'admet pas de doublon`)} WHERE (${some}) AND EXISTS` +
+            `a déjà ces valeurs de (${c.cols.map((k) => find(table.cols, k)?.name ?? k).join(", ")}) : ${c.index === true ? "un index" : "une contrainte"} UNIQUE n'admet pas de doublon`)} WHERE (${some}) AND EXISTS` +
             ` (SELECT 1 FROM ${name} WHERE rowid <> NEW.rowid AND ${same})`);
         }
       }
@@ -2512,6 +2530,7 @@ export class Session {
     }
     this.sql(`DROP TABLE ${name}`);
     this.sql(`ALTER TABLE ${temp} RENAME TO ${quote(table.spelling ?? table.name)}`);
+    for (const ix of table.indexes ?? []) this.sql(this.indexSql(table, ix));
     for (const c of added) {
       if (c.notnull || c.type === "P") {
         for (const key of c.cols) {
@@ -3092,7 +3111,14 @@ export class Session {
         }
         if (table.cons.includes(c)) remove(table.cons, c);
       }
+      // Oracle supprime les index qui contiennent une colonne supprimée, sauf celui qu'une
+      // contrainte gardée reprend (ORA-02429, même avec CASCADE CONSTRAINTS).
+      const lost = (table.indexes ?? []).filter((ix) => ix.cols.some((k) => keys.includes(k)));
+      if (table.cons.some((c) => lost.some((ix) => ix.key === c.index))) {
+        fail("ORA-02429: cannot drop index used for enforcement of unique/primary key");
+      }
       table.cols = table.cols.filter((c) => !keys.includes(c.key));
+      table.indexes = (table.indexes ?? []).filter((ix) => !lost.includes(ix));
       return;
     }
     let found;
@@ -3157,6 +3183,103 @@ export class Session {
       fail("ORA-02266: unique/primary keys in table referenced by enabled foreign keys");
     }
     this.sql(`DELETE FROM ${quote(table.name)}`);
+  }
+
+  // ── Index ──────────────────────────────────────────────────────────────────
+
+  // Index d'une table (table.indexes : { key, name, cols, unique }), et ceux des clés primaires et
+  // UNIQUE qui n'en reprennent pas un (nommés comme leur contrainte) : { key, cols, unique, cons }.
+  allIndexes(table) {
+    return [...(table.indexes ?? []).map((ix) => ({ ...ix, cons: null })),
+      ...table.cons.filter((c) => (c.type === "P" || c.type === "U") && !c.index)
+        .map((c) => ({ key: c.key, name: c.name ?? c.key, cols: c.cols, unique: true, cons: c }))];
+  }
+
+  // Clés contrôlées en fin d'instruction : clés primaires, UNIQUE et index uniques (sans les
+  // index d'une contrainte, déjà comptés par elle) ; { type, cols, name }.
+  uniqueKeys(table) {
+    return [...table.cons.filter((c) => c.type === "P" || c.type === "U"),
+      ...(table.indexes ?? []).filter((ix) => ix.unique).map((ix) => ({ type: "U", cols: ix.cols, key: ix.key, name: ix.name, index: true }))];
+  }
+
+  // Nom d'index déjà pris (espace de noms des index, distinct de celui des tables) : ORA-00955 ;
+  // un nom qui ne diffère que par la casse ("Ix" et IX) : non simulé (SQLite les confondrait).
+  checkIndexName(name) {
+    const names = this.tables.flatMap((t) => this.allIndexes(t).map((ix) => ix.name));
+    if (names.includes(name)) fail("ORA-00955: name is already used by an existing object");
+    if (names.some((n) => n.toUpperCase() === name.toUpperCase())) fail(`${NOT_SIMULATED}${CASE_ONLY}`);
+  }
+
+  indexSql(table, ix) {
+    const cols = ix.cols.map((k) => quote(find(table.cols, k).spelling ?? find(table.cols, k).name)).join(", ");
+    return `CREATE ${ix.unique ? "UNIQUE " : ""}INDEX ${quote(`ora__ix_${ix.key}`)} ON ${quote(table.spelling ?? table.name)} (${cols})`;
+  }
+
+  // CREATE [UNIQUE] INDEX [IF NOT EXISTS] nom ON table (col [ASC], …), comme Oracle 23ai : nom
+  // libre parmi les index (ORA-00955), liste de colonnes pas déjà indexée dans cet ordre (ORA-01408,
+  // index des clés compris), doublons refusés pour un index unique (ORA-01452). IF NOT EXISTS ne
+  // fait rien, sans erreur, si le nom est pris ou la liste déjà indexée, après les contrôles de la
+  // table et des colonnes. Index sur une expression, DESC, options de stockage : non simulés.
+  createIndex(p, unique) {
+    const ifMissing = p.accept("IF", "NOT", "EXISTS");
+    const name = p.objectName(true);
+    p.expect("ON");
+    const target = p.objectName();
+    if (named(this.views, target)) fail("ORA-01702: a view is not appropriate here");
+    const table = this.table(target);
+    const [a, b] = p.parenthesized();
+    const cols = p.splitTop(a, b).map(([x, y]) => {
+      if (y - x >= 2 && p.isWord(y - 1, "DESC")) {
+        fail(`${NOT_SIMULATED}index en ordre décroissant (DESC) : écrivez la colonne sans DESC`);
+      }
+      const end = y - x === 2 && p.isWord(y - 1, "ASC") ? y - 1 : y;
+      if (end - x !== 1 || !["id", "qid"].includes(p.t[x][0])) {
+        fail(`${NOT_SIMULATED}index sur une expression : indexez des colonnes`);
+      }
+      return column(table, p.sub(x, end).name()).key;
+    });
+    if (!p.done()) fail(`${NOT_SIMULATED}options de CREATE INDEX (${p.t[p.k][1].toUpperCase()} …)`);
+    if (new Set(cols).size !== cols.length) fail("ORA-00957: duplicate column name");
+    const key = name.toUpperCase();
+    if (ifMissing && this.tables.some((t) => this.allIndexes(t).some((ix) => ix.name === name))) return;
+    this.checkIndexName(name);
+    if (this.allIndexes(table).some((ix) => JSON.stringify(ix.cols) === JSON.stringify(cols))) {
+      if (ifMissing) return;
+      fail("ORA-01408: such column list already indexed");
+    }
+    const ix = { key, name, cols, unique };
+    if (unique) {
+      const list = cols.map((k) => quote(find(table.cols, k).name)).join(", ");
+      const some = cols.map((k) => `${quote(find(table.cols, k).name)} IS NOT NULL`).join(" OR ");
+      if (this.rows(`SELECT 1 FROM ${quote(table.name)} WHERE ${some} GROUP BY ${list} HAVING COUNT(*) > 1 LIMIT 1`).length) {
+        fail("ORA-01452: cannot CREATE UNIQUE INDEX; duplicate keys found");
+      }
+    }
+    table.indexes = [...(table.indexes ?? []), ix];
+    this.sql(this.indexSql(table, ix));
+    this.tableTriggers(table);
+  }
+
+  // DROP INDEX [IF EXISTS] nom : ORA-01418 s'il n'existe pas (rien avec IF EXISTS) ; ORA-02429
+  // s'il sert une clé primaire ou UNIQUE.
+  dropIndex(p) {
+    const ifExists = p.accept("IF", "EXISTS");
+    const name = p.objectName(false, ifExists);
+    p.finish();
+    if (name === null) return;
+    for (const table of this.tables) {
+      const ix = this.allIndexes(table).find((x) => x.name === name);
+      const key = ix?.key;
+      if (!ix) continue;
+      if (ix.cons || table.cons.some((c) => c.index === key)) {
+        fail("ORA-02429: cannot drop index used for enforcement of unique/primary key");
+      }
+      remove(table.indexes, table.indexes.find((x) => x.key === key));
+      this.sql(`DROP INDEX ${quote(`ora__ix_${key}`)}`);
+      this.tableTriggers(table);
+      return;
+    }
+    if (!ifExists) fail("ORA-01418: specified index does not exist");
   }
 
   // ── Vues ───────────────────────────────────────────────────────────────────
@@ -4146,7 +4269,13 @@ export class Session {
         c.cols.forEach((col, i) => {
           rows.User_Cons_Columns.push([c.name ?? c.key, key, colName(col), c.type === "C" ? null : i + 1, null, null]);
         });
-        if (c.type === "P" || c.type === "U") rows.User_Objects.push([c.name ?? c.key, "INDEX", "VALID"]);
+      }
+      // Index : ceux de CREATE INDEX et ceux des clés qui n'en reprennent pas un.
+      for (const ix of this.allIndexes(obj)) {
+        const ixName = ix.cons ? ix.cons.name ?? ix.cons.key : ix.name;
+        rows.User_Objects.push([ixName, "INDEX", "VALID"]);
+        rows.User_Indexes.push([ixName, "NORMAL", key, "TABLE", ix.unique ? "UNIQUE" : "NONUNIQUE", "VALID"]);
+        ix.cols.forEach((col, i) => rows.User_Ind_Columns.push([ixName, key, colName(col), i + 1, "ASC"]));
       }
     }
     for (const [name, cols] of DICTIONARY) {
