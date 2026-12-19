@@ -34,10 +34,10 @@
 //   session.state();                    // { TABLE: lignes }
 //   session.close();
 
-import {
-  sqliteColumns, checkOracle, translateOracle, expandJoinStars,
-  joinStarColumns, scalarHeader, scalarMessage, schemaPrefixError, oracleHeaders,
-} from "./oracle-compat.js";
+import { translateOracle } from "./oracle-translate.js";
+import { sqliteColumns, expandJoinStars, joinStarColumns, oracleHeaders } from "./oracle-headers.js";
+import { checkOracle, schemaPrefixError } from "./oracle-checks.js";
+import { scalarHeader, scalarMessage } from "./oracle-scalar.js";
 import { TOKEN_RE, UNTYPED_COLUMN, KEYWORDS } from "./sql-tokens.js";
 import { setupOracle } from "./oracle-install.js";
 import { runOracle, viewNames } from "./oracle-run.js";

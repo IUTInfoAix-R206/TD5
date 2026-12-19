@@ -470,7 +470,7 @@ function misusedAggregate(q, fn) {
   const calls = q.calls(fn);
   const nested = calls.find(({ k }) => q.info[k].agg > 0) ??
     [...AGGREGATES].flatMap((a) => q.calls(a)).find(({ k }) => q.info[k].agg > 0);
-  // Avec GROUP BY, un agrégat imbriqué est traduit (Nested, oracle-compat.js) : seul reste ici
+  // Avec GROUP BY, un agrégat imbriqué est traduit (Nested, oracle-nested.js) : seul reste ici
   // celui d'un bloc sans GROUP BY, que checkOracle refuse d'ordinaire avant.
   if (nested && !q.groupBlocks.has(q.info[nested.k].block)) {
     return "ORA-00978: nested group function without GROUP BY - un agrégat d'agrégat (MAX(COUNT(*))) " +

@@ -21,10 +21,8 @@
 // Lecture sur les jetons communs (sql-tokens.js : commentaires, chaînes et noms
 // entre guillemets ou accentués y sont des jetons) : les bornes de la sous-requête, sa clause
 // FROM et le nom de sa colonne ne se trompent pas sur un `)` ou un FROM qu'ils contiennent.
-// Import circulaire (oracle-compat.js importe ce module) sans risque : aucun des deux modules
-// n'utilise l'autre au chargement, seulement à l'appel.
 
-import { rewriteScalarSubqueries } from "./oracle-compat.js";
+import { rewriteScalarSubqueries } from "./oracle-scalar.js";
 import { KEYWORDS } from "./sql-tokens.js";
 import { SqlReader } from "./query-reading.js";
 
@@ -89,7 +87,7 @@ function build(op, kw, subq, cte) {
     if (!p) return null;
     let name = projColname(p), head = "", from;
     if (!name && isStar(p)) {
-      // SELECT * FROM (…) (membre entre parenthèses enveloppé par oracle-compat.js) : la
+      // SELECT * FROM (…) (membre entre parenthèses enveloppé par oracle-members.js) : la
       // colonne unique est nommée par la liste de colonnes d'une CTE.
       name = cte;
       head = `WITH ${cte}(${cte}) AS (${subq}) `;

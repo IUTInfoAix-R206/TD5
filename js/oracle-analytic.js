@@ -1,5 +1,5 @@
 // oracle-analytic.js - formes d'Oracle que SQLite n'a pas, réécrites en syntaxe Oracle que la
-// suite de la traduction (translateOracle, oracle-compat.js) sait traiter ; appelé en tête de
+// suite de la traduction (translateOracle, oracle-translate.js) sait traiter ; appelé en tête de
 // translateOracle, idempotent.
 //
 //   1. FETCH FIRST|NEXT n ROW[S] WITH TIES : les n premières lignes et celles à égalité avec la

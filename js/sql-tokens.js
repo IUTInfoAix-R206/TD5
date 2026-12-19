@@ -5,7 +5,7 @@
 // s'empilent, chacune avec les méthodes de la précédente :
 //   SqlTokens   (ici)                  jetons et parenthèses ;
 //   SqlReader   (query-reading.js)     + structure de la requête : reading(), selectAt(k) ;
-//   Rewriter    (oracle-compat.js)     + traduction vers SQLite.
+//   Rewriter    (oracle-translate.js)     + traduction vers SQLite.
 // Les contrôles et les réécritures de la simulation emploient SqlReader.
 
 import { RESERVED } from "./oracle-functions.js";
@@ -31,6 +31,14 @@ export const KEYWORDS = new Set(`
   CHECK DEFAULT INDEX BEGIN COMMIT ROLLBACK START CONNECT PRIOR NULLS COLLATE
   RETURNING ISNULL NOTNULL
 `.split(/\s+/).filter(Boolean));
+
+// Identifiant tel qu'Oracle le nomme : en majuscules, sauf entre guillemets (ou crochets,
+// accents graves : forme traduite pour SQLite, voir bracket).
+export function unquoteId(text) {
+  if (text.startsWith('"')) return text.slice(1, -1).replace(/""/g, '"');
+  if (text.startsWith("[") || text.startsWith("`")) return text.slice(1, -1);
+  return text.toUpperCase();
+}
 
 // Jetons d'un texte SQL, sans blancs ni commentaires : { kind, text, upper, start, end }.
 //   kind   "id" (mot ou nom), "qid" (nom entre guillemets), "str", "num" ou "op" ;

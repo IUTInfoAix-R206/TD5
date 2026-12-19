@@ -8,7 +8,7 @@
 // fusionne la colonne décide. SQLite, lui, accepte ces colonnes qualifiées.
 //   checkJoins (contrôle strict, appelé par checkOracle ; schéma requis pour NATURAL).
 // USING (c) : c absente d'un côté → ORA-00904 "T2"."C" ; deux fois à gauche → ORA-00918.
-// Ordre des colonnes de * : Headers.joinColumns (oracle-compat.js).
+// Ordre des colonnes de * : Headers.joinColumns (oracle-headers.js).
 // Tests : scripts/test-oracle-joins.mjs ; sous Oracle, sonde « USING et NATURAL ».
 import { rewriteNestedJoins } from "./oracle-types.js";
 

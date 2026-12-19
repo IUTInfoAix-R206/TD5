@@ -10,7 +10,7 @@
 // page passe par engine-client.js ; les vérificateurs Node l'importent directement, avec
 // `initSqlJs` (vendor/sqljs/sql-wasm.js) en global.
 
-import { scalarHeader } from "./oracle-compat.js";
+import { scalarHeader } from "./oracle-scalar.js";
 import { registerOracleFunctions, setupOracle } from "./oracle-install.js";
 import { hourOnly } from "./oracle-calendar.js";
 import { runOracle } from "./oracle-run.js";

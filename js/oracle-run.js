@@ -14,10 +14,11 @@
 // La base est prête : setupOracle (fonctions ORA_*, table DUAL) déjà appelé sur elle, ou sur
 // la base dont elle est la copie (registerOracleFunctions suffit alors).
 
-import {
-  checkOracle, translateOracle, expandJoinStars, oracleHeaders,
-  sqliteColumns, scalarMessage, untranslatedHierarchy, SINGLE_ROW_ERROR,
-} from "./oracle-compat.js";
+import { translateOracle } from "./oracle-translate.js";
+import { checkOracle } from "./oracle-checks.js";
+import { expandJoinStars, oracleHeaders, sqliteColumns } from "./oracle-headers.js";
+import { scalarMessage, SINGLE_ROW_ERROR } from "./oracle-scalar.js";
+import { untranslatedHierarchy } from "./oracle-hierarchy.js";
 import { joinOperators } from "./sql-tokens.js";
 import { explainError, explainStrict, schemaOf, updatedTwice, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";

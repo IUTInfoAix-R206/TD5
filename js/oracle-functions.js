@@ -1,6 +1,6 @@
 // oracle-functions.js - catalogue des fonctions d'Oracle : ce qu'Oracle connaît, ce que la page
 // simule, et l'équivalent Oracle des fonctions d'autres SGBD. Seule liste de fonctions : le
-// contrôle strict et la traduction (oracle-compat.js), les explications (error-explain.js),
+// contrôle strict (oracle-checks.js) et la traduction (oracle-translate.js), les explications (error-explain.js),
 // l'autocomplétion et la coloration la lisent. Sans dépendance.
 //
 // FUNCTIONS : nom → { min, max, usage, simulated, example?, target?, defaults?, kind? }

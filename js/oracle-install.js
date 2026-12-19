@@ -10,7 +10,7 @@ import {
   oraYm, oraYmInterval, oraDsInterval, oraAdd, oraSub, oraMul, oraDiv, oraAddMonths, oraMonthsBetween,
   oraLastDay, oraAsNum, oraExtract, oraSysdate,
 } from "./oracle-calendar.js";
-import { SINGLE_ROW_ERROR } from "./oracle-compat.js";
+import { SINGLE_ROW_ERROR } from "./oracle-scalar.js";
 import {
   oraCastDay, oraToChar, oraToCharNls, oraToDateNls, oraToDate, oraTrunc, oraRound, oraCastDate, oraAsDate,
   oraTextDate, oraTextDateIn, oraHourText, oraDateText, oraNotDate,
