@@ -863,6 +863,9 @@ export function attachAutocomplete(textarea, opts) {
   // Pas l'événement « scroll » : la frappe d'une longue ligne fait défiler et le déclencherait.
   textarea.addEventListener("wheel", close, { passive: true });
   textarea.addEventListener("touchmove", close, { passive: true });
-  textarea.addEventListener("blur", () => setTimeout(close, 120));
+  // Fermeture différée, annulée si l'on revient dans la zone : elle fermerait la nouvelle liste.
+  let leaving = null;
+  textarea.addEventListener("blur", () => { leaving = setTimeout(close, 120); });
+  textarea.addEventListener("focus", () => clearTimeout(leaving));
   return { handleKeydown, update, close, isOpen };
 }
