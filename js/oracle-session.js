@@ -2954,7 +2954,7 @@ export class Session {
       // TABLE … AS SELECT, admis dans une vue).
       const varchar = (size) => ({ type: "VARCHAR2", size: Math.min(size, 4000), precision: null, scale: null });
       if (fn === "INITCAP" && args.length === 1) { const t = text1(); return t ? plain(t) : null; }
-      if (["TRIM", "LTRIM", "RTRIM"].includes(fn) && args.length === 1) {
+      if ((["TRIM", "LTRIM", "RTRIM"].includes(fn) && args.length === 1) || (["LTRIM", "RTRIM"].includes(fn) && args.length === 2)) {
         const t = text1();
         return t ? varchar(t.size) : null;
       }

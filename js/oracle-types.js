@@ -159,7 +159,7 @@ export function dateItems(sql, schema) {
 //   - date lue comme un texte (LIKE, ||, CONCAT, SUBSTR, LENGTH, UPPER…, TO_DATE d'une date)
 //     ou affectée à une colonne de texte (SET) : ORA_TO_CHAR(date, NULL).
 // Appliquée après la traduction (noms ORA_*, littéral DATE '…' traduit en ('…')).
-const TEXT_FIRST = ["ORA_SUBSTR", "LENGTH", "UPPER", "LOWER", "ORA_UPPER", "ORA_LOWER", "ORA_INSTR", "REPLACE",
+const TEXT_FIRST = ["ORA_SUBSTR", "LENGTH", "UPPER", "LOWER", "ORA_UPPER", "ORA_LOWER", "ORA_INSTR", "ORA_REPLACE", "ORA_LTRIM", "ORA_RTRIM",
   "ORA_LPAD", "ORA_RPAD", "ORA_INITCAP", "INITCAP", "ORA_TO_DATE"];
 const DATE_CALLS = ["ORA_SYSDATE", "ORA_TO_DATE", "ORA_ADD_MONTHS", "ORA_LAST_DAY", "NEXT_DAY", "ORA_NEXT_DAY", "ORA_CAST_DATE"];
 const DATE_OF_FIRST = ["ORA_TRUNC", "ORA_ROUND", "MIN", "MAX", "MEDIAN", "ORA_NVL", "COALESCE", "ORA_AS_DATE"];

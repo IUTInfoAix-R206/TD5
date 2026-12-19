@@ -3617,6 +3617,29 @@ export function oraTrim(mode, set, s) {
   return nonEmpty(v.slice(a, b).join(""));
 }
 
+// REPLACE, LTRIM et RTRIM d'Oracle : NULL si rien ne reste ('' est NULL sous Oracle ; ceux de
+// SQLite rendent ''). REPLACE : motif NULL, texte rendu tel quel ; remplacement NULL, motif
+// retiré. LTRIM, RTRIM : ensemble de caractères retirés (défaut : l'espace), NULL : NULL.
+// Un texte est pris tel quel (une date lue comme texte est déjà convertie : TEXT_FIRST de
+// rewriteDateOperands).
+export function oraReplace(s, from, to) {
+  if (s === null) return null;
+  s = caseArg(s);
+  if (from === null || from === "") return nonEmpty(s);
+  return nonEmpty(s.split(caseArg(from)).join(to === null ? "" : caseArg(to)));
+}
+
+function trimSet(s, set, left) {
+  if (s === null || set === null) return null;
+  const c = new Set(caseArg(set)), v = [...caseArg(s)];
+  let a = 0, b = v.length;
+  if (left) while (a < b && c.has(v[a])) a++;
+  else while (b > a && c.has(v[b - 1])) b--;
+  return nonEmpty(v.slice(a, b).join(""));
+}
+export const oraLtrim = (s, set) => trimSet(s, set, true);
+export const oraRtrim = (s, set) => trimSet(s, set, false);
+
 export const oraNvl = (a, b) => (a === null ? b : a);
 export const oraNvl2 = (a, b, c) => (a === null ? c : b);
 
@@ -4439,7 +4462,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_INSTR: oraInstr, ORA_TO_NUMBER: oraToNumber, ORA_TO_CHAR: oraToChar,
   ORA_TO_DATE: oraToDate, ORA_TO_CHAR_NLS: oraToCharNls, ORA_TO_DATE_NLS: oraToDateNls, ORA_ADD_MONTHS: oraAddMonths,
   ORA_MONTHS_BETWEEN: oraMonthsBetween, ORA_LAST_DAY: oraLastDay,
-  ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_TRIM: oraTrim, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
+  ORA_TRUNC: oraTrunc, ORA_EXTRACT: oraExtract, ORA_TRIM: oraTrim, ORA_REPLACE: oraReplace, ORA_LTRIM: oraLtrim, ORA_RTRIM: oraRtrim, ORA_ROUND: oraRound, ORA_CAST_DATE: oraCastDate,
   ORA_AS_DATE: oraAsDate, ORA_TEXT_DATE: oraTextDate, ORA_TEXT_DATE_IN: oraTextDateIn, ORA_NUM_IN: oraNumIn, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
   ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle, ORA_LOOP: oraLoop,
