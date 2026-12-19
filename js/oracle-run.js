@@ -20,7 +20,7 @@ import {
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf, updatedTwice, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
-import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, TYPES } from "./oracle-types.js";
+import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
 import { readQuery } from "./query-reading.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
@@ -72,8 +72,8 @@ export function runOracle(db, statement, {
     // CHAR de la session (chars : Map(relation → Map(colonne → CHAR ?))).
     // * d'une jointure USING ou NATURAL : colonnes dans l'ordre d'Oracle (expandJoinStars).
     const columnsOf = columns ?? sqliteColumns(db);
-    translated = rewriteBlankPadded(rewriteDateOperands(rewriteTextLiterals(translateOracle(expandJoinStars(prepared, columnsOf), { views: viewNames(db, prepared) }),
-      numericColumns(schema())), schema()), chars ? chars() : null);
+    translated = rewriteBlankPadded(rewriteMixedOperands(rewriteDateOperands(rewriteTextLiterals(translateOracle(expandJoinStars(prepared, columnsOf), { views: viewNames(db, prepared) }),
+      numericColumns(schema())), schema()), schema()), chars ? chars() : null);
     if (finish) translated = finish(translated);
     const last = executeAll(db, translated, map, spent);
     if (early) {

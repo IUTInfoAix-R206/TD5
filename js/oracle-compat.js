@@ -40,7 +40,7 @@ import { rewriteRecursive, checkRecursive, oraRecursiveCycle, oraSearchKey } fro
 import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
 import { checkSyntax } from "./oracle-syntax.js";
-import { checkTypes, FOREIGN, rewriteCommaJoins, rewriteNestedJoins, oraNumText } from "./oracle-types.js";
+import { checkTypes, FOREIGN, rewriteCommaJoins, rewriteNestedJoins, oraNumText, oraTextNum } from "./oracle-types.js";
 import { emptyGrouping, flattenGrouping, rewriteGrouping, unwrapGroupBy } from "./oracle-grouping.js";
 
 // Catalogue des fonctions (oracle-functions.js), relu ici par les modules qui importent ce fichier.
@@ -4602,7 +4602,7 @@ export const ORACLE_FUNCTIONS = {
   ORA_AS_DATE: oraAsDate, ORA_TEXT_DATE: oraTextDate, ORA_TEXT_DATE_IN: oraTextDateIn, ORA_NUM_IN: oraNumIn, ORA_AS_NUM: oraAsNum, ORA_HOUR_TEXT: oraHourText,
   ORA_DATE_TEXT: oraDateText, ORA_NOT_DATE: oraNotDate,
   ORA_REGEXP_LIKE: oraRegexpLike, ORA_SINGLE: oraSingle, ORA_LOOP: oraLoop,
-  ORA_NUM_TEXT: oraNumText, ORA_GIVEN: oraGiven, ORA_CAST_TEXT: oraCastText, ORA_CAST_DAY: oraCastDay,
+  ORA_NUM_TEXT: oraNumText, ORA_TEXT_NUM: oraTextNum, ORA_GIVEN: oraGiven, ORA_CAST_TEXT: oraCastText, ORA_CAST_DAY: oraCastDay,
 };
 
 // Fonctions de compatibilité et LIKE sensible à la casse, sur chaque base fraîche.

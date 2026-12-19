@@ -39,7 +39,7 @@ import {
   scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
 } from "./oracle-compat.js";
 import { runOracle, viewNames } from "./oracle-run.js";
-import { dateItems, rewriteBlankPadded, rewriteDateOperands, TYPES } from "./oracle-types.js";
+import { dateItems, rewriteBlankPadded, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { readDml } from "./oracle-dml.js";
@@ -2127,11 +2127,21 @@ export class Session {
 
   // Traduction d'un texte Oracle écrit par l'étudiant (CHECK, vue, CREATE TABLE … AS SELECT…),
   // valeurs CHAR comparées comme Oracle.
-  // schema (avec ses TYPES) : conversions implicites des dates aussi (rewriteDateOperands).
+  // schema (avec ses TYPES) : conversions implicites des dates et des textes comparés à un nombre
+  // aussi (rewriteDateOperands, rewriteMixedOperands).
   translate(sql, table = null, schema = null) {
     const oracle = translateOracle(expandJoinStars(sql, this.catalogColumns()), { views: viewNames(this.db, sql) });
-    const translated = schema ? rewriteDateOperands(oracle, schema) : oracle;
+    const translated = schema ? rewriteMixedOperands(rewriteDateOperands(oracle, schema), schema) : oracle;
     return rewriteBlankPadded(translated, this.charColumns(table ? [table] : undefined));
+  }
+
+  // Condition CHECK d'une table : un texte comparé à un nombre y est converti comme dans une requête.
+  // Elle n'a pas de FROM : on lui prête celui de sa table, le temps de lire les types.
+  translateCheck(cond, table) {
+    const schema = { ORA__CHECK: table.cols.map((c) => c.name) };
+    schema[TYPES] = { ORA__CHECK: table.cols.map((c) => c.type) };
+    const select = "SELECT 1 FROM ORA__CHECK WHERE ";
+    return rewriteMixedOperands(select + this.translate(cond, table), schema).slice(select.length);
   }
 
   // Noms des colonnes d'une table ou d'une vue, pour développer * dans les en-têtes (oracleHeaders).
@@ -2659,7 +2669,7 @@ export class Session {
         if (c.type === "C" && !c.notnull) {
           checks.push(`${raise(`ORA-02290: check constraint (${c.name ?? c.key}) violated - la ligne ne vérifie ` +
             `pas la condition CHECK (${c.shown ?? c.cond})`)} WHERE EXISTS` +
-            ` (SELECT 1 FROM ${row} WHERE NOT (${this.translate(c.cond, table)}))`);
+            ` (SELECT 1 FROM ${row} WHERE NOT (${this.translateCheck(c.cond, table)}))`);
         }
       }
       for (const c of this.uniqueKeys(table)) {
@@ -2730,7 +2740,7 @@ export class Session {
           }
         }
       } else if (c.type === "C") {
-        if (this.exists(table, `NOT (${this.translate(c.cond, table)})`)) {
+        if (this.exists(table, `NOT (${this.translateCheck(c.cond, table)})`)) {
           fail(`ORA-02293: cannot validate (${c.name ?? c.key}) - check constraint violated`);
         }
       } else if (c.type === "R") {
@@ -2771,7 +2781,7 @@ export class Session {
     this.sql(this.tableSql(table, spelling));
     for (const c of table.cons) {
       // colonne ou fonction inconnue : erreur dès le LDD
-      if (c.type === "C" && !c.notnull) this.exists(table, `NOT (${this.translate(c.cond, table)})`);
+      if (c.type === "C" && !c.notnull) this.exists(table, `NOT (${this.translateCheck(c.cond, table)})`);
     }
     this.tableTriggers(table);
   }
