@@ -40,12 +40,20 @@ export function collect(stmt, spent = budget(), map = null) {
   return rows;
 }
 
+// Littéral national d'Oracle (N'abc', n'abc') : la chaîne sans son N, que SQLite ne lit pas.
+// Les chaînes, identifiants entre guillemets et commentaires sont recopiés tels quels ; un mot
+// suivi d'une apostrophe n'est retiré que s'il se réduit à N.
+const NATIONAL = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|"(?:[^"]|"")*"?|`[^`]*`?|\[[^\]]*\]?|[A-Za-z0-9_$#\u00C0-\u024F]+(?=')/g;
+export function withoutNational(sql) {
+  return /[Nn]'/.test(sql) ? sql.replace(NATIONAL, (m) => (m === "N" || m === "n" ? "" : m)) : sql;
+}
+
 // Exécute toutes les instructions de sql : { cols, rows } de la dernière, ou null s'il n'y en a
 // aucune (texte vide, commentaires seuls). Lève Interrupted ou l'erreur de SQLite.
 // spent : compteur d'un script plus large (runDdlScript), sinon un compteur neuf.
 export function executeAll(db, sql, map = null, spent = budget()) {
   let last = null;
-  for (const stmt of db.iterateStatements(sql)) {
+  for (const stmt of db.iterateStatements(withoutNational(sql))) {
     try {
       last = { cols: stmt.getColumnNames(), rows: collect(stmt, spent, map) };
     } catch (e) {

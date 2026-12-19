@@ -64,7 +64,7 @@ const KEYWORD_LIKE = new Set(["SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NU
   "CASE", "WHEN", "THEN", "ELSE", "END", "SYSDATE", "LEVEL", "ROWNUM", "PRIOR", "EXISTS", "ANY", "ALL", "SOME",
   "DATE", "TRUE", "FALSE", "ON", "USING", "HAVING", "BY", "ORDER", "GROUP", "SET", "VALUES", "DEFAULT", "AS"]);
 const isText = (r, k) => r.t[k]?.[0] === "str" && r.t[k][1].startsWith("'") && !/^[nNqQ]/.test(r.t[k][1]);
-const textValue = (r, k) => r.t[k][1].slice(1, -1).replace(/''/g, "'");
+const textValue = (r, k) => r.t[k][1].replace(/^[Nn]/, "").slice(1, -1).replace(/''/g, "'");
 // Texte constant qui commence en k : littéral, ou concaténation de littéraux (ORA_CONCAT('a', 'b')
 // après la traduction de ||). { end (exclu), value } ou null.
 function constantText(r, k) {
@@ -939,7 +939,7 @@ export function checkTypes(r, schema) {
       const [kind, text] = t[a];
       if (kind === "num") return { family: "NUMBER", text };
       // '' (NULL) garde le type CHAR pour Oracle : '' UNION nombre donne ORA-01790.
-      if (kind === "str" && text.startsWith("'")) return { family: "CHAR", text };
+      if (kind === "str" && /^[Nn]?'/.test(text)) return { family: "CHAR", text };
       if (r.isWord(a, "SYSDATE")) return { family: "DATE", text: "SYSDATE" };
     }
     if (b - a === 2 && r.isWord(a, "DATE") && t[a + 1][0] === "str") {

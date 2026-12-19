@@ -43,7 +43,7 @@ import { dateItems, rewriteBlankPadded, rewriteDateOperands, TYPES } from "./ora
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { readDml } from "./oracle-dml.js";
-import { collect } from "./execute.js";
+import { collect, withoutNational } from "./execute.js";
 import { AGGREGATES, RESERVED } from "./oracle-functions.js";
 import { readQuery } from "./query-reading.js";
 import { quoteNames, withoutQuotes } from "./name-words.js";
@@ -597,7 +597,7 @@ export class Session {
   sql(text) {
     let stmt = null;
     try {
-      stmt = this.db.prepare(text);
+      stmt = this.db.prepare(withoutNational(text));
       const rows = collect(stmt, this.spent);
       return [stmt.getColumnNames().map(scalarHeader), rows];
     } catch (e) {
@@ -2806,6 +2806,13 @@ export class Session {
       const kept = parts.filter(([u, v]) => !nullWord(u, v));
       if (!kept.length) fail("ORA-01723: zero-length columns are not allowed");
       const types = kept.map(([u, v]) => infer(u, v));
+      // N'…' (NCHAR) || CHAR : NCHAR de la somme des longueurs (relevé sous Oracle 23ai) ;
+      // autre mélange avec un type national : non simulé.
+      const national = (t) => t?.type === "NCHAR" && t.size !== null;
+      if (types.some(national) && kept.length === parts.length &&
+          types.every((t) => national(t) || (isText(t) && t.type === "CHAR"))) {
+        return { type: "NCHAR", size: Math.min(types.reduce((n, t) => n + t.size, 0), limit), precision: null, scale: null };
+      }
       if (!types.every(isText)) return null;
       const size = Math.min(types.reduce((n, t) => n + t.size, 0), limit);
       const char = kept.length === parts.length && types.every((t) => t.type === "CHAR");
@@ -2852,9 +2859,11 @@ export class Session {
       if (y - x === 1) {
         if (kind === "num") return NUMBER;
         if (kind === "str") {
-          const length = new TextEncoder().encode(text.slice(1, -1).replace(/''/g, "'")).length;
+          // N'…' : NCHAR de sa longueur en caractères (2 octets chacun dans le dictionnaire).
+          const national = /^[Nn]/.test(text), value = text.slice(national ? 2 : 1, -1).replace(/''/g, "'");
+          const length = national ? [...value].length : new TextEncoder().encode(value).length;
           // '' : CHAR(0), refusé (ORA-01723) seulement comme colonne d'une table (createTableAs).
-          return { type: "CHAR", size: length, precision: null, scale: null };
+          return { type: national ? "NCHAR" : "CHAR", size: length, precision: null, scale: null };
         }
         if (p.isWord(x, "NULL")) fail("ORA-01723: zero-length columns are not allowed");
         if (p.isWord(x, "SYSDATE", "CURRENT_DATE")) return DATE;

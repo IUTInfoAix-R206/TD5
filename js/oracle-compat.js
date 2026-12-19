@@ -51,7 +51,7 @@ export { FUNCTIONS, AGGREGATES };
 export const TOKEN_RE = new RegExp(
   "(?<ws>\\s+)" +
   "|(?<comment>--[^\\n]*|/\\*[\\s\\S]*?(?:\\*/|$))" +
-  "|(?<str>'(?:[^']|'')*'?)" +
+  "|(?<str>(?:[Nn](?='))?'(?:[^']|'')*'?)" +   // N'…' : littéral national (NCHAR), une chaîne
   "|(?<qid>\"(?:[^\"]|\"\")*\"?|`[^`]*`?|\\[[^\\]]*\\]?)" +
   "|(?<num>(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)" +
   "|(?<id>[A-Za-z_\\u00C0-\\u024F][A-Za-z0-9_$#\\u00C0-\\u024F]*)" +
@@ -212,7 +212,7 @@ export class Rewriter {
       m = precision(m + 2);
     }
     if (last < first || (first < 2) !== (last < 2)) return null;
-    const raw = this.t[k + 1][1].slice(1, -1).replace(/''/g, "'").trim();
+    const raw = this.t[k + 1][1].replace(/^[Nn]/, "").slice(1, -1).replace(/''/g, "'").trim();
     const sign = raw.startsWith("-") ? -1 : 1;
     const parts = raw.replace(/^[+-]/, "").split(first < 2 ? "-" : /[\s:]+/);
     if (parts.length !== last - first + 1 || !parts.every((x) => /^\d+(\.\d+)?$/.test(x))) return null;
@@ -306,7 +306,7 @@ export class Rewriter {
   }
 
   string(k) {
-    return this.t[k][1] === "''" ? "NULL" : this.t[k][1];
+    return /^[Nn]?''$/.test(this.t[k][1]) ? "NULL" : this.t[k][1].replace(/^[Nn]/, "");
   }
 
   call(name, k, m) {
@@ -334,7 +334,7 @@ export class Rewriter {
     }
     if ((name === "CONCAT" || name === "ORA_CONCAT") && n === 2) {
       // CONCAT d'Oracle = || : NULL ignoré, résultat vide → NULL (concat de SQLite rend '').
-      const kept = args.map(([a, b], i) => (b === a + 1 && this.t[a][1] === "''" ? "''" : texts[i]));
+      const kept = args.map(([a, b], i) => (b === a + 1 && /^[Nn]?''$/.test(this.t[a][1]) ? "''" : texts[i]));
       return `ORA_CONCAT(${kept.join(", ")})`;
     }
     if (name === "GREATEST" || name === "LEAST") {
@@ -493,7 +493,7 @@ export class Rewriter {
     let [nxt, text] = first;
     // '' opérande de || reste '' (ORA_CONCAT rend NULL pour un résultat vide) : Oracle garde CHAR à
     // c || '' (comparaison complétée par des blancs), pas à c || NULL (rewriteBlankPadded).
-    const empty = (a, b) => b === a + 1 && this.t[a][1] === "''";
+    const empty = (a, b) => b === a + 1 && /^[Nn]?''$/.test(this.t[a][1]);
     let items = [text], ops = [], raw = [empty(k, nxt) ? "''" : null];
     while (nxt < j && this.isOp(nxt, "||", "*", "/", "%", "+", "-")) {
       const right = this.unary(nxt + 1, j);
