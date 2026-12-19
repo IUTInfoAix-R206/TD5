@@ -40,7 +40,8 @@ import {
 } from "./oracle-compat.js";
 import { runOracle, viewNames } from "./oracle-run.js";
 import { rewriteArguments } from "./oracle-arguments.js";
-import { dateItems, rewriteBlankPadded, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
+import { dateItems, rewriteBlankPadded, rewriteDateOperands, rewriteMixedOperands, outputKinds, TYPES } from "./oracle-types.js";
+import { deferConversions } from "./oracle-conditions.js";
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { readDml } from "./oracle-dml.js";
@@ -1781,7 +1782,14 @@ export class Session {
       }
     };
     this.atomic(() => {
-      run(`CREATE TEMP TABLE ora__src AS ${this.translate(source)}`, null);
+      const typed = schemaOf(this.db);
+      typed[TYPES] = this.oracleTypes(typed);
+      const rows = this.translate(source, null, typed);
+      run(`CREATE TEMP TABLE ora__src AS ${rows}`, null);
+      // Types des lignes lues, pour les conversions implicites des WHEN et des VALUES.
+      const cols = this.db.exec("PRAGMA temp.table_info(ora__src)")[0].values.map((c) => c[1]);
+      typed.ORA__SRC = cols;
+      typed[TYPES].ORA__SRC = outputKinds(rows, typed, cols).map((kind) => (kind === "CHAR" ? "VARCHAR2" : kind));
       let index = 0;
       for (const { when, intos } of branches) {
         let where = "";
@@ -1789,7 +1797,7 @@ export class Session {
         else if (when !== null) where = first ? ` WHERE ${chosen()} = ${++index}` : ` WHERE ${when}`;
         for (const { table, columns, values } of intos) {
           const given = values === null ? "*" : this.multiDefaults(table, columns, values);
-          const select = this.translate(`SELECT ${given} FROM ora__src${where}`);
+          const select = this.translate(`SELECT ${given} FROM ora__src${where}`, null, typed);
           run(`INSERT INTO ${table}${columns === null ? "" : ` (${columns})`} ${select}`, table);
         }
       }
@@ -2136,7 +2144,8 @@ export class Session {
   // aussi (rewriteDateOperands, rewriteMixedOperands), arguments et conditions typés (rewriteArguments).
   translate(sql, table = null, schema = null) {
     const oracle = translateOracle(expandJoinStars(sql, this.catalogColumns()), { views: viewNames(this.db, sql) });
-    let translated = schema ? rewriteMixedOperands(rewriteDateOperands(oracle, schema), schema) : oracle;
+    let translated = schema
+      ? deferConversions(rewriteMixedOperands(rewriteDateOperands(oracle, schema), schema), schema) : oracle;
     if (schema) {
       const typed = rewriteArguments(translated, schema);
       if (typed.error && this.prepares(translated)) fail(typed.error);

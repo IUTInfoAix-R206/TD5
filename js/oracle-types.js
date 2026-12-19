@@ -394,7 +394,7 @@ export function operandTypes(r, schema) {
     }
     return kinds.get(key);
   };
-  const { family } = resolver(r, reading, schema, { exactDate: true, express: kindOf });
+  const { family, column } = resolver(r, reading, schema, { exactDate: true, express: kindOf });
   const first = (spans) => { for (const x of spans) { const k = kindOf(...x); if (k) return k; } return null; };
   const kind = (a, b) => {
     if (r.isOp(a, "(") && close(a) === b - 1) {
@@ -476,14 +476,29 @@ export function operandTypes(r, schema) {
     else span = k < t.length ? columnStartingAt(r, k) : null;
     return span && !r.isOp(span[1], ...ARITHMETIC) && !r.isWord(span[1], "OVER") ? span : null;
   };
-  return { close, callName, caseEdge, kindOf, branches, endingAt, startingAt };
+  return { close, callName, caseEdge, kindOf, branches, endingAt, startingAt, column };
+}
+
+// Types (NUMBER, CHAR, DATE ou null) des colonnes cols que rend une requête traduite.
+export function outputKinds(sql, schema, cols) {
+  const r = new Rewriter(sql);
+  const { kindOf, column, close } = operandTypes(r, schema);
+  let at = 0;
+  if (r.isWord(0, "WITH")) while (at < r.t.length && !r.isWord(at, "SELECT")) at = r.isOp(at, "(") ? close(at) + 1 : at + 1;
+  else while (r.isOp(at, "(")) at++;
+  const sel = r.reading().selects.find((x) => x.k === at);
+  if (!sel) return cols.map(() => null);
+  if (!sel.items.some(([, b]) => r.isOp(b - 1, "*"))) {
+    return cols.map((c, i) => (sel.items.length === cols.length ? kindOf(sel.items[i][0], sel.items[i][1]) : null));
+  }
+  return cols.map((c) => column(sel, c));
 }
 
 export function rewriteMixedOperands(sql, schema) {
   if (!schema?.[TYPES]) return sql;
   const r = new Rewriter(sql);
   const t = r.t;
-  if (!t.some((x, k) => (x[0] === "op" && COMPARE.includes(x[1])) || r.isWord(k, "IN", "BETWEEN"))) return sql;
+  if (!t.some((x, k) => (x[0] === "op" && COMPARE.includes(x[1])) || r.isWord(k, "IN", "BETWEEN") || r.isOp(k, "-"))) return sql;
   if (r.isWord(0, "ALTER") || (r.isWord(0, "CREATE") && !t.some((x, m) => r.isWord(m, "VIEW")))) return sql;
   const reading = r.reading();
   const { close, callName, kindOf, branches, endingAt, startingAt } = operandTypes(r, schema);
@@ -491,6 +506,9 @@ export function rewriteMixedOperands(sql, schema) {
   const outer = new Map();   // « ( » d'une sous-requête à convertir autour : conversion de chaque colonne
   const CONVERT = { NUMBER: "ORA_TEXT_NUM(", DATE: "ORA_TEXT_DATE(" };
   const isColumn = ([a, b]) => b - a <= 3 && ["id", "qid"].includes(t[a][0]) && !r.isOp(a + 1, "(");
+  // - d'un texte : converti en nombre (SQLite rend 0 pour un texte qui n'en est pas un).
+  const isUnary = (k) => k === 0 || (t[k - 1][0] === "op" && !r.isOp(k - 1, ")")) ||
+    (t[k - 1][0] === "id" && KEYWORD_LIKE.has(t[k - 1][1].toUpperCase()) && !r.isWord(k - 1, "END", "NULL", "SYSDATE", "LEVEL", "ROWNUM"));
   const convert = (span, to) => {
     const [a, b] = span;
     // x > ALL (SELECT …) réécrit avec MAX(q_) : la conversion se fait avant le MAX.
@@ -548,7 +566,12 @@ export function rewriteMixedOperands(sql, schema) {
     list.forEach((s, i) => { if (kinds[i] === "CHAR" && !(constant(s) && isColumn(left) && x === "NUMBER")) convert(s, to); });
   };
   for (let k = 1; k < t.length; k++) {
-    if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
+    if (r.isOp(k, "-") && isUnary(k)) {
+      const span = startingAt(k + 1);
+      if (span && !r.isOp(span[0], "-", "+") && kindOf(...span) === "CHAR") {
+        wraps.set(`-${span}`, [...span, "ORA_ARG_NUM(", ", 'l''opposé (-)')"]);
+      }
+    } else if (t[k][0] === "op" && COMPARE.includes(t[k][1])) {
       if (inSet(r, k)) continue;
       const left = endingAt(k - 1), right = startingAt(k + 1);
       if (!left || !right) continue;
@@ -1182,8 +1205,16 @@ function resolver(r, reading, schema, { exactDate = false, express = null } = {}
     const ref = columnRef(a, b);
     return ref ? lookup(reading.selectOf(a), ref.q, ref.c, a) ?? null : null;
   };
-  return { types, ctes, relation, owner, family };
+  // Famille de la colonne que le SELECT sel projette par un * sous ce nom (écrit comme dans le résultat).
+  const column = (sel, name) => {
+    const plain = String(name);
+    return lookup(sel, null, plain.toUpperCase(), undefined, 0, true) ?? lookup(sel, null, plain, undefined, 0, true) ?? null;
+  };
+  return { types, ctes, relation, owner, family, column };
 }
+
+// Le même, pour un autre jeu de types (oracle-conditions.js) : express(a, b), type d'une expression projetée.
+export const columnResolver = (r, reading, schema, express) => resolver(r, reading, schema, { exactDate: true, express });
 
 export function checkTypes(r, schema) {
   const reading = r.reading();

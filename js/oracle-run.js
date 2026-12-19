@@ -6,7 +6,7 @@
 //   2. réécriture propre à l'appelant (prepare : la session complète DELETE FROM, etc.) ;
 //   3. traduction de la syntaxe Oracle (translateOracle) ;
 //   4. exécution (execute.js, avec ses garde-fous) : résultat de la dernière instruction ;
-//   5. en-têtes d'Oracle, tirés du texte de l'étudiant (oracleHeaders) ;
+//   5. conditions affichées TRUE et FALSE (booleanColumns), en-têtes d'Oracle, tirés du texte de l'étudiant (oracleHeaders) ;
 //   ou, à l'échec, message d'Oracle expliqué (explainError, ou explain de l'appelant), à partir
 //      du message de SQLite pour la requête écrite : le nom de l'enveloppe des sous-requêtes
 //      scalaires ([ora-01427 #N]) n'y figure jamais (scalarMessage).
@@ -22,6 +22,7 @@ import { explainError, explainStrict, schemaOf, updatedTwice, HIERARCHY_NOT_SIMU
 import { executeAll } from "./execute.js";
 import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
 import { rewriteArguments } from "./oracle-arguments.js";
+import { booleanColumns, deferConversions, showBooleans } from "./oracle-conditions.js";
 import { readQuery } from "./query-reading.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
@@ -83,7 +84,7 @@ export function runOracle(db, statement, {
       db.prepare(translated).free();
       throw typed.error;
     }
-    translated = rewriteBlankPadded(typed.sql, chars ? chars() : null);
+    translated = rewriteBlankPadded(deferConversions(typed.sql, schema()), chars ? chars() : null);
     if (finish) translated = finish(translated);
     const last = executeAll(db, translated, map, spent);
     if (early) {
@@ -91,7 +92,7 @@ export function runOracle(db, statement, {
       return { error: early };
     }
     if (!last) return { cols: [], rows: [], empty: true, translated };
-    return { cols: oracleHeaders(statement, last.cols, columnsOf), rows: last.rows, translated };
+    return { cols: oracleHeaders(statement, last.cols, columnsOf), rows: showBooleans(last.rows, booleanColumns(translated, schema(), last.cols)), translated };
   } catch (e) {
     undo();
     if (e.interrupted) return { error: e.message, interrupted: true };
