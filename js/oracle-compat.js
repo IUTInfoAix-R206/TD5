@@ -40,6 +40,7 @@ import { rewriteRecursive, checkRecursive, oraRecursiveCycle, oraSearchKey } fro
 import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
 import { checkSyntax } from "./oracle-syntax.js";
+import { oraBool, oraArgNum, oraArgDate } from "./oracle-arguments.js";
 import { checkTypes, FOREIGN, rewriteCommaJoins, rewriteNestedJoins, oraNumText, oraTextNum } from "./oracle-types.js";
 import { emptyGrouping, flattenGrouping, rewriteGrouping, unwrapGroupBy } from "./oracle-grouping.js";
 
@@ -119,6 +120,23 @@ function tokenize(sql) {
     pos = m.index + m[0].length;
   }
   return toks;
+}
+
+// Opérateurs de comparaison qu'Oracle admet et que SQLite ne lit pas : ^= (synonyme de <>), et les
+// deux signes séparés par un blanc (> =, < >, ! =). Récrits sans changer la longueur du texte : les
+// positions des jetons, citées dans les erreurs, restent celles de l'étudiant. Idempotente.
+export function joinOperators(sql) {
+  if (!/\^\s*=|[!<>]\s+[=>]/.test(sql)) return sql;
+  const t = tokenize(sql);
+  let out = sql;
+  for (let k = 0; k + 1 < t.length; k++) {
+    const [a, b] = [t[k], t[k + 1]];
+    if (a[0] !== "op" || b[0] !== "op" || !["^=", "!=", "<=", ">=", "<>"].includes(a[1] + b[1])) continue;
+    if (sql.slice(a[3], b[2]).trim() !== "") continue;   // commentaire entre les deux signes
+    const text = a[1] === "^" ? "!=" : a[1] + b[1];
+    out = out.slice(0, a[2]) + text + " ".repeat(b[3] - a[2] - 2) + out.slice(b[3]);
+  }
+  return out;
 }
 
 // Mots qui ouvrent une contrainte dans une liste de colonnes (après le nom : contrainte en ligne).
@@ -540,7 +558,7 @@ export class Rewriter {
           const left = merged[merged.length - 1];
           const call = op in WRAP ? `${WRAP[op]}(${left}, ${item})` : `${left}${g1}${op}${g2}${item}`;
           // 2 * INTERVAL '1' MONTH reste un intervalle, pas un nombre.
-          const interval = [left, item].some((x) => x.startsWith("ORA_YM(") || x.startsWith("ORA_MUL("));
+          const interval = [left, item].some((x) => x.startsWith("ORA_YM") || x.startsWith("ORA_MUL("));
           merged[merged.length - 1] = op === "*" && !interval ? numeric(call) : call;
         } else {
           kept.push([op, g1, g2]);
@@ -1887,6 +1905,14 @@ class Checker extends Rewriter {
           "un pourcentage s'écrit comme une fraction (tarif * 0.5, ou tarif * 50 / 100), " +
           "le reste d'une division avec MOD(a, b).";
       }
+      if (this.isOp(m, "~") && !this.isOp(m - 1, "!")) {
+        return "ORA-00911: ~: invalid character after <identifier> - ~ n'est pas un opérateur d'Oracle : différent " +
+          "s'écrit <> (ou !=).";
+      }
+      if (this.isOp(m, "^")) {
+        return "ORA-00927: missing equal sign - ^ ne s'emploie sous Oracle que dans ^= (différent de, comme <>) : " +
+          "une puissance s'écrit POWER(a, b).";
+      }
       if (this.isOp(m, "==")) {
         return "ORA-00936: missing expression - l'égalité s'écrit avec un seul = en SQL " +
           "(== est l'opérateur d'autres langages).";
@@ -2166,6 +2192,7 @@ export function schemaPrefixError(schema, name, created) {
 // colonne d'une vraie colonne ; sans elle, l'emploi des alias hors de leurs clauses n'est pas
 // contrôlé.
 export function checkOracle(sql, known = null, schema = null) {
+  sql = joinOperators(sql);
   // ROLLUP, CUBE, GROUPING SETS : contrôlés sur la liste de leurs expressions (oracle-grouping.js).
   const empty = emptyGrouping(sql);
   if (empty) return empty;
@@ -2666,6 +2693,7 @@ export function rewriteOracleSyntax(sql) {
 
 // views : noms des vues de la base, en majuscules (Set), pour CONNECT BY sur une vue.
 export function translateOracle(sql, { views = null } = {}) {
+  sql = joinOperators(sql);
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
     rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(rewriteNullTreatment(rewriteDoubledParens(sql)))))))))))))), views)));
 }
@@ -3592,6 +3620,24 @@ function shift(dt, days) {
 const YM = "\u0001YM";
 export function oraYm(n) {
   return n === null ? null : `${YM}${n}`;
+}
+// NUMTOYMINTERVAL(n, 'MONTH' | 'YEAR') et NUMTODSINTERVAL(n, 'DAY' | 'HOUR' | 'MINUTE' | 'SECOND'),
+// ajoutés à une date : nombre de mois marqué, nombre de jours.
+function unitOf(unit, factors, name) {
+  const factor = factors[String(unit).trim().toUpperCase()];
+  if (factor === undefined) {
+    throw `ORA-01760: illegal argument for function - l'unité de ${name} est ` +
+      `${Object.keys(factors).map((u) => `'${u}'`).join(", ")}, pas « ${unit} »`;
+  }
+  return factor;
+}
+export function oraYmInterval(n, unit) {
+  if (n === null || unit === null) return null;
+  return oraYm(Math.round(num(n) * unitOf(unit, { MONTH: 1, YEAR: 12 }, "NUMTOYMINTERVAL")));
+}
+export function oraDsInterval(n, unit) {
+  if (n === null || unit === null) return null;
+  return num(n) * unitOf(unit, { DAY: 86400, HOUR: 3600, MINUTE: 60, SECOND: 1 }, "NUMTODSINTERVAL") / 86400;
 }
 const ymOf = (v) => (typeof v === "string" && v.startsWith(YM) ? Number(v.slice(YM.length)) : null);
 
@@ -4590,7 +4636,9 @@ export function oraPercent(p, n) {
 }
 
 export const ORACLE_FUNCTIONS = {
-  ORA_YM: oraYm, ORA_PERCENT: oraPercent, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
+  ORA_YM: oraYm, ORA_YM_INTERVAL: oraYmInterval, ORA_DS_INTERVAL: oraDsInterval,
+  ORA_BOOL: oraBool, ORA_ARG_NUM: oraArgNum, ORA_ARG_DATE: oraArgDate,
+  ORA_PERCENT: oraPercent, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
   ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian, ORA_W_NTH: oraWindowNth,
   ORA_ADD: oraAdd, ORA_SUB: oraSub, ORA_MUL: oraMul, ORA_SNAP: oraSnap, ORA_DIV: oraDiv, ORA_CONCAT: oraConcat,
   ORA_NVL: oraNvl, ORA_NVL2: oraNvl2, ORA_MOD: oraMod, ORA_LPAD: oraLpad,

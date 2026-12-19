@@ -39,6 +39,7 @@ import {
   scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
 } from "./oracle-compat.js";
 import { runOracle, viewNames } from "./oracle-run.js";
+import { rewriteArguments } from "./oracle-arguments.js";
 import { dateItems, rewriteBlankPadded, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
 import { canonCell } from "./canon.js";
 import { explainError, explainStrict, schemaOf } from "./error-explain.js";
@@ -614,6 +615,10 @@ function bareQuery(text) {
   while (p.isOp(a, "(") && p.matchParen(a, b) === b - 1) { a++; b--; }
   return p.text(a, b);
 }
+
+// Erreurs levées en lisant une ligne, jamais à l'analyse : conversions, division par zéro, sous-requête
+// de plusieurs lignes, texte lu comme un booléen.
+const ROW_ERROR = /\bORA-(?:01722|01427|01476|01426|018[3-6]\d|61800)\b/;
 
 export class Session {
   constructor(SQL) {
@@ -2128,11 +2133,26 @@ export class Session {
   // Traduction d'un texte Oracle écrit par l'étudiant (CHECK, vue, CREATE TABLE … AS SELECT…),
   // valeurs CHAR comparées comme Oracle.
   // schema (avec ses TYPES) : conversions implicites des dates et des textes comparés à un nombre
-  // aussi (rewriteDateOperands, rewriteMixedOperands).
+  // aussi (rewriteDateOperands, rewriteMixedOperands), arguments et conditions typés (rewriteArguments).
   translate(sql, table = null, schema = null) {
     const oracle = translateOracle(expandJoinStars(sql, this.catalogColumns()), { views: viewNames(this.db, sql) });
-    const translated = schema ? rewriteMixedOperands(rewriteDateOperands(oracle, schema), schema) : oracle;
+    let translated = schema ? rewriteMixedOperands(rewriteDateOperands(oracle, schema), schema) : oracle;
+    if (schema) {
+      const typed = rewriteArguments(translated, schema);
+      if (typed.error && this.prepares(translated)) fail(typed.error);
+      translated = typed.sql ?? translated;
+    }
     return rewriteBlankPadded(translated, this.charColumns(table ? [table] : undefined));
+  }
+
+  // SQLite lit-il le texte (noms connus) ? Sinon, son erreur passe avant un refus de types, comme sous Oracle.
+  prepares(sql) {
+    try {
+      this.db.prepare(sql).free();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // Condition CHECK d'une table : un texte comparé à un nombre y est converti comme dans une requête.
@@ -3720,7 +3740,11 @@ export class Session {
       if (e.message.includes("columns") && aliases.length) {
         fail("ORA-01730: invalid number of column names specified");
       }
-      throw e;
+      // Erreur d'une ligne (ORA-01722…) : Oracle crée la vue, et ne la lèvera qu'à son interrogation.
+      if (!ROW_ERROR.test(e.message)) throw e;
+      const view = this.db.prepare(`SELECT * FROM ${quote(name)}`);
+      [names, rows] = [view.getColumnNames(), []];
+      view.free();
     }
     if (!aliases.length) {
       // Éléments de la requête écrite (SELECT * compris) : nom d'Oracle et expression sans alias
@@ -4698,9 +4722,18 @@ export class Session {
       }
       objects[t.key] = ["TABLE", cols, keys.sort().join(RS), rows(t.name)].join(GS);
     }
-    // Une vue invalide (ORA-04063) ne se lit pas : elle est notée telle, jamais égale à une vue attendue.
+    // Une vue invalide (ORA-04063), ou dont une ligne lève une erreur (ORA-01722…), ne se lit pas : elle est
+    // notée telle, jamais égale à une vue attendue.
+    const viewRows = (v) => {
+      try {
+        return this.compileError(v) ? "\x00INVALID" : rows(v.name);
+      } catch (e) {
+        if (!ROW_ERROR.test(e.message)) throw e;
+        return `\x00${ROW_ERROR.exec(e.message)[0]}`;
+      }
+    };
     for (const v of this.views) {
-      objects[v.key] = ["VIEW", String(v.cols.length), this.compileError(v) ? "\x00INVALID" : rows(v.name)].join(GS);
+      objects[v.key] = ["VIEW", String(v.cols.length), viewRows(v)].join(GS);
     }
     return objects;
   }

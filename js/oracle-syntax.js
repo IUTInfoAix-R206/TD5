@@ -4,6 +4,9 @@
 // - parenthèse non fermée : ORA-00921 pour une sous-requête comparée (« = (SELECT … »), ORA-00907
 //   ailleurs, avant tout autre contrôle ;
 // - opérateur sans opérande droit (« AND » en dernier, « a + FROM ») : ORA-00936 ;
+// - opérateur sans opérande gauche (« OR < 3 », « WHERE NOT IN (…) ») : ORA-00936 ;
+// - IS suivi d'autre chose que [NOT] NULL, TRUE, FALSE… (IS '', IS 'Lyon') : ORA-00908 ; ISNULL et
+//   NOTNULL de SQLite et PostgreSQL : ORA-03049 (ORA-02000 dans un CASE WHEN) ; x NOT NULL : ORA-00920 ;
 // - « * » en argument d'une autre fonction que COUNT, ou COUNT(DISTINCT *) : ORA-00936 ;
 // - DISTINCT après une expression du SELECT (« COUNT DISTINCT a ») : ORA-00923 ;
 // - UNION, INTERSECT, MINUS non suivi d'un SELECT : ORA-00928 ;
@@ -48,7 +51,7 @@ const misspelt = (r, m) => r.t[m]?.[0] === "id" && distance(r.t[m][1].toUpperCas
   ? ` (${r.t[m][1]} : vouliez-vous dire JOIN ?)` : "";
 
 export function checkSyntax(r) {
-  return continuation(r) ?? parentheses(r) ?? missingOperand(r) ?? starArgument(r) ??
+  return continuation(r) ?? parentheses(r) ?? missingOperand(r) ?? missingLeft(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
     misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? emptyList(r) ?? tupleArity(r) ?? subqueryThenList(r);
 }
 
@@ -112,6 +115,66 @@ function missingOperand(r) {
     return next >= n || r.isOp(next, ";")
       ? `ORA-00936: missing expression - la requête s'arrête après ${text} : il manque la suite.`
       : `ORA-00936: missing expression - il manque une expression après ${text}.`;
+  }
+  return null;
+}
+
+// Opérateur de comparaison sans opérande gauche : la colonne n'est pas répétée après AND ou OR.
+function missingLeft(r) {
+  for (let m = 1; m < r.t.length; m++) {
+    const word = r.isWord(m, "IN", "LIKE", "BETWEEN", "IS", "AND", "OR");
+    if (!word && !(r.t[m][0] === "op" && COMPARISONS.includes(r.t[m][1]))) continue;
+    const p = word && r.isWord(m - 1, "NOT") ? m - 2 : m - 1;
+    if (p < 0 || !(r.isOp(p, "(") || r.isWord(p, "WHERE", "HAVING", "AND", "OR", "NOT", "ON", "WHEN"))) continue;
+    const op = r.src.slice(r.t[p + 1][2], r.t[m][3]).toUpperCase();
+    if (["AND", "OR"].includes(op)) {
+      return `ORA-00936: missing expression - ${op} relie deux conditions : il manque celle de gauche, après ${r.t[p][1].toUpperCase()}.`;
+    }
+    return `ORA-00936: missing expression - il manque ce qui est comparé avant ${op} : après AND, OR ou WHERE, une ` +
+      `condition s'écrit en entier (colonne ${op} …), même si c'est la même colonne que la précédente.`;
+  }
+  return null;
+}
+
+// IS [NOT] suivi d'autre chose qu'un prédicat. COMMENT … IS 'texte' et PL/SQL (… IS BEGIN) à part.
+const PREDICATES = ["NULL", "TRUE", "FALSE", "JSON", "EMPTY", "OF", "A", "NAN", "INFINITE", "DANGLING", "PRESENT"];
+function isPredicate(r) {
+  const block = r.t.some((x, m) => r.isWord(m, "BEGIN", "DECLARE", "PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "TYPE"));
+  if (block) return null;
+  for (const { start, end } of r.reading().statements) {
+    if (r.isWord(start, "COMMENT")) continue;
+    for (let k = start + 1; k < end; k++) {
+      if (!r.isWord(k, "IS") || r.isOp(k - 1, ".")) continue;
+      const not = r.isWord(k + 1, "NOT");
+      const m = k + (not ? 2 : 1);
+      if (m < end && r.isWord(m, ...PREDICATES)) continue;
+      const [kind, text] = r.t[m < end ? m : m - 1];
+      const token = kind === "str" ? text.replace(/^[Nn]?'|'$/g, "") : kind === "qid" ? text.slice(1, -1) : text.toUpperCase();
+      const near = kind === "id" && m < end && distance(token, "NULL") <= 2 ? ` (${text} : vouliez-vous dire NULL ?)` : "";
+      const hint = kind === "str" && token === ""
+        ? `sous Oracle, la chaîne vide '' est NULL : écrivez IS ${not ? "NOT " : ""}NULL.`
+        : `IS ${not ? "NOT " : ""}s'emploie avec NULL${near} ; pour comparer à une valeur, écrivez ${not ? "<>" : "="}.`;
+      return `ORA-00908: Unexpected token ${token} after IS or IS NOT, when expecting a predicate, like NULL or TRUE. - ${hint}`;
+    }
+  }
+  return null;
+}
+
+// v ISNULL, v NOTNULL, v NOT NULL dans une condition (dans un SELECT, ISNULL serait l'alias de v).
+function nullWord(r) {
+  for (let k = 1; k < r.t.length; k++) {
+    const two = r.isWord(k, "NOT") && r.isWord(k + 1, "NULL");
+    if (!(two || r.isWord(k, "ISNULL", "NOTNULL")) || r.isOp(k + 1, "(", ".") || r.isOp(k - 1, ".")) continue;
+    if (!name(r, k - 1) && !r.isOp(k - 1, ")") && !["num", "str"].includes(r.t[k - 1][0])) continue;
+    let m = k - 1;
+    for (let depth = 0; m >= 0; m--) {
+      if (r.isOp(m, ")")) depth++;
+      else if (r.isOp(m, "(")) depth = Math.max(0, depth - 1);
+      else if (depth === 0 && r.isWord(m, "WHERE", "HAVING", "ON", "WHEN", "SELECT", "FROM", "THEN", "ELSE", "BY")) break;
+    }
+    if (m < 0 || !r.isWord(m, "WHERE", "HAVING", "ON", "WHEN")) continue;
+    const code = two ? "ORA-00920: invalid relational operator" : r.isWord(m, "WHEN") ? "ORA-02000: missing THEN keyword" : r.notValid(k);
+    return `${code} - sous Oracle, une valeur absente se teste par IS ${r.isWord(k, "ISNULL") ? "" : "NOT "}NULL.`;
   }
   return null;
 }

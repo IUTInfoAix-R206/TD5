@@ -16,11 +16,12 @@
 
 import {
   checkOracle, translateOracle, expandJoinStars, oracleHeaders, sqliteColumns, scalarMessage, untranslatedHierarchy,
-  Rewriter, SINGLE_ROW_ERROR,
+  joinOperators, Rewriter, SINGLE_ROW_ERROR,
 } from "./oracle-compat.js";
 import { explainError, explainStrict, schemaOf, updatedTwice, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
 import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
+import { rewriteArguments } from "./oracle-arguments.js";
 import { readQuery } from "./query-reading.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
@@ -49,7 +50,7 @@ export function runOracle(db, statement, {
   };
   const strict = checkOracle(statement, known, schema) ?? internalTable(statement);
   if (strict) return { error: explainStrict(statement, strict, schema) };
-  const prepared = prepare ? prepare(statement) : statement;
+  const prepared = joinOperators(prepare ? prepare(statement) : statement);
   // UPDATE dont un SET reçoit une sous-requête seule : ORA-30926 ou ORA-01427 d'Oracle quand elle rend
   // plusieurs lignes pour une ligne (setSubqueryRows), après les erreurs d'analyse de l'UPDATE. Un
   // SET scalaire n'est contrôlé que si SQLite lève ORA-01427 (base dans l'état d'avant l'instruction) ;
@@ -72,8 +73,17 @@ export function runOracle(db, statement, {
     // CHAR de la session (chars : Map(relation → Map(colonne → CHAR ?))).
     // * d'une jointure USING ou NATURAL : colonnes dans l'ordre d'Oracle (expandJoinStars).
     const columnsOf = columns ?? sqliteColumns(db);
-    translated = rewriteBlankPadded(rewriteMixedOperands(rewriteDateOperands(rewriteTextLiterals(translateOracle(expandJoinStars(prepared, columnsOf), { views: viewNames(db, prepared) }),
-      numericColumns(schema())), schema()), schema()), chars ? chars() : null);
+    translated = rewriteMixedOperands(rewriteDateOperands(rewriteTextLiterals(
+      translateOracle(expandJoinStars(prepared, columnsOf), { views: viewNames(db, prepared) }),
+      numericColumns(schema())), schema()), schema());
+    // Arguments et conditions de types incompatibles : SQLite lit d'abord les noms de la requête
+    // (ORA-00942, ORA-00904), comme Oracle, avant que ce refus ne soit levé.
+    const typed = rewriteArguments(translated, schema());
+    if (typed.error) {
+      db.prepare(translated).free();
+      throw typed.error;
+    }
+    translated = rewriteBlankPadded(typed.sql, chars ? chars() : null);
     if (finish) translated = finish(translated);
     const last = executeAll(db, translated, map, spent);
     if (early) {
