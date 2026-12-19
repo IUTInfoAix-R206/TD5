@@ -51,18 +51,11 @@ import { collect, withoutNational } from "./execute.js";
 import { AGGREGATES, RESERVED } from "./oracle-functions.js";
 import { readQuery, SqlReader } from "./query-reading.js";
 import { quoteNames, withoutQuotes } from "./name-words.js";
-import { dateFormatSize, numberFormatSize } from "./text-sizes.js";
+import { readExpression } from "./expression-reading.js";
+import { resultTypes, copyOf } from "./result-types.js";
 
 const DUAL = { key: "DUAL", name: "DUAL", cols: [{ key: "DUMMY", name: "DUMMY", type: "VARCHAR2", size: 1, precision: null, scale: null }] };
 const NOT_SIMULATED = "non simulé : ";
-// Type d'une colonne calculée (columnType) : fonctions qui rendent toujours un NUMBER…
-const NUMBER_CALLS = ["LENGTH", "INSTR", "SIGN", "TO_NUMBER", "MONTHS_BETWEEN", "EXTRACT", "COUNT", "GROUPING", "GROUPING_ID",
-  "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "PERCENT_RANK", "CUME_DIST"];
-// … un nombre du type de leur argument (BINARY_FLOAT, BINARY_DOUBLE, sinon NUMBER)…
-const SAME_NUMBER_CALLS = ["ABS", "CEIL", "FLOOR", "SQRT", "MOD", "SUM", "AVG", "RATIO_TO_REPORT"];
-// … un BINARY_DOUBLE dès qu'un argument est binaire ; une DATE.
-const DOUBLE_CALLS = ["POWER", "EXP", "LN", "LOG", "SIN", "COS", "TAN"];
-const DATE_RESULT_CALLS = ["TO_DATE", "ADD_MONTHS", "LAST_DAY", "NEXT_DAY"];
 // Calculées par Oracle dès la compilation quand leurs arguments sont constants.
 const CONSTANT_CALLS = ["UPPER", "LOWER", "INITCAP", "TRIM", "LTRIM", "RTRIM", "SUBSTR", "LPAD", "RPAD", "REPLACE", "CONCAT",
   "TO_CHAR", "LENGTH", "INSTR", "ROUND", "TRUNC", "ABS", "MOD", "POWER", "SIGN", "CEIL", "FLOOR", "SQRT", "TO_NUMBER", "NVL", "COALESCE"];
@@ -234,6 +227,15 @@ function expressionKeys(p, from = 0, to = p.t.length) {
     .map(word).sort().join(" ");
   return [exact, loose];
 }
+// Colonne recopiée d'une table ou d'une vue : son type, et son NOT NULL s'il est déclaré (pas celui d'une
+// clé primaire, ni du côté complété d'une jointure externe : relevé sous Oracle). Dans une vue, le
+// dictionnaire confond NOT NULL déclaré et clé primaire de la table de base : null.
+function recopiedColumn([table, col, outer]) {
+  const declared = () => table.cons.some((c) => c.notnull && c.cols[0] === col.key);
+  const notNull = outer ? false : table.cons ? declared() : col.notNull ? null : false;
+  return notNull === null ? null : { ...copyOf(col), notNull };
+}
+
 const sortedKey = (list) => JSON.stringify([...list].sort());
 
 function literal(value) {
@@ -3023,370 +3025,55 @@ export class Session {
     return [table, { ...col, type: "VARCHAR2", size: Math.max(col.size, left.size ?? 0) }, true];
   }
 
-  // Type que donne Oracle 23ai à une colonne de CREATE TABLE … AS (relevé sous Oracle) : une
-  // colonne recopie son type (et son NOT NULL déclaré, pas celui d'une clé primaire ni du côté
-  // complété d'une jointure externe) ; CAST donne son type ; un nombre : NUMBER ; 'abc' :
-  // CHAR de sa taille en octets ; SYSDATE, TO_DATE, date ± nombre : DATE ; COUNT, SUM, AVG,
-  // calcul sur des nombres : NUMBER ; MAX, MIN, UPPER, LOWER : le type de leur argument ; NVL,
-  // COALESCE sur des textes : VARCHAR2 de la plus grande taille (NULL ignoré) ; a || b : CHAR
-  // si tout est CHAR, sinon VARCHAR2, de la somme des tailles ('' : CHAR(0) ; NULL : rien, mais VARCHAR2). NULL seul : ORA-01723. Une
-  // fonction ne garde pas le NOT NULL. Fonctions numériques, de date, de texte, analytiques, TO_CHAR
-  // avec un format : test-session-types-calcules.mjs. Autre chose : null (non simulé).
+  // Type que donne Oracle 23ai à une colonne de CREATE TABLE … AS ou d'une vue, null s'il n'est pas
+  // simulé : une colonne recopie le sien (recopiedColumn), une expression suit les règles de
+  // result-types.js, sans NOT NULL.
   columnType(p, item, sources) {
-    const plain = (spec) => ({ type: spec.type, size: spec.size ?? null, precision: spec.precision ?? null,
-      scale: spec.scale ?? null, ...(spec.chars ? { chars: true } : {}) });
-    // Seul un NOT NULL déclaré est recopié, pas celui d'une clé primaire (relevé sous Oracle).
-    // Vue : son dictionnaire confond NOT NULL déclaré et clé primaire de la table de base : null.
-    const required = ([table, col, outer]) => {
-      if (outer) return false;
-      if (table.cons) return table.cons.some((c) => c.notnull && c.cols[0] === col.key);
-      return col.notNull ? null : false;
-    };
-    const isText = (t) => t && family(t) === "text" && t.size !== null && !t.chars &&
-      ["CHAR", "VARCHAR2"].includes(t.type);
-    const NUMBER = { type: "NUMBER", size: null, precision: null, scale: null };
-    const DATE = { type: "DATE", size: null, precision: null, scale: null };
-    // NULL (entre parenthèses ou non), opérande d'une concaténation.
-    const nullWord = (x, y) => {
-      while (y - x >= 2 && p.isOp(x, "(") && p.matchParen(x, y) === y - 1) { x++; y--; }
-      return y - x === 1 && p.isWord(x, "NULL");
-    };
-    // a || b, CONCAT(a, b) : CHAR si tout est CHAR, sinon VARCHAR2, de la somme des tailles ('' est
-    // un CHAR(0)) ; NULL n'ajoute rien mais rend le résultat VARCHAR2 (s || '' reste CHAR(3),
-    // s || NULL est VARCHAR2(3), relevé sous Oracle) ; que des NULL : ORA-01723.
-    const concatenation = (parts, limit = Infinity) => {
-      const kept = parts.filter(([u, v]) => !nullWord(u, v));
-      if (!kept.length) fail("ORA-01723: zero-length columns are not allowed");
-      const types = kept.map(([u, v]) => infer(u, v));
-      // N'…' (NCHAR) || CHAR : NCHAR de la somme des longueurs (relevé sous Oracle 23ai) ;
-      // autre mélange avec un type national : non simulé.
-      const national = (t) => t?.type === "NCHAR" && t.size !== null;
-      if (types.some(national) && kept.length === parts.length &&
-          types.every((t) => national(t) || (isText(t) && t.type === "CHAR"))) {
-        return { type: "NCHAR", size: Math.min(types.reduce((n, t) => n + t.size, 0), limit), precision: null, scale: null };
-      }
-      const sizes = kept.map(([u, v], i) => (isText(types[i]) ? types[i].size : textSize(u, v)));
-      if (sizes.includes(null)) return null;
-      const size = Math.min(sizes.reduce((n, t) => n + t, 0), limit);
-      const char = kept.length === parts.length && types.every((t) => t?.type === "CHAR");
-      return { type: char ? "CHAR" : "VARCHAR2", size, precision: null, scale: null };
-    };
-    // Taille calculée : au plus 4000 octets (relevé sous Oracle 23ai ; 0 : refusé par CREATE
-    // TABLE … AS SELECT, admis dans une vue).
-    const varchar = (size) => ({ type: "VARCHAR2", size: Math.min(size, 4000), precision: null, scale: null });
-    // Expression constante (littéraux et CONSTANT_CALLS) : sa valeur en texte (null pour NULL),
-    // qu'Oracle calcule à la compilation ; undefined si elle ne l'est pas.
-    // Type et valeur d'une même portion : lus une fois (sinon, le coût double à chaque NVL imbriqué).
-    const once = (read) => {
-      const known = new Map();
-      return (x, y) => {
-        const key = `${x},${y}`;
-        if (!known.has(key)) known.set(key, read(x, y));
-        return known.get(key);
-      };
-    };
-    const constant = once((x, y) => {
-      for (let m = x; m < y; m++) {
-        if (p.t[m].kind === "qid") return undefined;
-        if (p.t[m].kind !== "id" || p.isWord(m, "NULL")) continue;
-        if (p.isWord(m, "DATE") && p.t[m + 1]?.kind === "str") continue;
-        if (p.isWord(m, "FROM", "LEADING", "TRAILING", "BOTH")) continue;
-        if (!p.isOp(m + 1, "(") || !CONSTANT_CALLS.includes(p.t[m].upper)) return undefined;
-      }
-      const query = `SELECT '' || (${p.text(x, y)}) FROM dual`;
-      try {
-        const value = this.asOracle(query, () => query, (message) => message).rows[0][0];
-        return value === null || value === "" ? null : String(value);
-      } catch (e) {
-        if (e instanceof SessionError && !e.interrupted) return undefined;
-        throw e;
-      }
+    if (item.origin) return recopiedColumn(item.origin);
+    const constants = new Map();
+    const typeOf = resultTypes({
+      family,
+      emptyColumn: () => fail("ORA-01723: zero-length columns are not allowed"),
+      column: (node) => {
+        const origin = node.kind === "name" ? this.columnAt(p, node.start, node.end, sources) : null;
+        return origin ? recopiedColumn(origin) : undefined;
+      },
+      constant: (node) => {   // lue une fois par portion : elle s'exécute
+        const key = `${node.start},${node.end}`;
+        if (!constants.has(key)) constants.set(key, this.constantText(p, node.start, node.end));
+        return constants.get(key);
+      },
+      cast: ({ type: [start, end] }) => {
+        const spec = p.sub(start, end), type = parseType(spec);
+        return spec.done() ? copyOf(type) : null;
+      },
+      subquery: (node) => {
+        if (!p.isWord(node.start, "SELECT")) return null;
+        const sub = p.sub(node.start, node.end), items = this.selectItems(sub);
+        return items?.length === 1 ? this.columnType(sub, items[0], items.sources) : null;
+      },
     });
-    // Taille d'un opérande lu comme un texte : NUMBER 40, DATE 18 (DD-MON-RR) ; null si inconnue.
-    const textSize = (u, v) => {
-      const value = constant(u, v);
-      if (value !== undefined) {
-        // Quotient sans fin (1/3) : 40 sous Oracle, qui en garde tous les chiffres.
-        if (value !== null && /^-?\d*\.\d{14,}$/.test(value)) return 40;
-        return value === null ? 0 : new TextEncoder().encode(value).length;
-      }
-      const t = infer(u, v);
-      if (isText(t)) return t.size;
-      return !t ? null : family(t) === "number" ? 40 : t.type === "DATE" ? 18 : null;
-    };
-    // Type d'un calcul sur des nombres (un texte y est converti) : préséance d'Oracle.
-    const number = (types, double = false) => {
-      if (types.some((t) => !t || !["number", "text"].includes(family(t)))) return null;
-      const top = ["BINARY_DOUBLE", "BINARY_FLOAT"].map((type) => types.find((t) => t.type === type)).find(Boolean);
-      if (top && double) return { type: "BINARY_DOUBLE", size: null, precision: null, scale: null };
-      return top ? plain(top) : NUMBER;
-    };
-    // NVL, NVL2, GREATEST, LEAST, LAG… : la famille de la première valeur qui n'est pas NULL ; un
-    // texte a la plus grande des tailles.
-    const byFirst = (ranges) => {
-      const kept = ranges.filter(([u, v]) => !nullWord(u, v));
-      if (!kept.length) return varchar(0);
-      const first = infer(...kept[0]);
-      if (!first) return null;
-      if (first.type === "DATE") return DATE;
-      if (family(first) === "number") {
-        return number([first, ...kept.slice(1).map((r) => infer(...r)).filter((t) => t && family(t) === "number")]);
-      }
-      if (!isText(first)) return null;
-      const sizes = kept.map((r) => textSize(...r));
-      return sizes.includes(null) ? null : varchar(Math.max(...sizes));
-    };
-    const infer = once((x, y) => {
-      while (y - x >= 2 && p.isOp(x, "(") && p.matchParen(x, y) === y - 1) { x++; y--; }
-      if (x >= y) return null;
-      const origin = this.columnAt(p, x, y, sources);
-      if (origin) {
-        const notNull = required(origin);
-        return notNull === null ? null : { ...plain(origin[1]), notNull };
-      }
-      // a || b
-      const parts = [];
-      for (let m = x, from = x, depth = 0; m <= y; m++) {
-        if (m === y || (depth === 0 && p.isOp(m, "||"))) { parts.push([from, m]); from = m + 1; continue; }
-        depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
-      }
-      if (parts.length > 1) return concatenation(parts);
-      // calcul : + - * / au premier niveau (hors signe en tête)
-      const operands = [];
-      const ops = [];
-      for (let m = x, from = x, depth = 0; m <= y; m++) {
-        if (m === y) { operands.push([from, m]); break; }
-        if (depth === 0 && m > from && p.isOp(m, "+", "-", "*", "/")) {
-          operands.push([from, m]); ops.push(p.t[m].text); from = m + 1; continue;
-        }
-        depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
-      }
-      if (operands.length > 1) {
-        const kept = operands.filter(([u, v]) => !nullWord(u, v));
-        if (!kept.length || constant(x, y) === null) fail("ORA-01723: zero-length columns are not allowed");
-        // Un opérande NULL ne change pas le type : n + NULL est un NUMBER, d + NULL une DATE.
-        const types = operands.map(([u, v]) => (nullWord(u, v) ? NUMBER : infer(u, v)));
-        if (types.some((t) => !t)) return null;
-        const families = types.map((t) => family(t));
-        if (families.every((f) => f === "number" || f === "text")) return number(types);
-        if (operands.length === 2 && families[0] === "date" && ["number", "text"].includes(families[1]) && ops[0] !== "*" && ops[0] !== "/") return DATE;
-        if (operands.length === 2 && families[0] === "number" && families[1] === "date" && ops[0] === "+") return DATE;
-        if (operands.length === 2 && families.every((f) => f === "date") && ops[0] === "-") return NUMBER;
-        return null;
-      }
-      // -x : un calcul, NUMBER sans précision ni NOT NULL ; +x : le type de x (relevé sous Oracle).
-      if (y - x >= 2 && p.isOp(x, "-")) return number([infer(x + 1, y)]);
-      if (y - x >= 2 && p.isOp(x, "+")) return infer(x + 1, y);
-      if (y - x === 2 && p.isWord(x, "DATE") && p.t[x + 1].kind === "str") return DATE;
-      const { kind, text, upper } = p.t[x];
-      if (y - x === 1) {
-        if (kind === "num") return NUMBER;
-        if (kind === "str") {
-          // N'…' : NCHAR de sa longueur en caractères (2 octets chacun dans le dictionnaire).
-          const national = /^[Nn]/.test(text), value = text.slice(national ? 2 : 1, -1).replace(/''/g, "'");
-          const length = national ? [...value].length : new TextEncoder().encode(value).length;
-          // '' : CHAR(0), refusé (ORA-01723) seulement comme colonne d'une table (createTableAs).
-          return { type: national ? "NCHAR" : "CHAR", size: length, precision: null, scale: null };
-        }
-        if (p.isWord(x, "NULL")) fail("ORA-01723: zero-length columns are not allowed");
-        if (p.isWord(x, "SYSDATE", "CURRENT_DATE")) return DATE;
-        return null;
-      }
-      // Sous-requête scalaire : le type de sa colonne.
-      if (p.isWord(x, "SELECT")) {
-        const sub = p.sub(x, y);
-        const inner = this.selectItems(sub);
-        if (!inner || inner.length !== 1) return null;
-        const t = this.columnType(sub, inner[0], inner.sources);
-        return t ? plain(t) : null;
-      }
-      // Valeur d'un CASE ou d'un DECODE : texte de la plus grande taille ; CASE : CHAR si toutes
-      // sont des CHAR de même taille (littéraux compris) ; nombres d'un même type : ce type, NUMBER
-      // de précisions différentes : NUMBER ; NULL ignoré (relevé sous Oracle 23ai).
-      const results = (ranges, chars) => {
-        const types = ranges.filter(([u, v]) => !(v - u === 1 && p.isWord(u, "NULL"))).map(([u, v]) => infer(u, v));
-        if (!types.length || types.some((t) => !t)) return null;
-        if (types.every((t) => family(t) === "number")) {
-          const same = (t) => t.type === types[0].type && (t.precision ?? null) === (types[0].precision ?? null) &&
-            (t.scale ?? null) === (types[0].scale ?? null);
-          if (types.every(same)) return plain(types[0]);
-          // Mélange : préséance d'Oracle (BINARY_DOUBLE, puis BINARY_FLOAT, puis NUMBER).
-          const top = ["BINARY_DOUBLE", "BINARY_FLOAT"].map((type) => types.find((t) => t.type === type)).find(Boolean);
-          if (top) return plain(top);
-          return types.every((t) => t.type === "NUMBER") ? NUMBER : null;
-        }
-        if (types.every((t) => family(t) === "date" && t.type === "DATE")) return DATE;
-        if (!types.every(isText)) return null;
-        const size = Math.max(...types.map((t) => t.size));
-        const fixed = chars && types.every((t) => t.type === "CHAR" && t.size === size);
-        return { type: fixed ? "CHAR" : "VARCHAR2", size, precision: null, scale: null };
-      };
-      if (p.isWord(x, "CASE") && p.isWord(y - 1, "END")) {
-        const ranges = [];
-        let from = null;
-        for (let m = x + 1, depth = 0, cases = 0; m < y; m++) {
-          depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
-          if (depth) continue;
-          if (p.isWord(m, "CASE")) { cases++; continue; }
-          if (p.isWord(m, "END") && cases) { cases--; continue; }
-          if (cases) continue;
-          if (p.isWord(m, "WHEN", "ELSE", "END")) {
-            if (from !== null) ranges.push([from, m]);
-            from = p.isWord(m, "ELSE") ? m + 1 : null;
-          } else if (p.isWord(m, "THEN")) from = m + 1;
-        }
-        return results(ranges, true);
-      }
-      const close = kind === "id" && p.isOp(x + 1, "(") ? p.matchParen(x + 1, y) : null;
-      if (close === null || close < 0) return null;
-      const fn = upper;
-      // f(…) [IGNORE | RESPECT NULLS] OVER (…) : le type de f.
-      const over = p.isWord(close + 1, "IGNORE", "RESPECT") ? close + 3 : close + 1;
-      const windowed = over < y && p.isWord(over, "OVER") && p.isOp(over + 1, "(") && p.matchParen(over + 1, y) === y - 1;
-      if (close !== y - 1 && !windowed) return null;
-      const args = p.splitTop(x + 2, close);
-      if (fn === "CAST") {
-        const [u, v] = args.length === 1 ? args[0] : [0, 0];
-        let as = -1;
-        for (let m = u, depth = 0; m < v; m++) {
-          depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
-          if (depth === 0 && p.isWord(m, "AS")) as = m;
-        }
-        if (as < 0) return null;
-        const typed = p.sub(as + 1, v);
-        const spec = parseType(typed);
-        if (!typed.done()) return null;
-        return plain(spec);
-      }
-      if (DATE_RESULT_CALLS.includes(fn)) return DATE;
-      const isNull = ([u, v]) => nullWord(u, v) || constant(u, v) === null;
-      if (NUMBER_CALLS.includes(fn)) {
-        if (["LENGTH", "INSTR", "SIGN", "TO_NUMBER"].includes(fn) && args.length && isNull(args[0])) {
-          fail("ORA-01723: zero-length columns are not allowed");
-        }
-        return NUMBER;
-      }
-      if (SAME_NUMBER_CALLS.includes(fn) || DOUBLE_CALLS.includes(fn)) {
-        if (!args.length) return null;
-        const ranges = args.map(([u, v]) => [p.isWord(u, "DISTINCT", "ALL") ? u + 1 : u, v]);
-        if (ranges.some((r) => isNull(r))) {
-          if (fn === "SUM" || fn === "AVG") return NUMBER;
-          if (ranges.every(([u, v]) => constant(u, v) !== undefined)) fail("ORA-01723: zero-length columns are not allowed");
-        }
-        return number(ranges.map(([u, v]) => (nullWord(u, v) ? NUMBER : infer(u, v))), DOUBLE_CALLS.includes(fn));
-      }
-      // ROUND et TRUNC d'une date : DATE ; d'un nombre avec des décimales : NUMBER.
-      if ((fn === "ROUND" || fn === "TRUNC") && args.length) {
-        if (isNull(args[0])) fail("ORA-01723: zero-length columns are not allowed");
-        const t = infer(...args[0]);
-        if (t?.type === "DATE") return DATE;
-        return args.length === 1 ? number([t]) : number([t]) && NUMBER;
-      }
-      if (fn === "MEDIAN" && args.length === 1) {
-        const t = infer(...args[0]);
-        return t?.type === "DATE" ? DATE : number([t]);
-      }
-      if (fn === "NVL" && args.length === 2) {
-        const t = byFirst(args);
-        return t?.type === "VARCHAR2" && constant(x, y) !== undefined ? varchar(textSize(x, y)) : t;
-      }
-      if (fn === "NVL2" && args.length === 3) return byFirst(args.slice(1));
-      if ((fn === "GREATEST" || fn === "LEAST") && args.length) return byFirst(args);
-      if (windowed && (fn === "LAG" || fn === "LEAD") && args.length) return byFirst([args[0], ...args.slice(2)]);
-      if (windowed && ["FIRST_VALUE", "LAST_VALUE", "NTH_VALUE"].includes(fn) && args.length) {
-        let [u, v] = args[0];
-        if (p.isWord(v - 1, "NULLS") && p.isWord(v - 2, "IGNORE", "RESPECT")) v -= 2;
-        const t = infer(u, v);
-        return t && family(t) === "number" ? number([t]) : t && plain(t);
-      }
-      // COALESCE : CHAR si tout est CHAR de même taille ; sinon comme NVL.
-      if (fn === "COALESCE" && args.length >= 2) {
-        const kept = args.filter(([u, v]) => !nullWord(u, v)).map((r) => infer(...r));
-        if (kept.length && kept.every((t) => isText(t) && t.type === "CHAR" && t.size === kept[0].size)) return plain(kept[0]);
-        const value = constant(x, y);
-        return typeof value === "string" && isText(kept[0]) ? varchar(textSize(x, y)) : byFirst(args);
-      }
-      // NULLIF : le type de la première valeur.
-      if (fn === "NULLIF" && args.length === 2 && !nullWord(...args[0])) {
-        const t = infer(...args[0]);
-        return t && family(t) === "number" ? number([t]) : t && plain(t);
-      }
-      if (["MAX", "MIN", "UPPER", "LOWER"].includes(fn) && args.length === 1) {
-        let [u, v] = args[0];
-        if ((fn === "MAX" || fn === "MIN") && p.isWord(u, "DISTINCT")) u++;
-        if (nullWord(u, v)) return varchar(0);
-        const t = infer(u, v);
-        // UPPER et LOWER d'un nombre ou d'une date : VARCHAR2 de leur taille en texte.
-        if (fn === "UPPER" || fn === "LOWER") {
-          if (t && family(t) === "text") return plain(t);
-          const size = textSize(u, v);
-          return size === null ? null : varchar(size);
-        }
-        // MAX et MIN d'un NUMBER ou d'un FLOAT : NUMBER sans précision ni échelle ; d'un BINARY_FLOAT
-        // ou d'un BINARY_DOUBLE : ce type (relevé sous Oracle 23ai).
-        if (t && ["NUMBER", "FLOAT"].includes(t.type)) return NUMBER;
-        return t ? plain(t) : null;
-      }
-      // Relevés sous Oracle 23ai (AL32UTF8 : jusqu'à 4 octets par caractère).
-      // Tout est constant : la longueur du résultat.
-      const folds = ["INITCAP", "TRIM", "LTRIM", "RTRIM", "SUBSTR", "LPAD", "RPAD", "REPLACE"].includes(fn) ||
-        (fn === "TO_CHAR" && !(args.length === 1 && isText(nullWord(...args[0]) ? null : infer(...args[0]))));
-      // TO_CHAR d'un nombre avec un format : toujours la taille du format.
-      const formatted = fn === "TO_CHAR" && args.length > 1 && (isNull(args[0]) || infer(...args[0])?.type !== "DATE");
-      if (folds && !formatted && constant(x, y) !== undefined) return varchar(textSize(x, y));
-      // Entier constant ; null : inconnu à la compilation.
-      const integer = ([u, v]) => {
-        const value = constant(u, v);
-        return value === undefined || value === null || !Number.isFinite(Number(value)) ? null : Math.trunc(Number(value));
-      };
-      const sized = (size) => (size === null ? null : varchar(size));
-      if (fn === "INITCAP" && args.length === 1) return sized(textSize(...args[0]));
-      if (fn === "TRIM" && args.length === 1) {
-        let [u, v] = args[0];
-        for (let m = u, depth = 0; m < v; m++) {
-          depth += (p.isOp(m, "(") ? 1 : 0) - (p.isOp(m, ")") ? 1 : 0);
-          if (depth === 0 && p.isWord(m, "FROM")) { u = m + 1; break; }
-        }
-        return sized(textSize(u, v));
-      }
-      if ((fn === "LTRIM" || fn === "RTRIM") && args.length <= 2 && args.length) return sized(textSize(...args[0]));
-      if (fn === "SUBSTR" && (args.length === 2 || args.length === 3)) {
-        const size = textSize(...args[0]), from = integer(args[1]);
-        const length = args.length === 3 ? integer(args[2]) : null;
-        if (size === null) return null;
-        const left = from === null || from === 0 ? size : from > 0 ? size - from + 1 : -from > size ? 0 : -from;
-        return varchar(4 * Math.max(0, Math.min(left, length ?? Infinity)));
-      }
-      if ((fn === "RPAD" || fn === "LPAD") && (args.length === 2 || args.length === 3)) {
-        const width = integer(args[1]);
-        return textSize(...args[0]) === null ? null : varchar(width === null ? 4000 : 4 * Math.max(0, width));
-      }
-      // REPLACE : chaque octet du texte peut devenir le remplacement.
-      if (fn === "REPLACE" && (args.length === 2 || args.length === 3)) {
-        const size = textSize(...args[0]), by = args.length === 3 ? textSize(...args[2]) : 0;
-        return size === null || by === null ? null : varchar(size * Math.max(by, 1));
-      }
-      if (fn === "TO_CHAR" && args.length) {
-        const t = nullWord(...args[0]) ? NUMBER : infer(...args[0]);
-        if (args.length === 1) return isText(t) ? plain(t) : sized(textSize(...args[0]));
-        if (!t || (t.type !== "DATE" && !["number", "text"].includes(family(t)))) return null;
-        const date = t.type === "DATE", format = constant(...args[1]);
-        if (format === undefined) return varchar(date ? 75 : 4000);
-        if (format === null) return varchar(date ? 18 : 1);
-        return sized(date ? dateFormatSize(format) : numberFormatSize(format));
-      }
-      if (fn === "CONCAT" && args.length === 2) return concatenation(args, 4000);
-      if (fn === "DECODE" && args.length >= 3) {
-        const ranges = args.slice(1).filter((_, i, all) => i % 2 === 1 || i === all.length - 1);
-        return results(ranges, false) ?? byFirst(ranges);
-      }
-      return null;
-    });
-    if (item.origin) {
-      const notNull = required(item.origin);
-      return notNull === null ? null : { ...plain(item.origin[1]), notNull };
+    return typeOf(readExpression(p, item.start, item.end));
+  }
+
+  // Valeur en texte d'une expression constante (littéraux et CONSTANT_CALLS), qu'Oracle calcule à la
+  // compilation : null pour NULL, undefined si l'expression n'est pas constante.
+  constantText(p, start, end) {
+    for (let m = start; m < end; m++) {
+      if (p.t[m].kind === "qid") return undefined;
+      if (p.t[m].kind !== "id" || p.isWord(m, "NULL")) continue;
+      if (p.isWord(m, "DATE") && p.t[m + 1]?.kind === "str") continue;
+      if (p.isWord(m, "FROM", "LEADING", "TRAILING", "BOTH")) continue;
+      if (!p.isOp(m + 1, "(") || !CONSTANT_CALLS.includes(p.t[m].upper)) return undefined;
     }
-    return infer(item.start, item.end);
+    const query = `SELECT '' || (${p.text(start, end)}) FROM dual`;
+    try {
+      const value = this.asOracle(query, () => query, (message) => message).rows[0][0];
+      return value === null || value === "" ? null : String(value);
+    } catch (e) {
+      if (e instanceof SessionError && !e.interrupted) return undefined;
+      throw e;
+    }
   }
 
   // « ( a, b ) » ou un seul élément : liste de sous-analyseurs.
