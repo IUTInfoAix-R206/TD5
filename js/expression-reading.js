@@ -1,7 +1,8 @@
 // expression-reading.js - Lecture d'une expression : l'arbre d'une portion [start, end[ d'un texte SQL.
 // Complète la Lecture d'une requête (query-reading.js), qui s'arrête aux éléments du SELECT.
 //
-// readExpression(text, start, end), text : jetons (SqlTokens, sql-tokens.js) → { kind, start, end, parenthesized, … } :
+// readExpression(text, start, end), text : jetons (SqlTokens, sql-tokens.js) → { kind, start, end, parentheses, … } :
+//   (parentheses : nombre de parenthèses ôtées autour, start et end sont à l'intérieur)
 //   "null" | "clock" (SYSDATE, CURRENT_DATE) | "date" (DATE '…')
 //   "number" { text } | "string" { value, national } | "name" (colonne, qualifiée ou non)
 //   "concat" { operands } | "arithmetic" { operands, operators } | "sign" { sign, operand }
@@ -10,16 +11,17 @@
 //   "modified" { word, operand }   argument précédé de DISTINCT / ALL ou suivi de IGNORE / RESPECT NULLS
 //   "unknown"                      forme que la Lecture ne connaît pas : jamais une erreur
 export function readExpression(text, start, end) {
-  const node = (kind, more = {}) => ({ kind, start, end, parenthesized, ...more });
+  const node = (kind, more = {}) => ({ kind, start, end, parentheses, ...more });
   const read = (a, b) => readExpression(text, a, b);
   const readAll = (ranges) => ranges.map(([a, b]) => read(a, b));
 
-  let parenthesized = false;
+  let parentheses = 0;
   while (text.isOp(start, "(") && text.matchParen(start, end) === end - 1) {
     start++; end--;
-    parenthesized = true;
+    parentheses++;
   }
   if (start >= end) return node("unknown");
+  if (text.isWord(start, "SELECT", "WITH")) return node("subquery");   // avant ses propres opérateurs
 
   const concat = splitAt(text, start, end, ["||"]);
   if (concat.operators.length) return node("concat", { operands: readAll(concat.ranges) });
@@ -39,10 +41,9 @@ export function readExpression(text, start, end) {
   }
   if (end - start === 2 && text.isWord(start, "DATE") && text.t[start + 1].kind === "str") return node("date");
   if (end - start === 3 && text.isOp(start + 1, ".")) return node("name");
-  if (text.isWord(start, "SELECT", "WITH")) return node("subquery");
   if (text.isWord(start, "CASE")) {
-    const results = caseResults(text, start, end);
-    return results ? node("case", { results: readAll(results) }) : node("unknown");
+    const parts = readCase(text, start);
+    return parts?.close === end - 1 ? node("case", { results: readAll(parts.results) }) : node("unknown");
   }
   return first.kind === "id" && text.isOp(start + 1, "(") ? readCall() : node("unknown");
 
@@ -100,12 +101,22 @@ function splitAt(text, start, end, signs) {
   return { ranges: [...ranges, [from, end]], operators };
 }
 
-// Valeurs rendues par CASE … END (THEN et ELSE), ou null si la portion n'est pas un seul CASE.
-function caseResults(text, start, end) {
-  const inside = [...topLevel(text, start + 1, end)];
-  if (!text.isWord(end - 1, "END")) return null;
-  const marks = inside.filter((m) => text.isWord(m, "WHEN", "THEN", "ELSE"));
-  return marks.flatMap((m, i) => (text.isWord(m, "WHEN") ? [] : [[m + 1, marks[i + 1] ?? end - 1]]));
+// CASE écrit en k : portions de l'expression comparée (CASE d WHEN …), des WHEN et des valeurs rendues
+// (THEN, ELSE), position de son END ; null s'il n'est pas écrit CASE … WHEN … THEN … [ELSE …] END.
+export function readCase(text, k) {
+  const marks = [];
+  let close = null;
+  for (let m = k + 1, depth = 0; m < text.t.length; m++) {
+    if (text.isOp(m, ")") || text.isWord(m, "END")) {
+      if (depth === 0) { close = m; break; }
+      depth--;
+    } else if (text.isOp(m, "(") || text.isWord(m, "CASE")) depth++;
+    else if (depth === 0 && text.isWord(m, "WHEN", "THEN", "ELSE")) marks.push(m);
+  }
+  const words = marks.map((m) => text.t[m].upper);
+  if (close === null || !text.isWord(close, "END") || !/^(WHEN THEN ?)+(ELSE)?$/.test(words.join(" "))) return null;
+  const spans = (...kept) => marks.map((m, i) => [m + 1, marks[i + 1] ?? close]).filter((_, i) => kept.includes(words[i]));
+  return { compared: [k + 1, marks[0]], whens: spans("WHEN"), results: spans("THEN", "ELSE"), close };
 }
 
 function stringValue(literal) {

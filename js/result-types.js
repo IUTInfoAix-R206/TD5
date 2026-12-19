@@ -111,7 +111,7 @@ export function resultTypes({ column, constant, subquery, cast, family, emptyCol
   // CASE, DECODE : le type commun des résultats ; keepsChar : des CHAR de même taille restent CHAR.
   // Une branche calculée qui vaut NULL (THEN NULL + 1) : type non simulé, sauf si elles le sont toutes.
   function commonType(results, { keepsChar }) {
-    const kept = results.filter((n) => n.kind !== "null" || n.parenthesized);
+    const kept = results.filter((n) => n.kind !== "null" || n.parentheses);
     const empty = kept.filter(isNull);
     if (keepsChar && empty.length) return empty.length === results.length ? emptyColumn() : null;
     const types = kept.map(typeOf);
