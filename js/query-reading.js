@@ -79,6 +79,7 @@ function nthFrom(rw, m) {
 //   condition ON ou USING d'une jointure) ; lecture tolérante, celle des explications
 //   d'erreurs : AS admis devant l'alias, la liste s'arrête au premier élément qui n'est ni un
 //   nom ni une parenthèse fermée ; table dérivée : open et close (ses parenthèses), table null ;
+//   FROM (a JOIN b …) : les relations de la jointure, pas la parenthèse ;
 //   at : position du mot qui ouvre la liste ; source : numéro de l'élément du FROM (entre
 //   virgules : les tables d'une jointure ANSI en partagent un) ; joined : membre d'une jointure
 //   ANSI ; calculées à la première demande.
@@ -217,19 +218,30 @@ export function readQuery(source) {
     afterSetOp: (k) => afterSet[k],
     get selects() { readSelects(); return selects; },
     selectOf: (k) => { readSelects(); return selectAt[k] ?? null; },
-    get relations() { return (relations ??= readRelations(rw, statements)); },
+    get relations() { return (relations ??= readRelations(rw, statements, opensQuery)); },
   };
 }
 
 // Relations nommées après FROM, JOIN, INTO, UPDATE et DELETE (voir relations ci-dessus) : la
 // lecture tolérante des explications d'erreurs, qui suit un texte souvent erroné.
-function readRelations(rw, statements) {
+function readRelations(rw, statements, opensQuery) {
   const t = rw.t;
   const word = (k) => (k >= 0 && k < t.length && t[k][0] === "id" ? t[k][1].toUpperCase() : null);
   const isName = (k) => k < t.length && ["id", "qid"].includes(t[k][0]) && !KEYWORDS.has(t[k][1].toUpperCase());
   const heads = new Set(statements.map((s) => s.start));
   const relations = [];
+  const groups = new Map();                                // relation → « ( » des jointures qui l'ouvrent
   const relation = (m) => {
+    // FROM (a JOIN b ON …) : la première relation de la jointure ; les autres suivent leur JOIN.
+    if (rw.isOp(m, "(") && !opensQuery(m)) {
+      const close = rw.matchParen(m, t.length), before = relations.length;
+      if (close !== null && relation(m + 1) !== null && relations.length > before) {
+        const first = relations[relations.length - 1];
+        groups.set(first, [...(groups.get(first) ?? []), m]);
+        return close + 1;
+      }
+      relations.length = before;
+    }
     const item = { start: m, schema: null, table: null, open: null, close: null, alias: null };
     if (rw.isOp(m, "(")) {
       const close = rw.matchParen(m, t.length);
@@ -263,7 +275,7 @@ function readRelations(rw, statements) {
     if (nthFrom(rw, k)) continue;
     if (!["FROM", "JOIN", "INTO", "UPDATE"].includes(w) && !(w === "DELETE" && heads.has(k) && word(k + 1) !== "FROM")) continue;
     // JOIN : même élément du FROM que la relation qui le précède au même niveau.
-    const left = w === "JOIN" ? relations.findLast((r) => depthBetween(rw, r.start, k)) : null;
+    const left = w === "JOIN" ? relations.findLast((r) => r.start < k && [r.start, ...(groups.get(r) ?? [])].some((p) => depthBetween(rw, p, k))) : null;
     if (left) left.joined = true;
     for (let m = k + 1, first = true; ; first = false) {
       const before = relations.length;
