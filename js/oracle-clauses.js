@@ -18,7 +18,9 @@
 //   checkWithPlace (contrôle strict) : WITH entre parenthèses là où Oracle n'en veut pas (misplacedWith) ;
 //   rewriteDoubledParens (traduction) : ((SELECT …)) devient (SELECT …).
 // Tests : scripts/test-oracle-clauses.mjs ; sous Oracle, sonde « ordre des clauses ».
-import { Rewriter, AGGREGATES, KEYWORDS } from "./oracle-compat.js";
+import { AGGREGATES } from "./oracle-functions.js";
+import { KEYWORDS } from "./sql-tokens.js";
+import { SqlReader } from "./query-reading.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 
@@ -32,7 +34,7 @@ export function rewriteClauseOrder(sql) {
 // stricts ont refusé toute colonne qu'il lirait, ORA-00979) ; SQLite le refuse.
 function rewriteLoneHaving(sql) {
   if (!/\bHAVING\b/i.test(sql)) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const q = r.reading();
   const edits = [];
   for (const sel of q.selects) {
@@ -59,7 +61,7 @@ function rewriteLoneHaving(sql) {
 // SQLite par la colonne de ce rang ; « 1+0 » est une constante pour les deux.
 function rewriteGroupConstants(sql) {
   if (!/\bGROUP\s+BY\b/i.test(sql)) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const ends = [];
   for (const sel of r.reading().selects) {
     const group = sel.region("GROUP", 2);
@@ -73,7 +75,7 @@ function rewriteGroupConstants(sql) {
 // UNIQUE après SELECT, ou en tête des arguments d'un agrégat (COUNT(UNIQUE x)) : DISTINCT.
 function rewriteUnique(sql) {
   if (!/\bUNIQUE\b/i.test(sql)) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   let out = sql;
   for (let k = t.length - 1; k > 0; k--) {
@@ -86,7 +88,7 @@ function rewriteUnique(sql) {
 
 function reorder(sql) {
   for (;;) {
-    const r = new Rewriter(sql);
+    const r = new SqlReader(sql);
     const sel = r.reading().selects.find((s) => having(r, s));
     if (!sel) return sql;
     const t = r.t;
@@ -270,7 +272,7 @@ function afterOperator(r, k) {
 // ((SELECT …)) : Oracle y lit (SELECT …). Les parenthèses d'un appel de fonction et de VALUES sont gardées.
 export function rewriteDoubledParens(sql) {
   if (!/\(\s*(?:(?:--[^\n]*\n|\/\*[^]*?\*\/)\s*)*\(/.test(sql)) return sql;
-  const r = new Rewriter(sql), t = r.t;
+  const r = new SqlReader(sql), t = r.t;
   const q = r.reading();
   const drop = [];
   for (let m = 0; m + 2 < t.length; m++) {

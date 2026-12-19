@@ -10,7 +10,7 @@
 //     EXISTS (…), TRUE, CASE … THEN TRUE), type BOOLEAN d'Oracle 23ai : affichées TRUE et FALSE
 //     (showBooleans), là où SQLite rend 1 et 0.
 // Relevé sous Oracle 23ai ; tests : scripts/test-oracle-conditions.mjs.
-import { Rewriter } from "./oracle-compat.js";
+import { SqlReader } from "./query-reading.js";
 import { operandTypes, columnResolver, TYPES } from "./oracle-types.js";
 
 const COMPARE = ["=", "<>", "!=", "^=", "<", ">", "<=", ">="];
@@ -27,7 +27,7 @@ const CALCULATIONS = ["ORA_ADD", "ORA_SUB", "ORA_MUL", "ORA_DIV", "ORA_ROUND", "
 
 export function deferConversions(sql, schema) {
   if (!schema?.[TYPES] || !/\bWHERE\b/i.test(sql) || !Object.keys(RISKY).some((name) => sql.includes(name))) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   if (!t.some((x, k) => r.isWord(k, "AND", "OR"))) return sql;
   const { close, callName, caseEdge, kindOf } = operandTypes(r, schema);
@@ -113,7 +113,7 @@ const CONDITION_CALLS = new Set(["EXISTS", "ORA_REGEXP_LIKE", "ORA_BOOL"]);
 
 export function booleanColumns(sql, schema, cols) {
   const none = cols.map(() => false);
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   const reading = r.reading();
   const last = reading.statements.filter((st) => st.end > st.start).at(-1);

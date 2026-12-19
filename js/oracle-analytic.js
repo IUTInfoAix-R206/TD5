@@ -39,7 +39,7 @@
 // un cadre ROWS/RANGE (ORA-30485), un ORDER BY dans la fenêtre d'un agrégat DISTINCT ou de
 // RATIO_TO_REPORT (ORA-30487) : SQLite les accepte ou les refuse autrement.
 // Tests : scripts/test-oracle-analytic.mjs ; sous Oracle, sondes de verify-oracle-session.
-import { Rewriter } from "./oracle-compat.js";
+import { SqlReader } from "./query-reading.js";
 import { FUNCTIONS } from "./oracle-functions.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
@@ -54,7 +54,7 @@ export function rewriteAnalytic(sql) {
 // trouver : la copie d'une requête contient ainsi des sous-requêtes déjà réécrites.
 function rewriteTies(sql) {
   for (let done = new Set(); ;) {
-    const r = new Rewriter(sql);
+    const r = new SqlReader(sql);
     const found = r.reading().selects.map((sel) => percent(r, sel) ?? ties(r, sel)).find((x) => x && !done.has(x.at));
     if (!found) return sql;
     if (found.text === null) { done.add(found.at); continue; }
@@ -305,7 +305,7 @@ export function rewriteNullTreatment(sql) {
 
 function rewriteCalls(sql, text) {
   for (let from = 0; ;) {
-    const r = new Rewriter(sql);
+    const r = new SqlReader(sql);
     const src = (a, b) => (a < b ? r.src.slice(r.t[a].start, r.t[b - 1].end) : "");
     let k = from, call = null;
     while (k < r.t.length && !(call = nullTreatment(r, k))) k++;
@@ -317,7 +317,7 @@ function rewriteCalls(sql, text) {
 
 function rewriteWindows(sql) {
   for (;;) {
-    const r = new Rewriter(sql);
+    const r = new SqlReader(sql);
     const found = windowCall(r);
     if (!found) return sql;
     sql = sql.slice(0, found.from) + found.text + sql.slice(found.to);
@@ -383,7 +383,7 @@ function ordered(r, a, b) {
 const OBJECT_BEFORE = ["TABLE", "VIEW", "INTO", "UPDATE", "FROM", "JOIN", "CONSTRAINT", "INDEX", "REFERENCES", "EXISTS"];
 const NEEDS_ORDER = ["RANK", "DENSE_RANK", "ROW_NUMBER", "CUME_DIST", "PERCENT_RANK", "NTILE", "LAG", "LEAD"];
 
-// Refus d'Oracle pour la première fonction de fenêtrage mal écrite de r (Rewriter), null sinon.
+// Refus d'Oracle pour la première fonction de fenêtrage mal écrite de r (SqlReader), null sinon.
 export function checkWindows(r) {
   const t = r.t;
   for (let k = 0; k + 1 < t.length; k++) {

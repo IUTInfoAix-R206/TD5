@@ -18,7 +18,7 @@
 //   expandRecursive (à la suite) : détection des cycles (ORA-32044), clauses SEARCH et CYCLE
 //   (voir son commentaire) ; checkClauses refuse leurs fautes avec les codes d'Oracle.
 // Tests : scripts/test-oracle-recursive.mjs ; sous Oracle, sonde « WITH récursif ».
-import { Rewriter } from "./oracle-compat.js";
+import { SqlReader } from "./query-reading.js";
 import { AGGREGATES } from "./oracle-functions.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
@@ -294,7 +294,7 @@ function checkClauses(r, cte, clauses) {
 const PATH_LENGTH = 4000, COUNTER_LENGTH = 400;
 function expandRecursive(sql) {
   for (const skip = new Set(); ;) {
-    const r = new Rewriter(sql);
+    const r = new SqlReader(sql);
     const reading = r.reading();
     const t = r.t;
     const src = (a, b) => (a < b ? r.src.slice(t[a].start, t[b - 1].end) : "");
@@ -454,7 +454,7 @@ function columnCount(name, listed, written) {
 // compris, sans l'UNION ALL qui les sépare).
 export function rewriteRecursive(sql) {
   for (;;) {
-    const r = new Rewriter(sql);
+    const r = new SqlReader(sql);
     const reading = r.reading();
     // Corps récursif entièrement entre parenthèses, que SQLite ne lit pas comme récursif : les
     // parenthèses en trop sont retirées.

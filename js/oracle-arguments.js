@@ -13,7 +13,7 @@
 //     booléen (ORA-61800 si ce n'en est pas un), une date est refusée (ORA-61801, ORA-00920).
 //   Un type inconnu ne change rien.
 // Tests : scripts/test-oracle-arguments.mjs ; sous Oracle, sonde « arguments et conditions ».
-import { Rewriter } from "./oracle-compat.js";
+import { SqlReader } from "./query-reading.js";
 import { operandTypes, applyWraps, oraTextNum, TYPES } from "./oracle-types.js";
 import { oraTextDate } from "./oracle-formats.js";
 
@@ -61,7 +61,7 @@ export function oraArgDate(v, fn) {
 
 export function rewriteArguments(sql, schema) {
   if (!schema?.[TYPES]) return { sql };
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   const create = r.isWord(0, "CREATE") && !t.some((x, m) => r.isWord(m, "VIEW"));
   if (create || r.isWord(0, "ALTER", "DROP")) return { sql };

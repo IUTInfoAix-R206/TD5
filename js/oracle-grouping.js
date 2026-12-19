@@ -17,7 +17,8 @@
 // expressions et GROUPING(a, …) lu comme ((a) + …) (ses arguments doivent être regroupés), pour que
 // checkOracle juge la requête.
 // Tests : scripts/test-oracle-grouping.mjs ; sous Oracle, sonde « ROLLUP, CUBE et GROUPING SETS ».
-import { Rewriter, AGGREGATES } from "./oracle-compat.js";
+import { AGGREGATES } from "./oracle-functions.js";
+import { SqlReader } from "./query-reading.js";
 
 export const GROUPING_NOT_SIMULATED = "La page ne simule pas GROUPING SETS imbriqués, ni ROLLUP, CUBE ou " +
   "GROUPING SETS avec une requête hiérarchique (CONNECT BY).";
@@ -55,7 +56,7 @@ function groupItems(r, sel) {
 // GROUP BY ROLLUP, CUBE ou GROUPING SETS dont un élément est vide : ORA-00936 (contrôle strict).
 export function emptyGrouping(sql) {
   if (!has(sql)) return null;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   for (const sel of r.reading().selects) {
     if (groupItems(r, sel)?.empty) {
       return "ORA-00936: missing expression - un élément de ROLLUP, CUBE ou GROUPING SETS est vide " +
@@ -85,7 +86,7 @@ function members(r, [s, e]) {
 export function unwrapGroupBy(sql) {
   if (!/\bGROUP\s+BY\b[^;]*\(/i.test(sql)) return sql;
   sql = dropEmptySets(sql);
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const cuts = [];
   for (const sel of r.reading().selects) {
     const g = sel.region("GROUP", 2);
@@ -106,7 +107,7 @@ export function unwrapGroupBy(sql) {
 
 // Éléments () du GROUP BY (unwrapGroupBy) ; avec ROLLUP, CUBE ou GROUPING SETS, rewriteGrouping les lit.
 function dropEmptySets(sql) {
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const edits = r.reading().selects.map((sel) => emptySets(r, sel)).filter(Boolean);
   let out = sql;
   for (const [a, b, text] of edits.sort((x, y) => y[0] - x[0])) out = out.slice(0, a) + text + out.slice(b);
@@ -140,7 +141,7 @@ function emptySets(r, sel) {
 
 export function flattenGrouping(sql) {
   if (!has(sql)) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const edits = [];
   for (const sel of r.reading().selects) {
     const items = groupItems(r, sel);
@@ -170,7 +171,7 @@ export function flattenGrouping(sql) {
 
 export function rewriteGrouping(sql) {
   if (!has(sql)) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   const reading = r.reading();
   const edits = [];

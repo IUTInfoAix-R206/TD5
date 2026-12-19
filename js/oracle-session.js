@@ -35,9 +35,10 @@
 //   session.close();
 
 import {
-  Rewriter, sqliteColumns, TOKEN_RE, checkOracle, translateOracle, expandJoinStars, joinStarColumns,
-  scalarHeader, scalarMessage, schemaPrefixError, UNTYPED_COLUMN, KEYWORDS, oracleHeaders,
+  sqliteColumns, checkOracle, translateOracle, expandJoinStars,
+  joinStarColumns, scalarHeader, scalarMessage, schemaPrefixError, oracleHeaders,
 } from "./oracle-compat.js";
+import { TOKEN_RE, UNTYPED_COLUMN, KEYWORDS } from "./sql-tokens.js";
 import { setupOracle } from "./oracle-install.js";
 import { runOracle, viewNames } from "./oracle-run.js";
 import { rewriteArguments } from "./oracle-arguments.js";
@@ -48,7 +49,7 @@ import { explainError, explainStrict, schemaOf } from "./error-explain.js";
 import { readDml } from "./oracle-dml.js";
 import { collect, withoutNational } from "./execute.js";
 import { AGGREGATES, RESERVED } from "./oracle-functions.js";
-import { readQuery } from "./query-reading.js";
+import { readQuery, SqlReader } from "./query-reading.js";
 import { quoteNames, withoutQuotes } from "./name-words.js";
 import { dateFormatSize, numberFormatSize } from "./text-sizes.js";
 
@@ -244,7 +245,7 @@ function literal(value) {
 const raise = (message) => `SELECT RAISE(ABORT, ${literal(message)})`;
 
 // Lecture séquentielle des jetons d'une instruction.
-export class Parser extends Rewriter {
+export class Parser extends SqlReader {
   constructor(sql) {
     super(sql);
     this.k = 0;
@@ -548,7 +549,7 @@ const CONDITION_WORDS = words(`DATE TIMESTAMP INTERVAL TRUE FALSE LEADING TRAILI
   HOUR MINUTE SECOND CASE WHEN THEN ELSE END NAN INFINITE JSON CURRENT_DATE CURRENT_TIMESTAMP SYSTIMESTAMP
   DBTIMEZONE SESSIONTIMEZONE`);
 function otherNames(cond, own) {
-  const t = new Rewriter(cond).t;
+  const t = new SqlReader(cond).t;
   return t.some(({ kind, text, upper }, m) => {
     if (kind !== "id" && kind !== "qid") return false;
     if (m + 1 < t.length && (t[m + 1].text === "(" || t[m + 1].text === ".")) return false;   // fonction, table.
@@ -603,7 +604,7 @@ function column(table, name) {
 }
 
 export function conditionColumns(table, cond) {
-  const used = new Rewriter(cond).t
+  const used = new SqlReader(cond).t
     .filter(({ kind }) => kind === "id" || kind === "qid")
     .map(({ text }) => unquote(text).toUpperCase());
   return table.cols.map((c) => c.key).filter((key) => used.includes(key));
@@ -937,7 +938,7 @@ export class Session {
 
   query(statement) {
     const prepare = () => {
-      const tokens = new Rewriter(statement);
+      const tokens = new SqlReader(statement);
       let depth = 0;
       for (let m = 0; m < tokens.t.length; m++) {
         if (tokens.isOp(m, "(")) depth++;
@@ -1962,7 +1963,7 @@ export class Session {
   // après FROM, JOIN, une virgule d'une liste FROM, INTO, UPDATE ou DELETE en tête d'instruction ;
   // jamais une chaîne, un commentaire, un alias, un CTE ou le FROM d'une fonction (EXTRACT(YEAR FROM d)).
   relationsRead(text) {
-    const r = new Rewriter(text);
+    const r = new SqlReader(text);
     const q = readQuery(r);
     const name = (k) => {
       const { kind, text: tok } = r.t[k];

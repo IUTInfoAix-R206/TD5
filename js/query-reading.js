@@ -1,10 +1,10 @@
 // Lecture d'une requête : ce que la page sait de la structure d'un texte SQL, lu une seule fois
-// sur les jetons communs (Rewriter d'oracle-compat.js) : instructions, blocs SELECT et leurs
+// sur les jetons communs (sql-tokens.js) : instructions, blocs SELECT et leurs
 // parents, clause de chaque jeton, sous-requêtes du WITH. Les contrôles stricts, la traduction,
 // les en-têtes, les explications d'erreur et la session l'interrogent au lieu de refaire le
 // parcours. Elle ne refuse rien et tolère un texte incomplet (parenthèse non fermée).
 // Voir GLOSSARY.md (« Lecture d'une requête »). Tests : scripts/test-query-reading.mjs.
-import { Rewriter, KEYWORDS } from "./oracle-compat.js";
+import { SqlTokens, KEYWORDS } from "./sql-tokens.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 // Clauses d'une requête SELECT, au premier niveau de ses parenthèses.
@@ -40,7 +40,7 @@ function nthFrom(rw, m) {
   return k > 0 && rw.isWord(k - 1, "NTH_VALUE");
 }
 
-// readQuery(sql ou Rewriter) → lecture :
+// readQuery(sql ou SqlTokens) → lecture :
 // - tokens : les jetons ([nature, texte, début, fin]) ;
 // - statements : [{ start, end, block }], instructions séparées par « ; » au premier niveau
 //   (end exclu, sans le « ; ») ; block : son bloc principal ; statementOf(k) ;
@@ -84,7 +84,7 @@ function nthFrom(rw, m) {
 //   virgules : les tables d'une jointure ANSI en partagent un) ; joined : membre d'une jointure
 //   ANSI ; calculées à la première demande.
 export function readQuery(source) {
-  const rw = typeof source === "string" ? new Rewriter(source) : source;
+  const rw = typeof source === "string" ? new SqlTokens(source) : source;
   const t = rw.t;
   const n = t.length;
 
@@ -382,4 +382,18 @@ function readSelect(rw, k) {
     }
   }
   return { k, end, clauses, connects, first, region, regionAt, items, from, ons };
+}
+
+// Jetons d'un texte SQL avec la lecture de sa requête.
+export class SqlReader extends SqlTokens {
+  // Lecture du texte (query-reading.js), faite une fois : les contrôles et les réécritures
+  // ne changent pas les jetons d'une instance.
+  reading() {
+    return (this.queryReading ??= readQuery(this));
+  }
+
+  // Requête SELECT dont le mot SELECT est en k.
+  selectAt(k) {
+    return this.reading().selects.find((s) => s.k === k);
+  }
 }

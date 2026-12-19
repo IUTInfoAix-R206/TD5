@@ -15,15 +15,16 @@
 // la base dont elle est la copie (registerOracleFunctions suffit alors).
 
 import {
-  checkOracle, translateOracle, expandJoinStars, oracleHeaders, sqliteColumns, scalarMessage, untranslatedHierarchy,
-  joinOperators, Rewriter, SINGLE_ROW_ERROR,
+  checkOracle, translateOracle, expandJoinStars, oracleHeaders,
+  sqliteColumns, scalarMessage, untranslatedHierarchy, SINGLE_ROW_ERROR,
 } from "./oracle-compat.js";
+import { joinOperators } from "./sql-tokens.js";
 import { explainError, explainStrict, schemaOf, updatedTwice, HIERARCHY_NOT_SIMULATED } from "./error-explain.js";
 import { executeAll } from "./execute.js";
 import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
 import { rewriteArguments } from "./oracle-arguments.js";
 import { booleanColumns, deferConversions, showBooleans } from "./oracle-conditions.js";
-import { readQuery } from "./query-reading.js";
+import { readQuery, SqlReader } from "./query-reading.js";
 
 // db : base sql.js ; statement : texte en syntaxe Oracle. Options :
 //   known    noms créés entre guillemets avec des minuscules, connus avec cette casse (session) ;
@@ -116,7 +117,7 @@ export function runOracle(db, statement, {
 // { table, qualifier (alias, sinon la table), target (texte de la cible), where (texte, ou null),
 // subs (textes des sous-requêtes), tuple (l'une affecte un n-uplet) }, ou null.
 export function readSetSubqueries(statement) {
-  const r = new Rewriter(statement);
+  const r = new SqlReader(statement);
   const t = r.t;
   const statements = r.reading().statements.filter((st) => st.end > st.start);
   if (!r.isWord(0, "UPDATE") || statements.length !== 1) return null;
@@ -186,7 +187,7 @@ const NULL_AWARE = ["NVL", "NVL2", "COALESCE", "DECODE", "NULLIF", "CASE", "CONC
 // fonction de NULL_AWARE ou de ||. Une colonne non qualifiée est de la table modifiée quand aucune
 // relation de la sous-requête ne l'a (relation inconnue du schéma : réputée l'avoir).
 function joined(sub, qualifier, table, schema) {
-  const s = new Rewriter(sub);
+  const s = new SqlReader(sub);
   const q = s.reading();
   const main = q.selects.filter((sel) => q.blockOf(sel.k) === 0);
   if (main.length !== 1) return false;

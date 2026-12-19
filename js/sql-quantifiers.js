@@ -18,13 +18,15 @@
 //                         THEN NULL ELSE MAX(c) END FROM (S))
 //   x < ANY (S)  -> x < (SELECT MAX(c) FROM (S)) ; quantificateurs imbriqués réécrits récursivement
 
-// Lecture sur les jetons communs d'oracle-compat.js (Rewriter : commentaires, chaînes et noms
+// Lecture sur les jetons communs (sql-tokens.js : commentaires, chaînes et noms
 // entre guillemets ou accentués y sont des jetons) : les bornes de la sous-requête, sa clause
 // FROM et le nom de sa colonne ne se trompent pas sur un `)` ou un FROM qu'ils contiennent.
 // Import circulaire (oracle-compat.js importe ce module) sans risque : aucun des deux modules
 // n'utilise l'autre au chargement, seulement à l'appel.
 
-import { Rewriter, KEYWORDS, rewriteScalarSubqueries } from "./oracle-compat.js";
+import { rewriteScalarSubqueries } from "./oracle-compat.js";
+import { KEYWORDS } from "./sql-tokens.js";
+import { SqlReader } from "./query-reading.js";
 
 const CMP = ["<=", ">=", "<>", "!=", "<", ">", "="];
 const QUANTIFIERS = ["ALL", "ANY", "SOME"];
@@ -33,7 +35,7 @@ const NAME = ["id", "qid"];
 // Projection d'une sous-requête `SELECT [DISTINCT] … FROM …` : { r, from, a, b } (jetons de
 // la projection : a ≤ … < b ; from : jeton FROM du premier niveau) ou null.
 function projection(subq) {
-  const r = new Rewriter(subq);
+  const r = new SqlReader(subq);
   if (!r.isWord(0, "SELECT")) return null;
   const a = r.isWord(1, "DISTINCT") ? 2 : 1;
   const from = r.selectAt(0).clauses.FROM;
@@ -193,7 +195,7 @@ function exact(r, sql, start, c, kw, subq, cte) {
   const op = r.t[c].text, xs = components(r, sql, start, c - 1);
   if (xs.includes(null)) return null;
   const x = sql.slice(r.t[start].start, r.t[c - 1].end);
-  const sr = new Rewriter(subq);
+  const sr = new SqlReader(subq);
   if (!sr.isWord(0, "SELECT", "WITH")) {
     // Liste de valeurs : une comparaison par valeur.
     const items = sr.splitTop(0, sr.t.length);
@@ -213,7 +215,7 @@ function exact(r, sql, start, c, kw, subq, cte) {
 }
 
 export function rewriteQuantifiers(sql, cte = freshName(sql)) {
-  const r = new Rewriter(sql), t = r.t;
+  const r = new SqlReader(sql), t = r.t;
   let out = "", i = 0;
   for (let k = 1; k < t.length; k++) {
     if (!r.isWord(k, ...QUANTIFIERS) || !r.isOp(k - 1, ...CMP) || !r.isOp(k + 1, "(")) continue;

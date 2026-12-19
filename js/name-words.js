@@ -11,9 +11,8 @@
 //
 // CURRENT_DATE et CURRENT_TIMESTAMP n'y sont pas : sous Oracle aussi, la fonction l'emporte.
 
-import { Rewriter } from "./oracle-compat.js";
 import { RESERVED } from "./oracle-functions.js";
-import { ALIAS_WORDS } from "./query-reading.js";
+import { ALIAS_WORDS, SqlReader } from "./query-reading.js";
 
 const WORDS = new Set([...ALIAS_WORDS, "AUTOINCREMENT", "CASE", "CAST", "COMMIT", "CONSTRAINT", "CURRENT_TIME",
   "DEFERRABLE", "FOREIGN", "JOIN", "NOTHING", "PRIMARY", "RAISE", "REFERENCES", "TRANSACTION", "USING", "WHEN"]);
@@ -32,7 +31,7 @@ const AFTER_OPERAND = ["FROM", "WHERE", "AND", "OR", "IS", "IN", "NOT", "LIKE", 
   "ASC", "DESC", "NULLS", "ROWS", "RANGE", "GROUPS", "UNION", "MINUS", "INTERSECT", "EXCEPT", "THEN", "ELSE", "END", "AS", "FETCH", "OFFSET"];
 
 export function quoteNames(statement, names) {
-  const r = new Rewriter(statement);
+  const r = new SqlReader(statement);
   const { t } = r;
   const word = (m) => r.word(m);
   const first = word(0) ?? word(1);

@@ -20,7 +20,7 @@
 //   rewriteCommaJoins (traduction) : a, b JOIN c ON … → a, (b JOIN c ON …) : SQLite lit sinon
 //   (a, b) JOIN c, ce qui change le résultat d'une jointure externe.
 // Tests : scripts/test-oracle-types.mjs ; sous Oracle, sonde « types et jointures ».
-import { Rewriter } from "./oracle-compat.js";
+import { SqlReader } from "./query-reading.js";
 
 // Types déclarés d'un schéma (schemaOf), dans l'ordre des colonnes : schema[TYPES] = { table: [types] }.
 // Clé symbole : la forme { table: [colonnes] } ne change pas, et une table nommée types ne la masque pas.
@@ -133,7 +133,7 @@ function dateReader(r, reading, schema) {
 // un booléen par élément, null quand un élément est * ou t.* ou sans types déclarés.
 export function dateItems(sql, schema) {
   if (!schema?.[TYPES]) return null;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const reading = r.reading();
   // 1re branche entre parenthèses ((SELECT …) UNION …) : son SELECT, le premier du texte.
   let depth = 0, at = r.isOp(0, "(") ? r.t.findIndex((x, k) => r.isWord(k, "SELECT")) : -1;
@@ -170,7 +170,7 @@ const ISO_DATE = /^'\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?'$/;
 export function rewriteDateOperands(sql, schema) {
   const declared = schema?.[TYPES];
   if (!declared) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   // Sans colonne DATE, seules les affectations (nombre rangé dans une colonne de texte) sont réécrites.
   const dates = Object.values(declared).some((cols) => cols.some((d) => FAMILY(d) === "DATE"));
@@ -481,7 +481,7 @@ export function operandTypes(r, schema) {
 
 // Types (NUMBER, CHAR, DATE ou null) des colonnes cols que rend une requête traduite.
 export function outputKinds(sql, schema, cols) {
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const { kindOf, column, close } = operandTypes(r, schema);
   let at = 0;
   if (r.isWord(0, "WITH")) while (at < r.t.length && !r.isWord(at, "SELECT")) at = r.isOp(at, "(") ? close(at) + 1 : at + 1;
@@ -496,7 +496,7 @@ export function outputKinds(sql, schema, cols) {
 
 export function rewriteMixedOperands(sql, schema) {
   if (!schema?.[TYPES]) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   if (!t.some((x, k) => (x.kind === "op" && COMPARE.includes(x.text)) || r.isWord(k, "IN", "BETWEEN") || r.isOp(k, "-"))) return sql;
   if (r.isWord(0, "ALTER") || (r.isWord(0, "CREATE") && !t.some((x, m) => r.isWord(m, "VIEW")))) return sql;
@@ -612,7 +612,7 @@ export function rewriteMixedOperands(sql, schema) {
 // enveloppée, pour ne pas changer le plan de SQLite (ni l'ordre des lignes) des autres requêtes.
 export function rewriteTextLiterals(sql, numeric) {
   if (!numeric?.size) return sql;
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   if (!t.length || r.isWord(0, "CREATE", "ALTER")) return sql;
   const edits = [];   // [début du texte constant, colonne [début, fin[, fin du texte]
@@ -677,7 +677,7 @@ const CONCAT_CALLS = ["ORA_CONCAT", "CONCAT"];
 // ORA_HOUR_TEXT('1', c) : texte d'un ou deux chiffres comparé à la colonne c, rendu tel quel.
 const PADDED_CALLS = new Set([...CONCAT_CALLS, "ORA_HOUR_TEXT", "MAX", "MIN", "ORA_UPPER", "ORA_LOWER", "ORA_INITCAP", "UPPER", "LOWER"]);
 export function rewriteBlankPadded(sql, chars = null) {
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   if (!t.length || (!chars?.size && !t.some(({ kind }) => kind === "str"))) return sql;
   const name = (k) => {
@@ -980,7 +980,7 @@ function inSet(r, k) {
 // ferme une jointure et qu'une autre condition la suit aussitôt, la jointure fermée et
 // l'opérande qui la précède sont mis entre parenthèses.
 export function rewriteNestedJoins(sql) {
-  const r = new Rewriter(sql);
+  const r = new SqlReader(sql);
   const t = r.t;
   if (!t.some((x, m) => r.isWord(m, "ON") && m > 0)) return sql;
   const reading = r.reading();
@@ -1038,7 +1038,7 @@ export function rewriteNestedJoins(sql) {
 
 export function rewriteCommaJoins(sql) {
   for (;;) {
-    const r = new Rewriter(sql);
+    const r = new SqlReader(sql);
     const t = r.t;
     const reading = r.reading();
     let done = true;

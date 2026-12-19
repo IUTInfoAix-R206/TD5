@@ -23,12 +23,12 @@
 //     branches : [{ when: texte de la condition | null (sans condition) | "ELSE",
 //                   intos: [{ table, columns: texte | null, values: texte | null }] }]
 
-import { Rewriter } from "./oracle-compat.js";
+import { SqlReader } from "./query-reading.js";
 import { RESERVED } from "./oracle-functions.js";
 
 const fail = (error, table = null) => { throw { error, table }; };
 
-class DmlReader extends Rewriter {
+class DmlReader extends SqlReader {
   constructor(sql, columnsOf, virtualOf) {
     super(sql);
     this.columnsOf = columnsOf;
@@ -290,7 +290,7 @@ class DmlReader extends Rewriter {
           // Colonnes virtuelles : comme virtualInsert (une valeur autre que DEFAULT : ORA-54013).
           const named = columns === null ? info.columns : columns.split(",")
             .map((c) => c.trim().replace(/^.*\./, "")).map((c) => (c.startsWith('"') ? c.slice(1, -1) : c.toUpperCase()));
-          const r = values === null ? null : new Rewriter(values);
+          const r = values === null ? null : new SqlReader(values);
           const given = r ? r.splitTop(0, r.t.length) : null;
           const isDefault = (i) => given && given.length === named.length && given[i][1] === given[i][0] + 1 &&
             r.isWord(given[i][0], "DEFAULT");

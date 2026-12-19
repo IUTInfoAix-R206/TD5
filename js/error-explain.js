@@ -12,9 +12,9 @@
 // le message commence par « Erreur de syntaxe » sans code. La session (oracle-session.js) et
 // les pages SQL (engine.js) passent toutes deux par ce module.
 
-import { Rewriter, KEYWORDS } from "./oracle-compat.js";
+import { KEYWORDS } from "./sql-tokens.js";
 import { FUNCTIONS, AGGREGATES, distance, closest, argumentsError, functionError } from "./oracle-functions.js";
-import { readQuery } from "./query-reading.js";
+import { readQuery, SqlReader } from "./query-reading.js";
 import { FOREIGN, TYPES } from "./oracle-types.js";
 
 // ── Schéma ───────────────────────────────────────────────────────────────────
@@ -89,7 +89,7 @@ function oraName(name, sql) {
 
 // ── Lecture de la requête ────────────────────────────────────────────────────
 
-class Query extends Rewriter {
+class Query extends SqlReader {
   constructor(sql) {
     super(sql ?? "");
     this.info = this.clauses();
