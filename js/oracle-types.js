@@ -434,8 +434,8 @@ export function rewriteBlankPadded(sql, chars = null) {
           r.isWord(parent.open + 1, "WITH") && t[parent.open + 2]?.[1].startsWith("[ora-01427");
         if (wrapper) { b = block.parent; continue; }
         if (block.kind === "branch") {
-          // La Lecture ne voit pas de sous-requête dans ((WITH …)) ou (((SELECT …))) : une « branche »
-          // du niveau principal qui est à l'intérieur d'une requête en est une.
+          // F((SELECT …)) : la parenthèse de l'appel n'ouvre pas de bloc ; une « branche » du niveau
+          // principal qui est à l'intérieur d'une requête est une sous-requête.
           if (parent.kind === "top" && reading.selectOf(block.open)) return b;
           b = block.parent;
           continue;

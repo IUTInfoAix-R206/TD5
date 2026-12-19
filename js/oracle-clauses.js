@@ -15,8 +15,10 @@
 //     ligne de MERGE … USING (…), UPDATE (…) ou DELETE FROM (…) admise ;
 //   - LIMIT n (MySQL, PostgreSQL, SQLite) : ORA-03049 (ORA-03047, ORA-00907 : limitClause) ;
 //     SELECT TOP n (SQL Server) : ORA-00923.
+//   checkWithPlace (contrôle strict) : WITH entre parenthèses là où Oracle n'en veut pas (misplacedWith) ;
+//   rewriteDoubledParens (traduction) : ((SELECT …)) devient (SELECT …).
 // Tests : scripts/test-oracle-clauses.mjs ; sous Oracle, sonde « ordre des clauses ».
-import { Rewriter, AGGREGATES } from "./oracle-compat.js";
+import { Rewriter, AGGREGATES, KEYWORDS } from "./oracle-compat.js";
 
 const SET_OPS = ["UNION", "INTERSECT", "MINUS", "EXCEPT"];
 
@@ -163,6 +165,127 @@ export function checkClauses(r) {
     }
   }
   return null;
+}
+
+// ── WITH entre parenthèses et parenthèses en trop ────────────────────────────
+
+// Mots après lesquels une « ( » n'ouvre pas les arguments d'une fonction (ni VALUES).
+const BEFORE_QUERY = ["IN", "EXISTS", "ALL", "ANY", "SOME", "AS", "FROM", "JOIN", "USING", "WHERE", "AND", "OR", "NOT",
+  "SELECT", "DISTINCT", "UNIQUE", "ON", "HAVING", "WHEN", "THEN", "ELSE", "CASE", "BETWEEN", "LIKE", "BY", "PRIOR",
+  ...SET_OPS];
+
+const WITH_PLACE = "unsupported use of WITH clause - Oracle n'admet pas ici une requête qui commence par WITH : ni en " +
+  "branche d'une opération ensembliste, ni entre parenthèses en tête d'instruction, dans CREATE … AS (…) ou " +
+  "INSERT INTO … (…), ni entre doubles parenthèses. Écrivez le WITH en tête de l'instruction, avant le SELECT.";
+
+// Relevé sous Oracle 23ai : (WITH …) est admis seul comme sous-requête, table dérivée ou corps d'un
+// WITH ; ((WITH …)) ne l'est que dans le FROM. Ailleurs : ORA-32034, ou ORA-00936 là où Oracle
+// attend une expression (élément du SELECT, argument, SET c = …) sans opérateur qui précède.
+export function checkWithPlace(r) {
+  const t = r.t;
+  if (!t.some((_, m) => r.isWord(m, "WITH"))) return null;
+  const q = r.reading();
+  const setOpBefore = (m) => r.isWord(m - 1, ...SET_OPS) || (r.isWord(m - 1, "ALL") && r.isWord(m - 2, "UNION"));
+  for (let m = 1; m < t.length; m++) {
+    if (!r.isWord(m, "WITH") || !(r.isOp(m - 1, "(") || setOpBefore(m))) continue;
+    const refused = misplacedWith(r, q, m, setOpBefore);
+    if (refused) return refused;
+  }
+  return null;
+}
+
+function misplacedWith(r, q, at, setOpBefore) {
+  const t = r.t;
+  // « ( » qui englobe le jeton k, -1 au premier niveau.
+  const enclosing = (k) => {
+    for (let j = k - 1, depth = 0; j >= 0; j--) {
+      if (r.isOp(j, ")")) depth++;
+      else if (r.isOp(j, "(") && depth-- === 0) return j;
+      else if (r.isOp(j, ";") && depth === 0) return -1;
+    }
+    return -1;
+  };
+  const call = (k) => k > 0 && t[k - 1][0] === "id" && !KEYWORDS.has(t[k - 1][1].toUpperCase()) && !r.isWord(k - 1, ...BEFORE_QUERY);
+  let open = at, bad = false, wrapped = false;
+  if (r.isOp(at - 1, "(")) open = at - 1;
+  for (;;) {
+    const close = open === at ? -1 : q.match(open);
+    if (open !== at && close < 0) return null;             // parenthèse non fermée : autre erreur
+    const head = open === 0 || r.isOp(open - 1, "(", ";");
+    if (setOpBefore(open) || (head && r.isWord(close + 1, ...SET_OPS, "ORDER", "FETCH", "OFFSET"))) {
+      bad = true;
+      const outer = enclosing(open);
+      if (outer < 0) return `ORA-32034: ${WITH_PLACE}`;
+      open = outer;
+    } else if (r.isOp(open - 1, "(") && !call(open - 1) && r.isOp(close + 1, ")")) {
+      wrapped = true;
+      open--;
+    } else break;
+  }
+  const before = open - 1;
+  const with32034 = `ORA-32034: ${WITH_PLACE}`;
+  if (open === 0 || r.isOp(before, ";") || r.isWord(before, "VALUES")) return with32034;
+  // VALUES ((WITH …) + 1) : refusé aussi, mais VALUES ((WITH …), 2) est admis.
+  if (r.isOp(before, "(") && r.isWord(before - 1, "VALUES") && !r.isOp(q.match(open) + 1, ",")) return with32034;
+  if (q.clauseAt(open) === "from") return bad ? with32034 : null;
+  if (r.isWord(before, "USING") || q.ctes.some((c) => c.body === open)) return bad || wrapped ? with32034 : null;
+  if (r.isWord(before, "AS") || insertSource(r, open)) return with32034;
+  if (!bad && !wrapped) return null;
+  if (r.isWord(before, "CASE")) return "ORA-00923: FROM keyword not found where expected - ((WITH …)) : retirez les parenthèses en trop.";
+  return afterOperator(r, before) ? with32034
+    : "ORA-00936: missing expression - Oracle n'admet pas ici une requête qui commence par WITH dans des " +
+      "parenthèses en trop, ou en branche d'une opération ensembliste : écrivez (WITH … SELECT …) entre " +
+      "parenthèses simples, ou placez le WITH en tête de l'instruction.";
+}
+
+// INSERT INTO [schéma.]t [(colonnes)] ( … : la « ( » en k ouvre la source.
+function insertSource(r, k) {
+  let m = k - 1;
+  if (r.isOp(m, ")")) m = (r.openOf(m) ?? 0) - 1;
+  if (r.isOp(m - 1, ".")) m -= 2;
+  return r.isWord(m - 1, "INTO");
+}
+
+// Le jeton k est un opérateur dont on lit l'opérande droit, ou ouvre la liste d'un IN, ANY ou ALL.
+// Le « = » d'une affectation de SET n'en est pas un.
+function afterOperator(r, k) {
+  if (r.isOp(k, "(")) return r.isWord(k - 1, "IN", "ANY", "ALL", "SOME");
+  if (r.isWord(k, "IN", "EXISTS", "LIKE", "BETWEEN", "ANY", "ALL", "SOME")) return true;
+  const back = (from, words) => {
+    for (let j = from, depth = 0; j >= 0; j--) {
+      if (r.isOp(j, ")")) depth++;
+      else if (r.isOp(j, "(") && depth-- === 0) return null;
+      else if (depth === 0 && r.isWord(j, ...words)) return r.t[j][1].toUpperCase();
+    }
+    return null;
+  };
+  if (r.isWord(k, "AND")) return back(k - 1, ["BETWEEN", "AND", "OR", "WHERE", "ON", "HAVING", "WHEN", "SELECT"]) === "BETWEEN";
+  if (r.isOp(k, "=") && ["id", "qid"].includes(r.t[k - 1]?.[0])) {
+    const name = r.isOp(k - 2, ".") ? k - 3 : k - 1;
+    if (r.isWord(name - 1, "SET") || (r.isOp(name - 1, ",") && back(name - 1, ["SET", "WHERE", "SELECT"]) === "SET")) return false;
+  }
+  return r.t[k][0] === "op" && !r.isOp(k, ",", ")");
+}
+
+// ((SELECT …)) : Oracle y lit (SELECT …). Les parenthèses d'un appel de fonction et de VALUES sont gardées.
+export function rewriteDoubledParens(sql) {
+  if (!/\(\s*(?:(?:--[^\n]*\n|\/\*[^]*?\*\/)\s*)*\(/.test(sql)) return sql;
+  const r = new Rewriter(sql), t = r.t;
+  const q = r.reading();
+  const drop = [];
+  for (let m = 0; m + 2 < t.length; m++) {
+    if (!r.isOp(m, "(") || !r.isOp(m + 1, "(") || q.match(m) < 0 || q.match(m + 1) !== q.match(m) - 1) continue;
+    let k = m + 1;
+    while (r.isOp(k, "(")) k++;
+    if (!r.isWord(k, "SELECT", "WITH") || (m > 0 && t[m - 1][0] === "id" && !r.isWord(m - 1, ...BEFORE_QUERY))) continue;
+    // Le contenu doit être une requête : ((SELECT …) + 1) n'en est pas une.
+    if (!q.blocks.some((b) => b.open === m + 1)) continue;
+    drop.push(m + 1, q.match(m + 1));
+  }
+  if (!drop.length) return sql;
+  let out = "", at = 0;
+  for (const k of drop.sort((a, b) => a - b)) { out += sql.slice(at, t[k][2]); at = t[k][3]; }
+  return out + sql.slice(at);
 }
 
 // ── LIMIT et TOP (autres SGBD) ───────────────────────────────────────────────

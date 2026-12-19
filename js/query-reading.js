@@ -131,6 +131,18 @@ export function readQuery(source) {
 
   const setOpBefore = (m) => m > 0 && (rw.isWord(m - 1, ...SET_OPS) ||
     (m > 1 && rw.isWord(m - 1, "ALL") && rw.isWord(m - 2, "UNION")));
+  // La « ( » en m ouvre une requête : SELECT ou WITH la suit, après d'autres « ( » qui n'entourent
+  // que cette requête ou sa suite (opération ensembliste, tri, limite) ; ((SELECT …) + 1) n'en est pas une.
+  const opensQuery = (m) => {
+    let j = m;
+    while (rw.isOp(j + 1, "(")) j++;
+    if (!rw.isWord(j + 1, "SELECT", "WITH")) return false;
+    for (; j > m; j--) {
+      const c = closing[j];
+      if (c >= 0 && c + 1 < n && !rw.isOp(c + 1, ")") && !rw.isWord(c + 1, ...SET_OPS, "ORDER", "FETCH", "OFFSET")) return false;
+    }
+    return true;
+  };
   const blocks = [{ parent: -1, kind: "top", statement: 0, open: 0 }];
   const statements = [{ start: 0, block: 0 }];
   const blockOf = new Array(n).fill(0), clause = new Array(n).fill("other"), afterSet = new Array(n).fill(false);
@@ -143,7 +155,7 @@ export function readQuery(source) {
     clause[m] = top().clause;
     afterSet[m] = setSeen[top().block];
     if (rw.isOp(m, "(")) {
-      if (rw.isWord(m + 1, "SELECT", "WITH") || (rw.isOp(m + 1, "(") && rw.isWord(m + 2, "SELECT"))) {
+      if (opensQuery(m)) {
         const close = closing[m];
         const branch = !setOpBefore(m) && (m === 0 || rw.isOp(m - 1, ";") || asParen.has(m) ||
           (close >= 0 && (rw.isWord(close + 1, ...SET_OPS) || (rw.isOp(m - 1, "(") && rw.isOp(close + 1, ")")))));
@@ -153,7 +165,9 @@ export function readQuery(source) {
         frames.push({ clause: "other", block: blocks.length - 1 });
       } else {
         const call = m > 0 && t[m - 1][0] === "id" && !KEYWORDS.has(t[m - 1][1].toUpperCase());
-        frames.push({ clause: call ? "call" : "other", block: top().block });
+        // FROM ((SELECT …) k JOIN …) : la parenthèse d'une jointure garde la clause from.
+        const joined = top().clause === "from" && rw.isOp(m + 1, "(");
+        frames.push({ clause: call ? "call" : joined ? "from" : "other", block: top().block });
       }
       continue;
     }

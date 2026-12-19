@@ -35,7 +35,7 @@ import { rewriteQuantifiers } from "./sql-quantifiers.js";
 import { RESERVED, FUNCTIONS, AGGREGATES, functionError } from "./oracle-functions.js";
 import { readQuery, ALIAS_WORDS } from "./query-reading.js";
 import { rewriteAnalytic, rewriteNullTreatment, checkWindows, withoutNullTreatment } from "./oracle-analytic.js";
-import { rewriteClauseOrder, checkClauses } from "./oracle-clauses.js";
+import { rewriteClauseOrder, checkClauses, checkWithPlace, rewriteDoubledParens } from "./oracle-clauses.js";
 import { rewriteRecursive, checkRecursive, oraRecursiveCycle, oraSearchKey } from "./oracle-recursive.js";
 import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
@@ -2068,7 +2068,7 @@ class Checker extends Rewriter {
   }
 
   runChecks() {
-    const foreign = checkSyntax(this) ?? this.foreignOperators() ?? checkClauses(this) ?? checkRecursive(this);
+    const foreign = checkSyntax(this) ?? this.foreignOperators() ?? checkWithPlace(this) ?? checkClauses(this) ?? checkRecursive(this);
     if (foreign) return foreign;
     const prefixed = this.schemaPrefix() ?? this.trimForms() ?? this.reservedNames();
     if (prefixed) return prefixed;
@@ -2650,7 +2650,7 @@ export function rewriteOracleSyntax(sql) {
 // views : noms des vues de la base, en majuscules (Set), pour CONNECT BY sur une vue.
 export function translateOracle(sql, { views = null } = {}) {
   return rewriteOracleSyntax(rewriteNestedAggregates(rewriteHierarchical(rewriteQuantifiers(
-    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(rewriteNullTreatment(sql))))))))))))), views)));
+    rewriteScalarSubqueries(rewriteQueryMembers(rewriteDropPrefixed(rewriteAnalytic(rewriteRecursive(rewriteGrouping(unwrapGroupBy(rewriteClauseOrder(rewriteCommaJoins(rewriteNestedJoins(quoteAliasWords(rewriteNullTreatment(rewriteDoubledParens(sql)))))))))))))), views)));
 }
 
 // Alias de colonne ou de table et noms de WITH qu'Oracle admet mais qui sont des mots-clés de
