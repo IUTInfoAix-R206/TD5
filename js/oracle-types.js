@@ -20,6 +20,7 @@
 //   rewriteCommaJoins (traduction) : a, b JOIN c ON … → a, (b JOIN c ON …) : SQLite lit sinon
 //   (a, b) JOIN c, ce qui change le résultat d'une jointure externe.
 // Tests : scripts/test-oracle-types.mjs ; sous Oracle, sonde « types et jointures ».
+import { isSign } from "./oracle-syntax.js";
 import { SqlReader } from "./query-reading.js";
 import { readExpression, readCase } from "./expression-reading.js";
 
@@ -1527,11 +1528,32 @@ function isInterval(r, a, b) {
   return found;
 }
 
+// Opposé d'un intervalle (-INTERVAL '1' MONTH, -(INTERVAL '1' DAY)) : Oracle n'oppose que des nombres.
+function negatedInterval(r) {
+  for (let k = 0; k < r.t.length; k++) {
+    if (!r.isOp(k, "-") || !isSign(r, k)) continue;
+    let m = k + 1;
+    while (r.isOp(m, "(")) m++;
+    let months = null;
+    if (r.isWord(m, "INTERVAL") && r.t[m + 1]?.kind === "str" && r.interval(m, r.t.length)) months = r.isWord(m + 2, "YEAR", "MONTH");
+    else if (r.isWord(m, "NUMTOYMINTERVAL", "NUMTODSINTERVAL") && r.isOp(m + 1, "(")) months = r.isWord(m, "NUMTOYMINTERVAL");
+    if (months === null) continue;
+    return `ORA-00932: expression is of data type INTERVAL ${months ? "YEAR TO MONTH" : "DAY TO SECOND"}, which is incompatible with ` +
+      "expected data type NUMBER - un intervalle n'a pas d'opposé : retranchez-le (date - INTERVAL '1' DAY), ou mettez le signe dans le texte (INTERVAL '-1' DAY).";
+  }
+  return null;
+}
+
+// Même contrôle pour une condition CHECK, que la session lit à part.
+export const intervalSignError = (sql) => negatedInterval(new SqlReader(sql));
+
 // Littéral INTERVAL mal employé : ajouté à un nombre littéral (ORA-30081), ou comparé à autre chose
 // qu'un intervalle (ORA-00932) : sous Oracle, date - date est un nombre de jours. Rien n'est refusé
 // si la comparaison ou le schéma parle de TIMESTAMP, dont la différence est un intervalle.
 function intervalChecks(r, schema) {
   const t = r.t;
+  const negative = negatedInterval(r);
+  if (negative) return negative;
   const calls = intervalCalls(r);
   if (calls) return calls;
   if (!t.some((x, k) => r.isWord(k, "INTERVAL") && t[k + 1]?.kind === "str")) return null;

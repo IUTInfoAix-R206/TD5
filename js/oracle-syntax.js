@@ -12,6 +12,9 @@
 //   liste du SELECT ; après elle (FROM t 'x', WHERE a = 1 'x') ORA-03046, ORA-00907 dans une
 //   sous-requête, ORA-02000 pour l'alias d'une table jointe avant son ON ;
 // - deux chaînes accolées ('a'q'[b]', 'a'N'b') dans des parenthèses ou un CASE : ORA-00923 ;
+// - texte ou nombre à la place d'un nom de table (FROM 'px') ou de requête WITH : ORA-00903 ; dans la
+//   liste de colonnes d'un WITH : ORA-03050, ORA-03054 ;
+// - deux signes de suite (- -1) : ORA-00936 ;
 // - DISTINCT après une expression du SELECT (« COUNT DISTINCT a ») : ORA-00923 ;
 // - UNION, INTERSECT, MINUS non suivi d'un SELECT : ORA-00928 ;
 // - INNER, LEFT, RIGHT, FULL, CROSS sans JOIN après une table et son alias : ORA-02000 (NATURAL :
@@ -55,7 +58,7 @@ const misspelt = (r, m) => r.t[m]?.kind === "id" && distance(r.t[m].upper, "JOIN
   ? ` (${r.t[m].text} : vouliez-vous dire JOIN ?)` : "";
 
 export function checkSyntax(r) {
-  return continuation(r) ?? quotedAlias(r) ?? parentheses(r) ?? missingOperand(r) ?? missingLeft(r) ?? misplacedString(r) ?? joinedStrings(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
+  return valueAsQueryName(r) ?? continuation(r) ?? quotedAlias(r) ?? valueAsTable(r) ?? parentheses(r) ?? missingOperand(r) ?? doubledSign(r) ?? missingLeft(r) ?? misplacedString(r) ?? joinedStrings(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
     misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? emptyList(r) ?? tupleArity(r) ?? subqueryThenList(r);
 }
 
@@ -64,6 +67,69 @@ const BEFORE_STRING = new Set(["SELECT", "DISTINCT", "UNIQUE", "ALL", "ANY", "SO
   "WHERE", "HAVING", "ON", "BY", "WITH", "AND", "OR", "NOT", "IN", "IS", "LIKE", "LIKEC", "LIKE2", "LIKE4", "ESCAPE", "BETWEEN", "CASE",
   "WHEN", "THEN", "ELSE", "ZONE", "COLLATE", "TO", "DEFAULT", "SET", "VALUES", "FIRST", "NEXT", "OFFSET", "LIMIT", "REGEXP",
   "GLOB", "MATCH"]);
+
+// Texte ou nombre à la place d'un nom : WITH 'c' AS (…), FROM 'px' (SQLite y lit le nom).
+const isValue = (r, m) => ["str", "num"].includes(r.t[m]?.kind);
+function notTable(r, m, what) {
+  if (r.t[m].kind === "num") return `ORA-00903: invalid table name - ${r.t[m].text} est un nombre : ${what} est attendu ici.`;
+  const name = r.textOf(m);
+  return `ORA-00903: invalid table name - '${name}' entre apostrophes est un texte, pas un nom : ${what} s'écrit ` +
+    (isPlainName(name) ? `sans apostrophes (${name}).` : "sans apostrophes.");
+}
+
+// WITH 'c' AS (…), WITH c ('x') AS (…).
+function valueAsQueryName(r) {
+  for (let m = 1; m < r.t.length; m++) {
+    const first = r.isWord(m - 1, "WITH") && !r.isWord(m - 2, "START");
+    const next = r.isOp(m - 1, ",") && r.isOp(m - 2, ")");
+    if (!first && !next) continue;
+    const list = r.isOp(m + 1, "(") ? r.matchParen(m + 1, r.t.length) : null;
+    const body = list === null ? m + 1 : list + 1;
+    const defined = r.isWord(body, "AS") && r.isOp(body + 1, "(");
+    // v STARTS WITH 'a' : ce WITH n'ouvre pas une requête.
+    const opens = first && (defined || m === 1 || r.isOp(m - 2, "(", ";") || r.isWord(m - 2, "AS"));
+    if (isValue(r, m) && (opens || (next && defined))) return notTable(r, m, "le nom d'une requête WITH");
+    if (list === null || !defined) continue;
+    for (let c = m + 2; c < list; c++) {
+      if (!isValue(r, c)) continue;
+      return r.t[c].kind === "num" ? `ORA-03054: invalid identifier: "${r.t[c].text}" is a number - un nom de colonne est attendu ici.`
+        : `ORA-03050: invalid identifier: "${r.textOf(c)}" is a reserved word - un nom de colonne s'écrit sans apostrophes.`;
+    }
+  }
+  return null;
+}
+
+// FROM 'px', JOIN 'pk', FROM px, 'pk' : au début d'un élément du FROM, jointures entre parenthèses comprises.
+function valueAsTable(r) {
+  for (const sel of r.reading().selects) {
+    const from = sel.region("FROM");
+    if (!from) continue;
+    let starts = true;   // un élément commence-t-il en m ?
+    for (let m = from[0]; m < from[1]; m++) {
+      if (r.isOp(m, "(") && !(starts && !r.isWord(m + 1, "SELECT", "WITH"))) {
+        m = r.matchParen(m, from[1]) ?? from[1];
+        starts = false;
+        continue;
+      }
+      if (starts && isValue(r, m)) return notTable(r, m, "le nom d'une table");
+      starts = r.isWord(m, "JOIN") || r.isOp(m, ",") || (starts && r.isOp(m, "("));
+    }
+  }
+  return null;
+}
+
+// Le signe en k est-il celui d'un opérande (-1, a * -b), et non une addition ou une soustraction ?
+export const isSign = (r, k) => r.isOp(k, "+", "-") && !endsOperand(r, k - 1);
+
+// Deux signes de suite devant un opérande : - -1, 1 - - -1.
+function doubledSign(r) {
+  for (let k = 0; k < r.t.length; k++) {
+    if (isSign(r, k) && r.isOp(k + 1, "+", "-") && !r.isOp(k + 2, ")")) {
+      return `ORA-00936: missing expression - deux signes se suivent : il manque une expression après ${r.t[k].text}, ou des parenthèses (-(-1)).`;
+    }
+  }
+  return null;
+}
 
 // Le jeton m termine-t-il un opérande (nom, valeur, parenthèse, END, * du SELECT) ?
 function endsOperand(r, m) {

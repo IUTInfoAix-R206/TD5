@@ -11,10 +11,14 @@
 //     et date : ORA-00932 ;
 //   - valeur seule à la place d'une condition (OR 'PARIS', WHERE ville) : un texte est lu comme un
 //     booléen (ORA-61800 si ce n'en est pas un), une date est refusée (ORA-61801, ORA-00920).
-//   - texte IS [NOT] TRUE | FALSE : lu comme un booléen (ORA-61800) ; date : ORA-00932, ORA-61803.
+//   - texte IS [NOT] TRUE | FALSE : lu comme un booléen (ORA-61800) ; date : ORA-00932, ORA-61803 ;
+//   - x BETWEEN a AND b IS TRUE : IS porte sur b seul ; x est comparé à a, puis, lu comme un booléen,
+//     à (b IS TRUE) : 3 BETWEEN 1 AND 2 IS TRUE est vrai ;
+//   - opposé d'une date (-d) : ORA-00932.
 //   Un type inconnu ne change rien.
 // Tests : scripts/test-oracle-arguments.mjs ; sous Oracle, sonde « arguments et conditions ».
 import { SqlReader } from "./query-reading.js";
+import { isSign } from "./oracle-syntax.js";
 import { operandTypes, applyWraps, oraTextNum, TYPES } from "./oracle-types.js";
 import { oraTextDate } from "./oracle-formats.js";
 
@@ -68,7 +72,7 @@ export function rewriteArguments(sql, schema) {
   if (create || r.isWord(0, "ALTER", "DROP")) return { sql };
   const types = operandTypes(r, schema);
   const wraps = [];
-  const error = checkCalls(r, types, wraps) ?? checkTruth(r, types, wraps) ?? checkConditions(r, types, wraps);
+  const error = checkCalls(r, types, wraps) ?? negatedDate(r, types) ?? checkTruth(r, types, wraps) ?? checkConditions(r, types, wraps);
   return error ? { error } : { sql: wraps.length ? applyWraps(sql, t, wraps) : sql };
 }
 
@@ -174,11 +178,16 @@ function checkTruth(r, { endingAt, kindOf }, wraps) {
   for (let k = 1; k < r.t.length; k++) {
     if (!r.isWord(k, "IS")) continue;
     const not = r.isWord(k + 1, "NOT"), value = r.word(k + (not ? 2 : 1));
+    const range = ["TRUE", "FALSE", "NULL"].includes(value) ? betweenEndingAt(r, k) : null;
+    if (range) {
+      const error = truthBound(r, range, { not, value }, { kindOf }, wraps);
+      if (error) return error;
+    }
     if (!["TRUE", "FALSE"].includes(value)) continue;
     const span = endingAt(k - 1);
     if (!span || r.isOp(span[0] - 1, "=", "<>", "!=", "<", ">", "<=", ">=") || r.isWord(span[0] - 1, "LIKE", "IN", "ESCAPE", "IS", "NULL")) continue;
     const kind = family(kindOf(...span));
-    if (kind === "DATE") return dateTruth(r, span[0], not, value);
+    if (kind === "DATE") return range ? notBooleanDate(not, value) : dateTruth(r, span[0], not, value);
     if (kind !== "CHAR") continue;
     const constant = literalAt(r, span);
     if (constant !== null && booleanOf(constant) === undefined) {
@@ -189,6 +198,66 @@ function checkTruth(r, { endingAt, kindOf }, wraps) {
   }
   return null;
 }
+
+// x BETWEEN a AND b qui s'arrête au IS en k : { x, b } ([début, fin[), null si ce IS porte sur autre chose.
+function betweenEndingAt(r, k) {
+  let depth = 0, and = -1;
+  for (let m = k - 1; m >= 0; m--) {
+    if (r.isOp(m, ")") || r.isWord(m, "END")) depth++;
+    else if (r.isOp(m, "(") || r.isWord(m, "CASE")) { if (depth-- === 0) return null; }
+    else if (depth) continue;
+    else if (r.isWord(m, "AND") && and < 0) and = m;
+    else if (r.isWord(m, "BETWEEN")) {
+      if (and < 0) return null;
+      const end = r.isWord(m - 1, "NOT") ? m - 1 : m;
+      let start = end, inner = 0;
+      for (; start > 0; start--) {
+        const p = start - 1;
+        if (r.isOp(p, ")") || r.isWord(p, "END")) inner++;
+        else if (r.isOp(p, "(") || r.isWord(p, "CASE")) { if (inner-- === 0) break; }
+        else if (inner === 0 && (r.isOp(p, ",", ";") || r.isWord(p, ...BEFORE))) break;
+      }
+      return start < end ? { x: [start, end], b: [and + 1, k] } : null;
+    } else if (r.isOp(m, ",", ";") || r.isWord(m, "AND", "OR", "IS", "IN", "LIKE", ...BEFORE)) return null;
+  }
+  return null;
+}
+// Mots après lesquels une condition ou une expression commence.
+const BEFORE = ["SELECT", "DISTINCT", "ALL", "WHERE", "HAVING", "ON", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "BY", "SET", "WITH"];
+
+// x BETWEEN a AND b IS … : la borne de droite devient x si (x lu comme un booléen) <= (b IS …), sinon une
+// valeur plus petite que toute autre. x sans type connu : rien ne change.
+function truthBound(r, { x, b }, { not, value }, { kindOf }, wraps) {
+  const kind = family(kindOf(...x));
+  const shown = r.src.slice(r.t[b[0]].start, r.t[b[1] + (not ? 2 : 1)].end);
+  if (kind === "DATE" && (value === "NULL" || family(kindOf(...b)) !== "DATE")) {
+    return `ORA-00932: expression (${shown}) is of data type BOOLEAN, which is incompatible with expected data type DATE - ` +
+      "dans date BETWEEN a AND b IS …, IS porte sur b seul : mettez le BETWEEN entre parenthèses.";
+  }
+  if (kind !== "NUMBER" && kind !== "CHAR") return null;
+  // IS TRUE IS TRUE : tout ce qui suit b.
+  let end = b[1];
+  while (r.isWord(end, "IS")) end += r.isWord(end + 1, "NOT") ? 3 : 2;
+  const text = r.src.slice(r.t[x[0]].start, r.t[x[1] - 1].end);
+  wraps.push([b[0], end, `CASE WHEN (ORA_BOOL(${text}, 0) <> 0) <= (`, `) THEN ${text} ELSE ${kind === "NUMBER" ? "-9e999" : "''"} END`]);
+  return null;
+}
+
+// Opposé d'une date : -d, -(d - 1), -MAX(d).
+function negatedDate(r, { startingAt, kindOf }) {
+  for (let k = 0; k < r.t.length; k++) {
+    if (!r.isOp(k, "-") || !isSign(r, k)) continue;
+    const span = startingAt(k + 1);
+    if (span && family(kindOf(...span)) === "DATE") {
+      return "ORA-00932: expression is of data type DATE, which is incompatible with expected data type NUMBER - une date n'a pas " +
+        "d'opposé ; pour trier de la plus récente à la plus ancienne, écrivez ORDER BY date DESC.";
+    }
+  }
+  return null;
+}
+
+const notBooleanDate = (not, value) => `ORA-61803: argument of IS ${not ? "NOT " : ""}${value} must be a column or an expression of boolean data type - ` +
+  "une date n'est ni vraie ni fausse : comparez-la (dateDep > SYSDATE, dateDep IS NOT NULL).";
 
 // Date IS TRUE : comparaison refusée dans un WHERE, argument refusé ailleurs ou avec NOT.
 function dateTruth(r, start, not, value) {
