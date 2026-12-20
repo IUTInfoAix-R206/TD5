@@ -324,9 +324,10 @@ export class Session {
   // Instruction exécutée comme Oracle (oracle-run.js), avec les noms connus de la session et
   // ses explications ; prepare : réécriture propre à la session, après les contrôles stricts.
   // finish : retouche du SQLite traduit, avant exécution (cible d'un UPDATE, retarget).
-  asOracle(statement, prepare, explain, finish = null) {
+  // known : noms écrits entre guillemets (ceux d'une table en cours de création s'y ajoutent).
+  asOracle(statement, prepare, explain, finish = null, known = this.quoted) {
     const r = runOracle(this.db, statement, {
-      known: this.quoted,
+      known,
       prepare,
       finish,
       // Colonnes d'une table ou d'une vue de la session : leurs noms d'Oracle, du catalogue

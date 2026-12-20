@@ -121,8 +121,8 @@ function valueAsTable(r) {
 // Le signe en k est-il celui d'un opérande (-1, a * -b), et non une addition ou une soustraction ?
 export const isSign = (r, k) => r.isOp(k, "+", "-") && !endsOperand(r, k - 1);
 
-// Deux signes de suite devant un opérande : - -1, 1 - - -1.
-function doubledSign(r) {
+// Deux signes de suite devant un opérande : - -1, 1 - - -1 (requête, ou expression d'un CREATE TABLE).
+export function doubledSign(r) {
   for (let k = 0; k < r.t.length; k++) {
     if (isSign(r, k) && r.isOp(k + 1, "+", "-") && !r.isOp(k + 2, ")")) {
       return `ORA-00936: missing expression - deux signes se suivent : il manque une expression après ${r.t[k].text}, ou des parenthèses (-(-1)).`;

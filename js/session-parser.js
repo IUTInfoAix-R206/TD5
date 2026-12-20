@@ -234,6 +234,13 @@ export function defaultEnd(p) {
   for (let m = p.k; m < p.end; m++) {
     const { kind, text, upper } = p.t[m];
     const word = kind === "id" ? upper : null;
+    // INTERVAL '1' DAY, INTERVAL '2 03:00' DAY TO MINUTE : un seul opérande, unités comprises.
+    const interval = word === "INTERVAL" && !operand && p.t[m + 1]?.kind === "str" ? p.interval(m, p.end) : null;
+    if (interval) {
+      m = interval.nxt - 1;
+      operand = true;
+      continue;
+    }
     if (depth === 0) {
       if (DEFAULT_STOPS.includes(word) || (word === "NOT" && p.isWord(m + 1, "NULL") && !inCase) ||
           (word === "NULL" && m > p.k && !inCase)) return m;

@@ -1572,7 +1572,9 @@ function intervalChecks(r, schema) {
     const end = r.interval(k, t.length)?.nxt;
     if (end === undefined) continue;
     const operator = (m) => t[m]?.kind === "op" && COMPARE.includes(t[m].text);
-    if (!r.isOp(k - 1, "+", "-", "*", "/") && r.isOp(end, "+", "-") && t[end + 1]?.kind === "num" && !r.isOp(end + 2, "*")) {
+    // Nombre littéral à gauche (1 + INTERVAL '1' DAY), s'il n'est pas lui-même la suite d'un calcul (d + 1 + INTERVAL…).
+    const added = r.isOp(k - 1, "+", "-") && t[k - 2]?.kind === "num" && !r.isOp(k - 3, "+", "-", "*", "/") && !r.isOp(end, "*", "/");
+    if (added || (!r.isOp(k - 1, "+", "-", "*", "/") && r.isOp(end, "+", "-") && t[end + 1]?.kind === "num" && !r.isOp(end + 2, "*"))) {
       return "ORA-30081: invalid data type for datetime/interval arithmetic - un intervalle s'ajoute à une date ou " +
         "à un autre intervalle, pas à un nombre : écrivez date + 2, ou date + INTERVAL '2' DAY.";
     }

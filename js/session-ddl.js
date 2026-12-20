@@ -3,10 +3,10 @@
 
 import { schemaOf } from "./error-explain.js";
 import { withoutQuotes } from "./name-words.js";
-import { checkOracle, schemaPrefixError } from "./oracle-checks.js";
+import { checkOracle, doubledSign, schemaPrefixError } from "./oracle-checks.js";
 import { AGGREGATES } from "./oracle-functions.js";
 import { oracleHeaders, joinStarColumns } from "./oracle-headers.js";
-import { TYPES, dateItems } from "./oracle-types.js";
+import { TYPES, dateItems, oraTextNum } from "./oracle-types.js";
 import { DICTIONARY_KEYS, SYNONYMS, CASE_ONLY, DICTIONARY, sortedKey } from "./session-catalog.js";
 import { fail, NOT_SIMULATED, SessionError, ROW_ERROR } from "./session-errors.js";
 import { named, find, conditionColumns, family, column, quote, clone, raise } from "./session-names.js";
@@ -20,11 +20,22 @@ const ORACLE_ALTER_TABLE = new Set(`RENAME ENABLE DISABLE MOVE READ SHRINK TRUNC
   LOGGING NOLOGGING PARALLEL NOPARALLEL CACHE NOCACHE PCTFREE PCTUSED STORAGE ROW SET INMEMORY NO ALLOCATE
   DEALLOCATE UPGRADE`.split(/\s+/));
 const IDENT_RE = /^[A-Za-z_À-ɏ][A-Za-z0-9_$#À-ɏ]*$/;
+// Nom d'Oracle tel qu'on l'écrit dans une requête : entre guillemets s'il a des minuscules ou une espace.
+const oracleName = (name) => (IDENT_RE.test(name) && name === name.toUpperCase() ? name : `"${name}"`);
+// Expression donnée à une colonne d'un type qu'Oracle ne convertit pas (une date et un nombre).
+const incompatible = (found, col) => fail(`ORA-00932: expression is of data type ${found}, which is incompatible with ` +
+  `expected data type ${family(col) === "number" ? "NUMBER" : col.type} - la colonne ${col.key} est de type ${col.type}`);
+const checkFamily = (spec, col) => {
+  if (spec && col.type !== null && [family(spec), family(col)].sort().join() === "date,number") incompatible(spec.type, col);
+};
 const remove = (list, item) => list.splice(list.indexOf(item), 1);
 // Colonnes virtuelles : fonctions qu'Oracle refuse dans l'expression (ORA-54002) et mots d'une
 // expression qui ne sont pas des noms de colonnes.
 const IMPURE = new Set(["SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP",
   "USER", "UID", "ROWNUM", "ROWID", "SYS_GUID", "DBTIMEZONE", "SESSIONTIMEZONE", "LEVEL"]);
+// Valeurs qu'Oracle refuse (ORA-00976) ou que la page ne simule pas dans un DEFAULT.
+const PSEUDO = new Set(["LEVEL", "ROWNUM", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "PRIOR"]);
+const UNSIMULATED_DEFAULT = new Set(["USER", "UID"]);
 const EXPRESSION_WORDS = new Set(["AND", "OR", "NOT", "NULL", "IS", "IN", "LIKE", "ESCAPE", "BETWEEN", "CASE",
   "WHEN", "THEN", "ELSE", "END", "DATE", "TIMESTAMP", "INTERVAL", "DAY", "MONTH", "YEAR", "HOUR", "MINUTE",
   "SECOND", "TO", "AS", "FROM", "BOTH", "LEADING", "TRAILING", "TRUE", "FALSE"]);
@@ -54,6 +65,11 @@ function expressionKeys(p, from = 0, to = p.t.length) {
     .map(word).sort().join(" ");
   return [exact, loose];
 }
+
+const checkSigns = (text) => {
+  const error = doubledSign(new Parser(text));
+  if (error) fail(error);
+};
 
 export class DdlRunner {
   constructor(session) {
@@ -106,6 +122,7 @@ export class DdlRunner {
         }
       }
       if (a === b) fail("ORA-00936: missing expression");
+      checkSigns(p.text(a, b));
       // Oracle n'admet pas table.colonne dans un CHECK (ORA-00904 "T"."A").
       for (let m = a; m + 2 < b; m++) {
         if (["id", "qid"].includes(p.t[m].kind) && p.isOp(m + 1, ".") && ["id", "qid"].includes(p.t[m + 2].kind) &&
@@ -165,8 +182,9 @@ export class DdlRunner {
         if (p.peek("ON", "NULL")) fail(`${NOT_SIMULATED}DEFAULT ON NULL : écrivez DEFAULT valeur NOT NULL`);
         const start = p.k;
         p.k = defaultEnd(p);
-        if (start === p.k) fail("ORA-00936: missing expression");
+        if (start === p.k || p.isOp(start, "*")) fail("ORA-00936: missing expression");
         const text = p.text(start, p.k);
+        checkSigns(text);
         col.default = text.toUpperCase() === "NULL" ? null : text;
       } else if (p.accept("NULL")) {
         nullable = true;
@@ -181,6 +199,7 @@ export class DdlRunner {
         const [x, y] = p.parenthesized();
         if (x === y) fail("ORA-00936: missing expression");
         col.virtual = p.text(x, y);
+        checkSigns(col.virtual);
         p.accept("VIRTUAL");
       } else if (p.peek("GENERATED") || p.peek("AS")) {
         fail(`${NOT_SIMULATED}colonne ${p.text(p.k, p.end).toUpperCase().includes("IDENTITY")
@@ -285,6 +304,96 @@ export class DdlRunner {
     }
   }
 
+  // Expression d'un DEFAULT : Oracle 23ai la contrôle et la calcule dès la définition, comme un SELECT sans
+  // FROM (aucune colonne n'y est connue), puis compare son type, et sa valeur si elle est constante, à la
+  // colonne. Un texte donné à une colonne DATE n'est pas contrôlé : il dépend du format de la session.
+  checkDefault(col) {
+    const text = col.default;
+    if (text === null) return;
+    const words = new Parser(text);
+    for (let k = 0; k < words.t.length; k++) {
+      const { kind, upper } = words.t[k];
+      if (kind !== "id") continue;
+      if (upper === "SELECT") fail("ORA-22818: subquery expressions not allowed here - un DEFAULT est une valeur ou un calcul, sans SELECT");
+      if (AGGREGATES.has(upper) && words.isOp(k + 1, "(")) fail("ORA-00934: group function is not allowed here");
+      if (PSEUDO.has(upper)) fail("ORA-00976: Specified pseudocolumn or operator not allowed here.");
+      if (UNSIMULATED_DEFAULT.has(upper)) fail(`${NOT_SIMULATED}${upper} dans un DEFAULT`);
+    }
+    const interval = words.isWord(0, "INTERVAL") && words.t[1]?.kind === "str" ? words.interval(0, words.t.length) : null;
+    if (interval?.nxt === words.t.length) {
+      if (family(col) !== "text") incompatible(`INTERVAL ${words.isWord(2, "YEAR", "MONTH") ? "YEAR TO MONTH" : "DAY TO SECOND"}`, col);
+      return;
+    }
+    const value = this.run(`SELECT ${text}`)?.rows[0][0] ?? null;
+    const spec = this.expressionType(text, "dual");
+    checkFamily(spec, col);
+    if (!spec || value === null || value === "") return;
+    if (family(col) === "number") {
+      if (typeof value !== "number" && family(spec) !== "text") return;
+      let number;
+      try {
+        number = oraTextNum(value);
+      } catch {
+        fail(`ORA-01722: unable to convert string value to a number - la colonne ${col.key} est numérique : « ${value} » n'est pas un nombre`);
+      }
+      if (col.type === "NUMBER" && col.precision !== null &&
+          Math.round(Math.abs(number) * 10 ** col.scale) >= 10 ** col.precision) {
+        fail(`ORA-01438: value ${value} greater than specified precision (${col.precision}, ${col.scale}) for column - ` +
+          `la colonne ${col.key} admet au plus ${col.precision - col.scale} chiffre(s) avant la virgule`);
+      }
+    } else if (family(col) === "text" && col.size !== null && (family(spec) === "text" || Number.isInteger(value))) {
+      const written = String(value);
+      const size = col.chars || col.type.startsWith("N") ? [...written].length : new TextEncoder().encode(written).length;
+      if (size > col.size) fail(`ORA-01401: inserted value too large for column - ${col.key} est limitée à ${col.size}, « ${written} » en demande ${size}`);
+    }
+  }
+
+  // DEFAULT donné par MODIFY : Oracle enveloppe les erreurs de nom et de type dans ORA-02262.
+  checkModifiedDefault(col) {
+    try {
+      this.checkDefault(col);
+    } catch (e) {
+      const wrapped = e instanceof SessionError && /^ORA-0*(932|904|30081): ([^]*)$/.exec(e.message);
+      if (!wrapped) throw e;
+      fail(`ORA-02262: ORA-${wrapped[1]} occurs while type-checking column default value expression - ${wrapped[2]}`);
+    }
+  }
+
+  // Colonnes virtuelles d'une table déjà créée pour SQLite : l'expression est contrôlée comme une requête sur la
+  // table (Oracle le fait après les contraintes), et son type comparé à celui de la colonne.
+  checkVirtual(table, added) {
+    const known = new Set([...this.session.quoted, ...[table.name, ...table.cols.map((c) => c.name)].map((n) => `"${n}"`)]);
+    for (const col of added.filter((c) => c.virtual)) {
+      const p = new Parser(col.virtual);
+      // Une colonne seule, même entre parenthèses ou précédée d'un + : (n), +n.
+      const names = p.t.filter((_, k) => !p.isOp(k, "(", ")", "+"));
+      if (names.length === 1 && names[0].kind !== "op") {
+        fail("ORA-54016: Invalid column expression was specified - une colonne virtuelle calcule une valeur : elle ne recopie pas une colonne");
+      }
+      this.run(`SELECT ${col.virtual} FROM ${oracleName(table.name)} WHERE 1 = 0`, known);
+      if (col.type === null) fail(`${NOT_SIMULATED}type de la colonne virtuelle ${col.key} : déclarez-le (nom type AS (…))`);
+      checkFamily(this.expressionType(col.virtual, oracleName(table.name)), col);
+    }
+  }
+
+  // Résultat de la requête d'essai ; null si seul l'affichage de sa valeur (horodatage, intervalle) n'est pas
+  // simulé : une définition n'affiche rien, Oracle l'accepte.
+  run(query, known = this.session.quoted) {
+    try {
+      return this.session.asOracle(query, () => query, (message) => this.session.explain(message, query), null, known);
+    } catch (e) {
+      if (e instanceof SessionError && e.message.startsWith(`${NOT_SIMULATED}l'affichage d`)) return null;
+      throw e;
+    }
+  }
+
+  // Type d'une expression lue sur une table du catalogue, ou sur dual (columnType) ; null s'il n'est pas simulé.
+  expressionType(text, from) {
+    const q = new Parser(`SELECT ${text} FROM ${from}`);
+    const items = this.columnReader.selectItems(q);
+    return items ? this.columnReader.columnType(q, items[0], items.sources) : null;
+  }
+
   // Colonnes virtuelles ajoutées (col.virtual : texte de l'expression), contrôlées comme Oracle 23ai :
   // sous-requête (ORA-54016), fonction non déterministe (ORA-54002), agrégat (ORA-00934), colonne
   // inconnue (ORA-00904) ou virtuelle (ORA-54012), même expression qu'une autre colonne virtuelle
@@ -349,11 +458,7 @@ export class DdlRunner {
       if (!listed) this.catalog.tables.push(table);
       let spec;
       try {
-        const name = IDENT_RE.test(table.name) && table.name === table.name.toUpperCase() ? table.name : `"${table.name}"`;
-        const q = new Parser(`SELECT ${col.virtual} FROM ${name}`);
-        q.k = 0;
-        const items = this.columnReader.selectItems(q);
-        spec = items ? this.columnReader.columnType(q, items[0], items.sources) : null;
+        spec = this.expressionType(col.virtual, oracleName(table.name));
       } finally {
         if (!listed) remove(this.catalog.tables, table);
       }
@@ -362,7 +467,7 @@ export class DdlRunner {
         fail(`${NOT_SIMULATED}colonne virtuelle constante (${col.key}) : déclarez une colonne ordinaire avec DEFAULT`);
       }
       if (col.type === null) {
-        if (!spec) fail(`${NOT_SIMULATED}type de la colonne virtuelle ${col.key} : déclarez-le (nom type AS (…))`);
+        if (!spec) continue;   // refusé par checkVirtual, après les erreurs de l'expression
         const { type, size, precision, scale, chars } = spec;
         Object.assign(col, { type, size, precision, scale, ...(chars ? { chars } : {}) });
       } else if (spec && col.size !== null && family(col) === "text" && family(spec) === "text" &&
@@ -464,11 +569,13 @@ export class DdlRunner {
     this.inheritTypes(table, cols, constraints);
     this.addColumns(table, cols);
     if (cols.every((c) => c.virtual)) fail("ORA-54037: table must have at least 1 column that is not virtual");
+    for (const col of cols) this.checkDefault(col);
     this.virtualColumns(table, cols);
     this.addConstraints(table, constraints);
     table.created = true;
     this.catalog.tables.push(table);
     this.database.sql(this.tableWriter.tableSql(table, spelling));
+    this.checkVirtual(table, cols);
     for (const c of table.cons) {
       // colonne ou fonction inconnue : erreur dès le LDD
       if (c.type === "C" && !c.notnull) this.tableWriter.exists(table, `NOT (${this.database.translateCheck(c.cond, table)})`);
@@ -538,6 +645,7 @@ export class DdlRunner {
       if (required) notNull.push(key);
       if (named.length) this.columnTail(named[i], col, constraints);
     }
+    for (const col of cols) this.checkDefault(col);
     for (const [i, e] of elements.entries()) if (kinds[i] === "constraint") this.element(e, [], constraints);
     for (const key of notNull) {
       if (!constraints.some((c) => c.notnull && c.cols[0] === key)) {
@@ -583,6 +691,7 @@ export class DdlRunner {
       for (const part of parts) this.element(part, cols, added);
       this.inheritTypes(table, cols, added);
       this.addColumns(table, cols);
+      for (const col of cols) this.checkDefault(col);
       this.virtualColumns(table, cols);
       this.addConstraints(table, added);
     } else if (p.accept("MODIFY")) {
@@ -606,6 +715,7 @@ export class DdlRunner {
     // Colonne virtuelle ajoutée : calculée pour les lignes déjà là (déclencheurs de la table).
     const fresh = table.cols.filter((c) => c.virtual && !find(before.cols, c.key));
     const first = table.cols.find((c) => !c.virtual);
+    this.checkVirtual(table, fresh);
     if (fresh.length) this.database.sql(`UPDATE ${quote(table.name)} SET ${quote(first.name)} = ${quote(first.name)}`);
   }
 
@@ -624,7 +734,10 @@ export class DdlRunner {
       delete col.chars;
       Object.assign(col, changed);
     }
-    if (this.columnTail(p, col, added) === true) {
+    const previous = col.default;
+    const nullable = this.columnTail(p, col, added);
+    if (col.default !== previous) this.checkModifiedDefault(col);
+    if (nullable === true) {
       const existing = table.cons.find((c) => c.notnull && c.cols.length === 1 && c.cols[0] === col.key) ??
         fail("ORA-01451: column to be modified to NULL cannot be modified to NULL");
       remove(table.cons, existing);

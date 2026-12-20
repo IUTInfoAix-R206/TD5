@@ -12,6 +12,7 @@ import { checkJoins } from "./oracle-joins.js";
 import { checkNames } from "./oracle-names.js";
 import { checkRecursive } from "./oracle-recursive.js";
 import { checkSyntax } from "./oracle-syntax.js";
+export { doubledSign } from "./oracle-syntax.js";
 import { checkTypes, FOREIGN } from "./oracle-types.js";
 import { SqlReader } from "./query-reading.js";
 import { KEYWORDS, joinOperators } from "./sql-tokens.js";
