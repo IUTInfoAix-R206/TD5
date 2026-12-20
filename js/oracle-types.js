@@ -354,7 +354,7 @@ export function oraTextNum(v) {
 
 const NUMBER_CALLS = new Set(["COUNT", "SUM", "AVG", "TOTAL", "ORA_LENGTH", "INSTR", "ORA_INSTR", "ABS", "SIGN", "CEIL", "FLOOR",
   "POWER", "SQRT", "EXP", "LN", "LOG", "ORA_MOD", "ORA_MUL", "ORA_DIV", "ORA_SNAP", "ORA_TO_NUMBER", "ORA_AS_NUM",
-  "ORA_TEXT_NUM", "ORA_EXTRACT", "ORA_MONTHS_BETWEEN", "RANK", "DENSE_RANK", "ROW_NUMBER", "NTILE"]);
+  "ORA_TEXT_NUM", "ORA_DS", "ORA_EXTRACT", "ORA_MONTHS_BETWEEN", "RANK", "DENSE_RANK", "ROW_NUMBER", "NTILE"]);
 const CHAR_CALLS = new Set(["ORA_TO_CHAR", "ORA_TO_CHAR_NLS", "ORA_CONCAT", "CONCAT", "ORA_SUBSTR", "SUBSTR", "ORA_UPPER", "ORA_LOWER",
   "UPPER", "LOWER", "ORA_INITCAP", "ORA_LPAD", "ORA_RPAD", "ORA_TRIM", "ORA_LTRIM", "ORA_RTRIM", "ORA_REPLACE", "CHR",
   "ORA_CAST_TEXT", "ORA_DATE_TEXT"]);
@@ -1571,6 +1571,10 @@ function intervalChecks(r, schema) {
     if (!r.isWord(k, "INTERVAL") || t[k + 1]?.kind !== "str") continue;
     const end = r.interval(k, t.length)?.nxt;
     if (end === undefined) continue;
+    if (r.isWord(end, "PRECEDING", "FOLLOWING")) {
+      return "non simulé : une fenêtre bornée par un intervalle (RANGE INTERVAL '1' DAY PRECEDING). Comptez les lignes voisines avec une " +
+        "sous-requête corrélée ou une jointure de la table avec elle-même.";
+    }
     const operator = (m) => t[m]?.kind === "op" && COMPARE.includes(t[m].text);
     // Nombre littéral à gauche (1 + INTERVAL '1' DAY), s'il n'est pas lui-même la suite d'un calcul (d + 1 + INTERVAL…).
     const added = r.isOp(k - 1, "+", "-") && t[k - 2]?.kind === "num" && !r.isOp(k - 3, "+", "-", "*", "/") && !r.isOp(end, "*", "/");

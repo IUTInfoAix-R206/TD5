@@ -6,7 +6,7 @@ import { withoutQuotes } from "./name-words.js";
 import { checkOracle, doubledSign, schemaPrefixError } from "./oracle-checks.js";
 import { AGGREGATES } from "./oracle-functions.js";
 import { oracleHeaders, joinStarColumns } from "./oracle-headers.js";
-import { TYPES, dateItems, oraTextNum } from "./oracle-types.js";
+import { TYPES, dateItems, oraTextNum, outputKinds } from "./oracle-types.js";
 import { DICTIONARY_KEYS, SYNONYMS, CASE_ONLY, DICTIONARY, sortedKey } from "./session-catalog.js";
 import { fail, NOT_SIMULATED, SessionError, ROW_ERROR } from "./session-errors.js";
 import { named, find, conditionColumns, family, column, quote, clone, raise } from "./session-names.js";
@@ -327,6 +327,7 @@ export class DdlRunner {
     const value = this.run(`SELECT ${text}`)?.rows[0][0] ?? null;
     const spec = this.expressionType(text, "dual");
     checkFamily(spec, col);
+    if (!spec) this.checkTimestamp(text, "dual", col);
     if (!spec || value === null || value === "") return;
     if (family(col) === "number") {
       if (typeof value !== "number" && family(spec) !== "text") return;
@@ -372,8 +373,20 @@ export class DdlRunner {
       }
       this.run(`SELECT ${col.virtual} FROM ${oracleName(table.name)} WHERE 1 = 0`, known);
       if (col.type === null) fail(`${NOT_SIMULATED}type de la colonne virtuelle ${col.key} : déclarez-le (nom type AS (…))`);
-      checkFamily(this.expressionType(col.virtual, oracleName(table.name)), col);
+      const spec = this.expressionType(col.virtual, oracleName(table.name));
+      checkFamily(spec, col);
+      if (!spec) this.checkTimestamp(col.virtual, oracleName(table.name), col);
     }
+  }
+
+  // Horodatage (TO_TIMESTAMP, SYSTIMESTAMP…) donné à une colonne numérique : columnType ne le type pas, la
+  // requête traduite le lit comme une date.
+  checkTimestamp(text, from, col) {
+    if (family(col) !== "number") return;
+    const schema = schemaOf(this.db);
+    schema[TYPES] = this.catalog.oracleTypes(schema);
+    const [kind] = outputKinds(this.database.translate(`SELECT ${text} FROM ${from}`, null, schema), schema, ["x"]);
+    if (kind === "DATE" || kind === "TIMESTAMP") incompatible(/TIMESTAMP/i.test(text) ? "TIMESTAMP" : "DATE", col);
   }
 
   // Résultat de la requête d'essai ; null si seul l'affichage de sa valeur (horodatage, intervalle) n'est pas

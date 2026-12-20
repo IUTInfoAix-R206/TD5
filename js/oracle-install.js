@@ -88,7 +88,7 @@ export function oraPercent(p, n) {
 
 // Nom SQL → fonction. sql.js déduit l'arité de function.length : chaque fonction déclare ses paramètres.
 export const ORACLE_FUNCTIONS = {
-  ORA_YM: oraYm, ORA_YM_INTERVAL: oraYmInterval, ORA_DS_INTERVAL: oraDsInterval,
+  ORA_DS: (days) => days, ORA_YM: oraYm, ORA_YM_INTERVAL: oraYmInterval, ORA_DS_INTERVAL: oraDsInterval,
   ORA_BOOL: oraBool, ORA_ARG_NUM: oraArgNum, ORA_ARG_DATE: oraArgDate,
   ORA_PERCENT: oraPercent, ORA_RCYCLE: oraRecursiveCycle, ORA_SKEY: oraSearchKey,
   ORA_W_SUM_DISTINCT: oraWindowSumDistinct, ORA_W_AVG_DISTINCT: oraWindowAvgDistinct, ORA_W_MEDIAN: oraWindowMedian, ORA_W_NTH: oraWindowNth,

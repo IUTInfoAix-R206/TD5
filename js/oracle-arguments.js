@@ -18,6 +18,7 @@
 //   Un type inconnu ne change rien.
 // Tests : scripts/test-oracle-arguments.mjs ; sous Oracle, sonde « arguments et conditions ».
 import { SqlReader } from "./query-reading.js";
+import { readExpression } from "./expression-reading.js";
 import { isSign } from "./oracle-syntax.js";
 import { operandTypes, applyWraps, oraTextNum, TYPES } from "./oracle-types.js";
 import { oraTextDate } from "./oracle-formats.js";
@@ -72,7 +73,7 @@ export function rewriteArguments(sql, schema) {
   if (create || r.isWord(0, "ALTER", "DROP")) return { sql };
   const types = operandTypes(r, schema);
   const wraps = [];
-  const error = checkCalls(r, types, wraps) ?? negatedDate(r, types) ?? checkTruth(r, types, wraps) ?? checkConditions(r, types, wraps);
+  const error = checkCalls(r, types, wraps) ?? negatedDate(r, types) ?? numberAndInterval(r, types) ?? checkTruth(r, types, wraps) ?? checkConditions(r, types, wraps);
   return error ? { error } : { sql: wraps.length ? applyWraps(sql, t, wraps) : sql };
 }
 
@@ -251,6 +252,38 @@ function negatedDate(r, { startingAt, kindOf }) {
     if (span && family(kindOf(...span)) === "DATE") {
       return "ORA-00932: expression is of data type DATE, which is incompatible with expected data type NUMBER - une date n'a pas " +
         "d'opposé ; pour trier de la plus récente à la plus ancienne, écrivez ORDER BY date DESC.";
+    }
+  }
+  return null;
+}
+
+// Intervalle traduit : INTERVAL '1' DAY (ORA_DS), '1' MONTH (ORA_YM), NUMTO…INTERVAL, multiplié ou divisé.
+const INTERVAL_CALLS = ["ORA_DS", "ORA_YM", "ORA_DS_INTERVAL", "ORA_YM_INTERVAL"];
+function isInterval(node) {
+  const { name, args } = node.kind === "cast" ? node.operand : node;   // * : CAST(ORA_MUL(…) AS NUMERIC)
+  if (INTERVAL_CALLS.includes(name)) return true;
+  if (name === "ORA_MUL") return args.some(isInterval);
+  if (name === "ORA_DIV") return isInterval(args[0]);
+  return ["ORA_ADD", "ORA_SUB"].includes(name) && args.every(isInterval);
+}
+
+// Produit ou quotient d'une valeur de type inconnu : (t2 - t1) * 2, un intervalle si t1 et t2 sont des TIMESTAMP.
+function maybeInterval(node, typeOf) {
+  const { name, args } = node.kind === "cast" ? node.operand : node;
+  return ["ORA_MUL", "ORA_DIV"].includes(name) && args.some((x) => (x.kind !== "null" && typeOf(x) === null) || maybeInterval(x, typeOf));
+}
+
+// n + INTERVAL '1' DAY : un intervalle ne s'ajoute qu'à une date ou à un autre intervalle.
+function numberAndInterval(r, { close, kindOf }) {
+  const typeOf = (node) => kindOf(node.start - node.parentheses, node.end + node.parentheses);
+  for (let k = 0; k < r.t.length; k++) {
+    if (!r.isWord(k, "ORA_ADD", "ORA_SUB") || !r.isOp(k + 1, "(") || close(k + 1) < 0) continue;
+    const { args } = readExpression(r, k, close(k + 1) + 1);
+    if (args?.length !== 2 || args.filter(isInterval).length !== 1) continue;
+    const other = args.find((node) => !isInterval(node));
+    if (other.kind === "null" || (["NUMBER", "CHAR"].includes(typeOf(other)) && !maybeInterval(other, typeOf))) {
+      return "ORA-30081: invalid data type for datetime/interval arithmetic - un intervalle s'ajoute à une date ou à un autre intervalle, " +
+        "pas à un nombre ni à un texte : écrivez date + INTERVAL '2' DAY, ou date + 2.";
     }
   }
   return null;

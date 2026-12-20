@@ -200,7 +200,7 @@ export class SqlTokens {
   }
 
   // Littéral INTERVAL 'v' UNITÉ [(p)] [TO UNITÉ [(p)]] en k (avant j) : { nxt, out }, null s'il ne
-  // se lit pas. Jours à secondes : nombre de jours ; années et mois : ORA_YM(mois), qu'ORA_ADD et
+  // se lit pas. Jours à secondes : ORA_DS(nombre de jours) ; années et mois : ORA_YM(mois), qu'ORA_ADD et
   // ORA_SUB ajoutent à une date comme Oracle (jour inexistant : ORA-01839).
   interval(k, j) {
     const precision = (m) => (this.isOp(m, "(") && this.t[m + 1]?.kind === "num" && this.isOp(m + 2, ")") ? m + 3 : m);
@@ -225,7 +225,7 @@ export class SqlTokens {
     }
     const seconds = [86400, 3600, 60, 1];
     const total = parts.reduce((s, x, i) => s + Number(x) * seconds[first - 2 + i], 0);
-    return { nxt: m, out: `(${sign * total / 86400})` };
+    return { nxt: m, out: `ORA_DS(${sign * total / 86400})` };
   }
 
   // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03046 à 03049).
