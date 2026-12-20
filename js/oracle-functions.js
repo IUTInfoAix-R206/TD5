@@ -259,13 +259,13 @@ export function functionError(name, n, written = name.toUpperCase(), distinct = 
       : `${head} - ${up} n'est pas une fonction courante d'Oracle.`;
   }
   if (!fn.simulated) {
-    return `${up} est une fonction Oracle que cette page ne simule pas : exécutez cette requête sous Oracle ` +
-      "(Oracle Live SQL) ou écrivez-la autrement.";
+    return `${up} est une fonction Oracle que cette page ne simule pas : exécutez cette requête sur une base ` +
+      "Oracle ou écrivez-la autrement.";
   }
   // Forme qu'Oracle accepte mais que la page ne simule pas (TO_CHAR avec paramètre NLS…).
   if (n !== null && n > fn.max && n <= (fn.oracleMax ?? fn.max)) {
     return `${up} à ${n} arguments est une forme d'Oracle que cette page ne simule pas : elle connaît ` +
-      `${fn.usage}. Exécutez cette requête sous Oracle (Oracle Live SQL) ou écrivez-la autrement.`;
+      `${fn.usage}. Exécutez cette requête sur une base Oracle ou écrivez-la autrement.`;
   }
   if (n !== null && (n < fn.min || n > (fn.oracleMax ?? fn.max))) return argumentsError(up, n, distinct);
   return null;
