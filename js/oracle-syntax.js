@@ -8,7 +8,10 @@
 // - IS suivi d'autre chose que [NOT] NULL, TRUE, FALSE… (IS '', IS 'Lyon') : ORA-00908 ; ISNULL et
 //   NOTNULL de SQLite et PostgreSQL : ORA-03049 (ORA-02000 dans un CASE WHEN) ; x NOT NULL : ORA-00920 ;
 // - « * » en argument d'une autre fonction que COUNT, ou COUNT(DISTINCT *) : ORA-00936 ;
-// - deux chaînes accolées ('a'q'[b]', 'a'N'b') : ORA-00923 ;
+// - chaîne à la place d'un alias ou après un opérande (SELECT n 'Nom', n AS 'Nom') : ORA-00923 dans la
+//   liste du SELECT ; après elle (FROM t 'x', WHERE a = 1 'x') ORA-03046, ORA-00907 dans une
+//   sous-requête, ORA-02000 pour l'alias d'une table jointe avant son ON ;
+// - deux chaînes accolées ('a'q'[b]', 'a'N'b') dans des parenthèses ou un CASE : ORA-00923 ;
 // - DISTINCT après une expression du SELECT (« COUNT DISTINCT a ») : ORA-00923 ;
 // - UNION, INTERSECT, MINUS non suivi d'un SELECT : ORA-00928 ;
 // - INNER, LEFT, RIGHT, FULL, CROSS sans JOIN après une table et son alias : ORA-02000 (NATURAL :
@@ -52,8 +55,108 @@ const misspelt = (r, m) => r.t[m]?.kind === "id" && distance(r.t[m].upper, "JOIN
   ? ` (${r.t[m].text} : vouliez-vous dire JOIN ?)` : "";
 
 export function checkSyntax(r) {
-  return continuation(r) ?? joinedStrings(r) ?? parentheses(r) ?? missingOperand(r) ?? missingLeft(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
+  return continuation(r) ?? quotedAlias(r) ?? parentheses(r) ?? missingOperand(r) ?? missingLeft(r) ?? misplacedString(r) ?? joinedStrings(r) ?? isPredicate(r) ?? nullWord(r) ?? starArgument(r) ??
     misplacedDistinct(r) ?? setOperand(r) ?? joinKeyword(r) ?? emptyList(r) ?? tupleArity(r) ?? subqueryThenList(r);
+}
+
+// Mots qu'une chaîne peut suivre (WHERE 'a' = v, LIKE 'a', THEN 'b') : ils ne terminent pas un opérande.
+const BEFORE_STRING = new Set(["SELECT", "DISTINCT", "UNIQUE", "ALL", "ANY", "SOME", "PRIOR", "CONNECT_BY_ROOT", "FROM", "JOIN",
+  "WHERE", "HAVING", "ON", "BY", "WITH", "AND", "OR", "NOT", "IN", "IS", "LIKE", "LIKEC", "LIKE2", "LIKE4", "ESCAPE", "BETWEEN", "CASE",
+  "WHEN", "THEN", "ELSE", "ZONE", "COLLATE", "TO", "DEFAULT", "SET", "VALUES", "FIRST", "NEXT", "OFFSET", "LIMIT", "REGEXP",
+  "GLOB", "MATCH"]);
+
+// Le jeton m termine-t-il un opérande (nom, valeur, parenthèse, END, * du SELECT) ?
+function endsOperand(r, m) {
+  const token = r.t[m];
+  if (!token) return false;
+  if (token.kind === "op") {
+    return token.text === ")" || (token.text === "*" && (r.isOp(m - 1, ".", ",") || r.isWord(m - 1, "SELECT", "DISTINCT", "UNIQUE", "ALL")));
+  }
+  if (token.kind !== "id" || r.isOp(m - 1, ".")) return true;
+  if (token.upper === "AS") return endsOperand(r, m - 1);
+  // DATE '…', TIMESTAMP '…', INTERVAL '…' : littéral, sauf après un opérande (n date '…').
+  if (["DATE", "TIMESTAMP", "INTERVAL"].includes(token.upper)) return endsOperand(r, m - 1);
+  return !BEFORE_STRING.has(token.upper);
+}
+
+// Chaînes qui suivent un opérande entre les jetons from et to, hors des parenthèses et des CASE.
+function* stringsAfterOperand(r, from, to) {
+  for (let m = from, depth = 0, cases = 0; m < to; m++) {
+    if (r.isOp(m, "(")) depth++;
+    else if (r.isOp(m, ")")) depth--;
+    else if (depth !== 0 || r.isOp(m - 1, ".")) continue;
+    else if (r.isWord(m, "CASE")) cases++;
+    else if (r.isWord(m, "END") && cases > 0) cases--;
+    else if (cases === 0 && r.t[m].kind === "str" && endsOperand(r, m - 1)) yield m;
+  }
+}
+
+// SELECT n 'Nom', SELECT n AS 'Nom' : SQLite y lit un alias.
+function quotedAlias(r) {
+  for (const sel of r.reading().selects) {
+    for (const m of stringsAfterOperand(r, sel.k + 1, sel.first)) {
+      const name = r.textOf(m), cited = `'${name}' entre apostrophes est un texte, pas un nom : un alias s'écrit `;
+      const advice = r.t[m - 1].kind === "str" ? "deux chaînes se suivent : reliez-les par ||, ou séparez-les par une virgule."
+        : name === "" ? "'' est un texte vide, pas un nom : un alias s'écrit sans apostrophes."
+          : isPlainName(name) ? `${cited}sans apostrophes (${name}) ou entre guillemets ("${name}").`
+            : `${cited}entre guillemets ("${name}").`;
+      return `ORA-00923: FROM keyword not found where expected - ${advice}`;
+    }
+  }
+  return null;
+}
+const isPlainName = (text) => /^\p{L}[\p{L}\d_$#]*$/u.test(text) && !RESERVED.has(text.toUpperCase());
+
+// FROM t 'x', WHERE a = 1 'x' : chaîne de trop après la liste du SELECT.
+function misplacedString(r) {
+  for (const sel of r.reading().selects) {
+    for (const m of stringsAfterOperand(r, sel.first, sel.end)) {
+      if (r.isWord(m - 1, "AS")) continue;   // FROM t AS 'x' : c'est AS qu'Oracle refuse
+      const nested = r.isOp(sel.end, ")") ? "ORA-00907: missing right parenthesis" : null;
+      const name = r.textOf(m);
+      const inFrom = r.isWord(sel.first, "FROM") && !Object.values(sel.clauses).some((c) => c > sel.first && c < m);
+      const join = inFrom ? pendingJoin(r, sel.first, m) : "none";
+      const inTables = inFrom && join !== "on";
+      // v ILIKE 'a' : un mot qui ne peut pas suivre l'opérande est refusé avant la chaîne.
+      if (unknownWord(r, m - 1) && (!inTables || unknownWord(r, m - 2))) {
+        const word = r.t[m - 1].text;
+        return `${nested ?? r.notValid(m - 1)} - ${inTables ? `${word} est de trop après l'alias ${r.t[m - 2].text}` : `${word} ne peut pas suivre cette expression : Oracle n'a pas cet opérateur, ou il manque une virgule`}.`;
+      }
+      if (r.isWord(m - 2, "NOT") && endsOperand(r, m - 3) && endsOperand(r, m - 1)) {   // v NOT ILIKE 'a'
+        return `${nested ?? "ORA-00920: invalid relational operator"} - NOT est suivi de IN, LIKE ou BETWEEN, pas de ${r.t[m - 1].text}.`;
+      }
+      const advice = !inTables ? "une chaîne ne peut pas suivre cette expression : il manque un opérateur (=, ||, AND…) ou une virgule."
+        : `'${name}' entre apostrophes est un texte, pas un nom : l'alias d'une table s'écrit sans apostrophes${isPlainName(name) ? ` (${name})` : ""}.`;
+      const code = join === "open" ? "ORA-02000: missing ON or USING keyword"
+        : nested ?? r.notValid(m);
+      return `${code} - ${advice}`;
+    }
+  }
+  return null;
+}
+
+// Mots qui terminent une clause après un opérande (ORDER BY n DESC, INTERVAL '1' DAY, ROWS ONLY).
+const TAIL_WORDS = ["ASC", "DESC", "LAST", "ONLY", "ROW", "ROWS", "END", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+// Le mot m suit-il un opérande sans pouvoir le continuer (v ILIKE, t alias mot) ?
+const unknownWord = (r, m) => r.t[m]?.kind === "id" && !r.isOp(m - 1, ".") && !r.isWord(m, "AS", ...TAIL_WORDS) && endsOperand(r, m) &&
+  endsOperand(r, m - 1);
+
+// Dernière jointure du FROM avant le jeton m : "open" si son ON ou USING manque encore, "on" si m suit
+// sa condition, "none" sinon (virgule, CROSS JOIN, NATURAL JOIN).
+function pendingJoin(r, from, m) {
+  let state = "none";
+  for (let k = from, depth = 0; k < m; k++) {
+    if (r.isOp(k, "(")) depth++;
+    else if (r.isOp(k, ")")) depth--;
+    else if (depth !== 0) continue;
+    else if (r.isWord(k, "ON")) state = "on";
+    else if (r.isOp(k, ",") || r.isWord(k, "USING")) state = "none";
+    else if (r.isWord(k, "JOIN")) {
+      const start = r.isWord(k - 1, "INNER", "OUTER") ? k - 2 : k - 1;
+      state = r.isWord(k - 1, "CROSS") || r.isWord(start, "NATURAL") || r.isWord(start - 1, "NATURAL") ? "none" : "open";
+    }
+  }
+  return state;
 }
 
 // 'a'q'[b]' : la traduction les écrirait 'a''b', une seule chaîne pour SQLite.

@@ -228,13 +228,19 @@ export class SqlTokens {
     return { nxt: m, out: `(${sign * total / 86400})` };
   }
 
-  // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03047/03048/03049).
+  // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03046 à 03049).
   notValid(k) {
     const { kind, text, upper: word } = this.t[k];
     const what = kind === "num" ? `ORA-03047: number '${text}'`
+      : kind === "str" ? `ORA-03046: string '${this.textOf(k)}'`
       : kind === "id" && !RESERVED.has(word) ? `ORA-03049: SQL keyword '${word}'`
         : `ORA-03048: SQL reserved word '${kind === "id" ? word : text}'`;
     return `${what} is not syntactically valid following '${this.before(k)}'`;
+  }
+
+  // Contenu de la chaîne k, sans ses apostrophes.
+  textOf(k) {
+    return this.t[k].text.replace(/^[Nn]/, "").replace(/^'|'$/g, "").replace(/''/g, "'");
   }
 
   gap(a, b) {

@@ -110,7 +110,6 @@ function readValue(text, m) {
     }
     else if (text.isOp(m, "(") && text.t[m - 1].kind === "id" && !text.isWord(m - 1, "END")) m = skipParens(text, m);
     else if (text.isWord(m, "OVER") && text.isOp(m - 1, ")")) m += text.isOp(m + 1, "(") ? 1 : 2;   // OVER (…) ou OVER fenêtre
-    else if (token.kind === "str" && text.isWord(m - 1, "Q", "NQ", "N")) throw new Unread();   // q'[…]'
     else if (text.isWord(m, ...UNREAD) || (token.kind === "op" && !text.isOp(m, "("))) throw new Unread();
     else return { at: m, missing: false };
   }
