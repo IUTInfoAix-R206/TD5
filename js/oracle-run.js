@@ -24,6 +24,7 @@ import { explainError, explainStrict, schemaOf, updatedTwice, HIERARCHY_NOT_SIMU
 import { executeAll } from "./execute.js";
 import { numericColumns, rewriteBlankPadded, rewriteTextLiterals, rewriteDateOperands, rewriteMixedOperands, TYPES } from "./oracle-types.js";
 import { rewriteArguments } from "./oracle-arguments.js";
+import { rewriteFrames } from "./oracle-frames.js";
 import { booleanColumns, deferConversions, showBooleans } from "./oracle-conditions.js";
 import { readQuery, SqlReader } from "./query-reading.js";
 
@@ -86,7 +87,9 @@ export function runOracle(db, statement, {
       db.prepare(translated).free();
       throw typed.error;
     }
-    translated = rewriteBlankPadded(deferConversions(typed.sql, schema()), chars ? chars() : null);
+    const framed = rewriteFrames(typed.sql, schema());
+    if (framed.error) throw framed.error;
+    translated = rewriteBlankPadded(deferConversions(framed.sql, schema()), chars ? chars() : null);
     if (finish) translated = finish(translated);
     const last = executeAll(db, translated, map, spent);
     if (early) {

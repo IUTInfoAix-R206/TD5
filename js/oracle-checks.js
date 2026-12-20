@@ -1452,6 +1452,7 @@ export class Checker extends SqlReader {
 // Contrôles, dans l'ordre où Oracle refuse : une requête qui a deux fautes montre la même erreur
 // que lui. D'abord ce qui se lit sans connaître les tables, puis les noms, les types et les blocs.
 const CHECKS = [
+  (c) => c.intervalError(),          // lu avec les jetons, avant la syntaxe qui suit
   checkSyntax,
   (c) => c.foreignOperators(),       // % et == d'autres langages
   checkWithPlace,

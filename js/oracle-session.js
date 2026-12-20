@@ -145,6 +145,8 @@ export class Session {
     }
     const p = new Parser(statement);
     if (p.done()) return null;
+    const interval = p.intervalError();
+    if (interval) fail(interval);
     if (p.peek("SELECT") || p.peek("WITH") || p.isOp(0, "(")) return this.query(statement);
     if (p.peek("INSERT") || p.peek("UPDATE") || p.peek("DELETE")) return this.dmlRunner.dml(statement);
     if (p.accept("COMMIT")) {

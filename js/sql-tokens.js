@@ -119,6 +119,16 @@ const COLUMN_CONSTRAINT_STARTS = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK"];
 // Refus d'une colonne sans type, texte d'Oracle 23ai (la page y ajoute une explication).
 export const UNTYPED_COLUMN = "ORA-02263: need to specify the data type for this column";
 
+// Unités d'un INTERVAL : taille en mois ou en secondes ; borne et refus d'Oracle quand l'unité suit une autre.
+const INTERVAL_UNITS = [
+  { name: "YEAR", size: 12 },
+  { name: "MONTH", size: 1, limit: 12, error: "ORA-01843: An invalid month was specified. - les mois d'un intervalle YEAR TO MONTH vont de 0 à 11." },
+  { name: "DAY", size: 86400 },
+  { name: "HOUR", size: 3600, limit: 24, error: "ORA-01850: hour must be between 0 and 23" },
+  { name: "MINUTE", size: 60, limit: 60, error: "ORA-01851: minutes must be between 0 and 59" },
+  { name: "SECOND", size: 1, limit: 60, error: "ORA-01852: seconds must be between 0 and 59" },
+];
+
 export class SqlTokens {
   constructor(sql) {
     this.src = sql;
@@ -203,29 +213,69 @@ export class SqlTokens {
   // se lit pas. Jours à secondes : ORA_DS(nombre de jours) ; années et mois : ORA_YM(mois), qu'ORA_ADD et
   // ORA_SUB ajoutent à une date comme Oracle (jour inexistant : ORA-01839).
   interval(k, j) {
-    const precision = (m) => (this.isOp(m, "(") && this.t[m + 1]?.kind === "num" && this.isOp(m + 2, ")") ? m + 3 : m);
-    const units = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
-    let m = k + 2;
-    if (m >= j || !this.isWord(m, ...units)) return null;
-    const first = units.indexOf(this.t[m].upper);
-    m = precision(m + 1);
-    let last = first;
-    if (this.isWord(m, "TO") && m + 1 < j && this.isWord(m + 1, ...units)) {
-      last = units.indexOf(this.t[m + 1].upper);
-      m = precision(m + 2);
+    const { nxt, first, last, sign, fields } = this.intervalFields(k, j) ?? {};
+    if (!fields) return null;
+    const total = fields.reduce((s, x, i) => s + Number(x) * INTERVAL_UNITS[first + i].size, 0);
+    return { nxt, out: last < 2 ? `ORA_YM(${sign * total})` : `ORA_DS(${sign * total / 86400})` };
+  }
+
+  // Champs du littéral INTERVAL en k : { nxt, first, last (rangs dans INTERVAL_UNITS), precision (texte,
+  // ou null), sign, fields (textes des nombres, null si le texte ne s'accorde pas aux unités) }, ou null.
+  intervalFields(k, j) {
+    const unit = (m) => (m < j ? INTERVAL_UNITS.findIndex(({ name }) => this.isWord(m, name)) : -1);
+    const number = (m) => this.t[m]?.kind === "num";
+    // (p), ou (p, s) pour des secondes.
+    const precision = (m) => (!this.isOp(m, "(") || !number(m + 1) ? m : this.isOp(m + 2, ")") ? m + 3
+      : this.isWord(m - 1, "SECOND") && this.isOp(m + 2, ",") && number(m + 3) && this.isOp(m + 4, ")") ? m + 5 : m);
+    const first = unit(k + 2);
+    if (first < 0) return null;
+    let nxt = precision(k + 3), last = first;
+    const digits = nxt > k + 3 ? this.t[k + 4].text : null;
+    if (this.isWord(nxt, "TO") && unit(nxt + 1) >= 0) {
+      last = unit(nxt + 1);
+      nxt = precision(nxt + 2);
     }
     if (last < first || (first < 2) !== (last < 2)) return null;
-    const raw = this.t[k + 1].text.replace(/^[Nn]/, "").slice(1, -1).replace(/''/g, "'").trim();
-    const sign = raw.startsWith("-") ? -1 : 1;
-    const parts = raw.replace(/^[+-]/, "").split(first < 2 ? "-" : /[\s:]+/);
-    if (parts.length !== last - first + 1 || !parts.every((x) => /^\d+(\.\d+)?$/.test(x))) return null;
-    if (first < 2) {
-      const months = parts.reduce((s, x, i) => s + Number(x) * (first + i === 0 ? 12 : 1), 0);
-      return { nxt: m, out: `ORA_YM(${sign * months})` };
+    const raw = this.textOf(k + 1).trim();
+    // « a-m », ou « j h:m:s » : une espace après les jours, des deux-points ensuite.
+    const body = raw.replace(/^[+-]\s*/, "");
+    const [, days, hours] = (first === 2 && last > 2 && /^(\S+)\s+(.*)$/.exec(body)) || [];
+    const fields = first < 2 ? body.split("-") : first > 2 ? body.split(":") : hours ? [days, ...hours.split(":")] : [body];
+    const valid = fields.length === last - first + 1 && fields.every((x) => /^\d+(\.\d+)?$/.test(x));
+    return { nxt, first, last, precision: digits, sign: raw.startsWith("-") ? -1 : 1, fields: valid ? fields : null };
+  }
+
+  // Refus d'Oracle pour le premier littéral INTERVAL impossible, ou null. Oracle le lit à l'analyse, avant
+  // les noms : décimales ailleurs que dans les secondes (ORA-01867), champ qui suit hors de ses bornes
+  // (25 heures, 60 minutes), premier champ trop long. Sa précision (2 chiffres sans (p)) porte sur des années
+  // ou des jours entiers : '100' HOUR convient, '2400' HOUR (100 jours) non.
+  intervalError() {
+    for (let k = 0; k < this.t.length; k++) {
+      if (!this.isWord(k, "INTERVAL") || this.t[k + 1]?.kind !== "str") continue;
+      const x = this.intervalFields(k, this.t.length);
+      if (!x) continue;
+      if (x.precision !== null && !/^\d$/.test(x.precision)) {
+        return "ORA-30088: datetime/interval precision is out of range - la précision d'un intervalle va de 0 à 9 chiffres.";
+      }
+      if (!x.fields || x.fields.some((f, i) => f.includes(".") && INTERVAL_UNITS[x.first + i].name !== "SECOND")) {
+        return "ORA-01867: the interval is invalid - le texte d'un intervalle s'accorde à ses unités, en nombres entiers : " +
+          "INTERVAL '2' DAY, INTERVAL '36' HOUR, INTERVAL '1 12:30' DAY TO MINUTE, INTERVAL '1-6' YEAR TO MONTH.";
+      }
+      const bad = x.fields.findIndex((f, i) => i > 0 && Number(f) >= INTERVAL_UNITS[x.first + i].limit);
+      if (bad > 0) return INTERVAL_UNITS[x.first + bad].error;
+      const total = x.fields.reduce((s, f, i) => s + Number(f) * INTERVAL_UNITS[x.first + i].size, 0);
+      const whole = Math.floor(total / (x.last < 2 ? 12 : 86400));
+      const digits = Number(x.precision ?? 2);
+      if (whole >= 10 ** digits) {
+        const { name } = INTERVAL_UNITS[x.first];
+        const days = x.last < 2 ? "années" : "jours";
+        return `ORA-01873: the leading precision of the interval is too small - ${this.t[k + 1].text} ${name} fait ${whole} ${days}, ` +
+          `et ${x.precision === null ? "sans précision un intervalle n'en garde que 2 chiffres" : `la précision (${digits}) est trop petite`} : ` +
+          `écrivez INTERVAL ${this.t[k + 1].text} ${name}(${String(whole).length})${x.last > x.first ? ` TO ${INTERVAL_UNITS[x.last].name}` : ""}` +
+          `${x.last < 2 ? ", ou ADD_MONTHS." : ", ou ajoutez un nombre de jours (date + 100)."}`;
+      }
     }
-    const seconds = [86400, 3600, 60, 1];
-    const total = parts.reduce((s, x, i) => s + Number(x) * seconds[first - 2 + i], 0);
-    return { nxt: m, out: `ORA_DS(${sign * total / 86400})` };
+    return null;
   }
 
   // Erreur de syntaxe d'Oracle 23ai sur le jeton k (ORA-03046 à 03049).

@@ -3,6 +3,7 @@
 import { collect } from "./execute.js";
 import { rewriteArguments } from "./oracle-arguments.js";
 import { deferConversions } from "./oracle-conditions.js";
+import { rewriteFrames } from "./oracle-frames.js";
 import { expandJoinStars } from "./oracle-headers.js";
 import { viewNames } from "./oracle-run.js";
 import { scalarHeader } from "./oracle-scalar.js";
@@ -49,7 +50,9 @@ export class Database {
     if (schema) {
       const typed = rewriteArguments(translated, schema);
       if (typed.error && this.prepares(translated)) fail(typed.error);
-      translated = typed.sql ?? translated;
+      const framed = rewriteFrames(typed.sql ?? translated, schema);
+      if (framed.error) fail(framed.error);
+      translated = framed.sql;
     }
     return rewriteBlankPadded(translated, this.catalog.charColumns(table ? [table] : undefined));
   }
